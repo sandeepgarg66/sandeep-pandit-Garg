@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "npm run lint && vite build",
+    "build": "npm run lint && vite build --configLoader runner",
     "start": "node server.ts",
     "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json && eslint firestore.rules",
     "preview": "vite preview --port 3000"

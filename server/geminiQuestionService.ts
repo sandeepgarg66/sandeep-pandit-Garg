@@ -4,6 +4,12 @@ import { RoleServiceHttpError, resolveVerifiedEducator } from './roleService.ts'
 
 export const GEMINI_QUESTION_MODEL = 'gemini-4-hydrogen';
 
+export function isGeminiQuestionGenerationEnabled(
+  value = process.env.GEMINI_QUESTION_GENERATION_ENABLED
+): boolean {
+  return value?.trim().toLowerCase() === 'true';
+}
+
 export interface AiGenerateRequestBody {
   subject?: unknown;
   topic?: unknown;
@@ -261,6 +267,13 @@ export async function executeGenerateQuestions(params: {
   questions: GeneratedMcqItem[];
 }> {
   await resolveVerifiedEducator(params.callerToken, params.store);
+  if (!isGeminiQuestionGenerationEnabled()) {
+    throw new RoleServiceHttpError(
+      503,
+      'AI question generation is currently unavailable. Please use manual entry or file import. / AI प्रश्न निर्माण अभी उपलब्ध नहीं है। कृपया प्रश्न स्वयं दर्ज करें या फ़ाइल आयात करें।'
+    );
+  }
+
   const input = validateAiGenerateInput(params.body);
 
   let rawResponseText: string;

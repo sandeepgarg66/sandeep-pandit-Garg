@@ -26,6 +26,8 @@ Before opening the site to real candidates:
 5. Review test content for empty assessments and placeholder questions. Keep real student data out of staging and never clear production collections as part of verification.
 6. Add and review the site's privacy notice, terms, retention, account deletion/export process, and AI-import disclosure before collecting real student data.
 
+Gemini question generation is disabled by default with `GEMINI_QUESTION_GENERATION_ENABLED=false`. The current [Gemini API Additional Terms](https://aistudio.google.com/docs/terms) say API clients must not be directed to or likely accessed by people under 18. Confirm the intended audience is eligible before enabling the feature; manual question entry and document import do not depend on this flag.
+
 If Admin SDK credentials are missing, official assessment endpoints return a clear service-unavailable response. Do not switch candidates back to direct Firestore exam reads or client-side score writes; that would expose answer keys and permit score tampering.
 
 ## Checks
