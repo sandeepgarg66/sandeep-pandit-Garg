@@ -137,7 +137,9 @@ export const TestResultScreen: React.FC = () => {
           <div className="space-y-4">
             {test.questions.map((q, idx) => {
               const studentAnswer = result.answers[q.id];
-              const isCorrect = studentAnswer === q.correctAnswer;
+              const correctAnswer = 'correctAnswer' in q ? q.correctAnswer : undefined;
+              const explanation = 'explanation' in q ? q.explanation : undefined;
+              const isCorrect = Boolean(correctAnswer && studentAnswer === correctAnswer);
               const isOptionE = studentAnswer === 'E';
               const isUnanswered = !studentAnswer || isOptionE;
 
@@ -199,7 +201,7 @@ export const TestResultScreen: React.FC = () => {
                     {(['A', 'B', 'C', 'D'] as const).map((key) => {
                       const optText = q.options[key];
                       const isCandidatePick = studentAnswer === key;
-                      const isRightKey = key === q.correctAnswer;
+                      const isRightKey = key === correctAnswer;
 
                       let rowClass = 'bg-white/5 border-white/5 text-slate-300';
                       if (isRightKey) {
@@ -240,7 +242,7 @@ export const TestResultScreen: React.FC = () => {
                       Authoritative Explanation:
                     </span>
                     <p className="text-slate-300 leading-relaxed">
-                      {q.explanation}
+                      {explanation || 'Answer review is unavailable for this question.'}
                     </p>
                   </div>
                 </div>

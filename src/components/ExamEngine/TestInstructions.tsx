@@ -40,7 +40,7 @@ export const TestInstructions: React.FC = () => {
           <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Total Questions</span>
             <span className="font-mono text-base font-extrabold text-white">
-              {test.questions.length} Questions
+              {test.totalQuestions} Questions
             </span>
           </div>
 

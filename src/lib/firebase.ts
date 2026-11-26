@@ -89,8 +89,6 @@ export async function testConnection() {
   }
 }
 
-testConnection();
-
 export function getFriendlyAuthError(err: any): string {
   const code = err?.code || '';
   const message = err?.message || '';

@@ -298,12 +298,12 @@ export const AdminSettingsView: React.FC = () => {
 
             <div>
               <label className="block text-slate-300 font-semibold mb-1">
-                Institutional Contact Channel
+                Account Email
               </label>
               <input
-                type="email"
+                type="text"
                 disabled
-                value={firebaseUser?.email || "admin@sanskarquiz.edu"}
+                value={firebaseUser?.email || 'Not available'}
                 className="w-full px-3.5 py-2.5 bg-slate-950 border border-white/5 rounded-xl text-slate-400 font-medium"
               />
             </div>

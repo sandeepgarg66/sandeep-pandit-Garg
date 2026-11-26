@@ -91,6 +91,24 @@ service cloud.firestore {
              data.totalTestsAttempted is number;
     }
 
+    function isInitialStudentProfile(data) {
+      return isValidStudentProfile(data) &&
+             data.keys().hasOnly([
+               'uid', 'rankTitle', 'totalTestsAttempted', 'totalQuestionsSolved',
+               'averageAccuracy', 'lifetimePoints', 'currentDailyPoints',
+               'currentWeeklyPoints', 'currentGlobalRank', 'streakDays'
+             ]) &&
+             data.uid == request.auth.uid &&
+             (!('averageAccuracy' in data) || data.averageAccuracy == 0) &&
+             data.lifetimePoints == 0 &&
+             data.totalTestsAttempted == 0 &&
+             (!('totalQuestionsSolved' in data) || data.totalQuestionsSolved == 0) &&
+             (!('currentDailyPoints' in data) || data.currentDailyPoints == 0) &&
+             (!('currentWeeklyPoints' in data) || data.currentWeeklyPoints == 0) &&
+             (!('currentGlobalRank' in data) || data.currentGlobalRank == 0) &&
+             (!('streakDays' in data) || data.streakDays == 0);
+    }
+
     function isValidTeacherProfile(data) {
       return data.keys().hasAll(['id', 'name', 'email', 'status']) &&
              data.id is string && data.id.size() <= 128 &&
@@ -151,6 +169,35 @@ service cloud.firestore {
              data.topics is list;
     }
 
+    function isValidPYQ(data) {
+      return data.keys().hasAll(['id', 'examName', 'year', 'subject', 'totalQuestions', 'difficulty']) &&
+             data.id is string && data.id.size() <= 128 &&
+             data.examName is string && data.examName.size() > 0 && data.examName.size() <= 160 &&
+             data.year is int && data.year >= 1900 && data.year <= 2200 &&
+             data.subject is string && data.subject.size() <= 120 &&
+             data.totalQuestions is int && data.totalQuestions >= 0 && data.totalQuestions <= 1000 &&
+             (data.difficulty == 'Moderate' || data.difficulty == 'Hard' || data.difficulty == 'Tough');
+    }
+
+    function isValidPlatformSettings(data) {
+      return data.keys().hasAll([
+               'enforceOneAttempt', 'enforceOptionE', 'enableNegativeMarkingDefault',
+               'defaultNegativeMarkPenalty', 'dailyChallengeTestId', 'featuredTestIds',
+               'bannerAnnouncement', 'isBannerActive'
+             ]) &&
+             data.enforceOneAttempt is bool &&
+             data.enforceOptionE is bool &&
+             data.enableNegativeMarkingDefault is bool &&
+             data.defaultNegativeMarkPenalty is number &&
+             data.defaultNegativeMarkPenalty >= 0 && data.defaultNegativeMarkPenalty <= 10 &&
+             data.dailyChallengeTestId is string && data.dailyChallengeTestId.size() <= 128 &&
+             data.featuredTestIds is list && data.featuredTestIds.size() <= 50 &&
+             data.bannerAnnouncement is string && data.bannerAnnouncement.size() <= 1000 &&
+             data.isBannerActive is bool &&
+             (!('dailyResetAt' in data) || data.dailyResetAt is string) &&
+             (!('weeklyResetAt' in data) || data.weeklyResetAt is string);
+    }
+
     function isValidAuditLog(data) {
       return data.keys().hasAll(['id', 'actor', 'action', 'target', 'status']) &&
              data.id is string && data.id.size() <= 128 &&
@@ -199,17 +246,17 @@ service cloud.firestore {
 
     // 2. Student Profiles
     match /studentProfiles/{studentId} {
-      allow get: if isSignedIn();
-      allow list: if isSignedIn();
-      allow create: if isValidId(studentId) && isOwner(studentId) && isCallerActive() && isValidStudentProfile(incoming());
-      allow update: if isValidId(studentId) && ((isOwner(studentId) && isCallerActive()) || isAdmin()) && isValidStudentProfile(incoming());
+      allow get: if isOwner(studentId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(studentId) && isOwner(studentId) && isCallerActive() && isInitialStudentProfile(incoming());
+      allow update: if isValidId(studentId) && isAdmin() && isValidStudentProfile(incoming());
       allow delete: if isValidId(studentId) && isAdmin();
     }
 
     // 3. Teacher Profiles
     match /teacherProfiles/{teacherId} {
-      allow get: if isSignedIn();
-      allow list: if isSignedIn();
+      allow get: if isOwner(teacherId) || isAdmin();
+      allow list: if isAdmin();
       allow create: if isValidId(teacherId) && isOwner(teacherId) && isCallerActive() && isValidTeacherProfile(incoming()) &&
                    (incoming().status == 'Pending' || isAdmin());
       allow update: if isValidId(teacherId) &&
@@ -220,8 +267,9 @@ service cloud.firestore {
 
     // 4. Tests Collection (Strict Teacher Ownership & Admin-Only Review Lifecycle)
     match /tests/{testId} {
-      allow get: if existing().status == 'Published' || (isSignedIn() && (isAdmin() || (isTeacher() && existing().createdBy == request.auth.uid)));
-      allow list: if resource.data.status == 'Published' || (isSignedIn() && (isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid)));
+      // Students use the trusted API, which never returns answer keys.
+      allow get: if isAdmin() || (isApprovedTeacher() && existing().createdBy == request.auth.uid);
+      allow list: if isAdmin() || (isApprovedTeacher() && resource.data.createdBy == request.auth.uid);
       allow create: if isValidId(testId) && isApprovedTeacher() && isValidTest(incoming()) &&
                    (isAdmin() || (
                      incoming().createdBy == request.auth.uid &&
@@ -270,9 +318,10 @@ service cloud.firestore {
 
     // 6. Test Attempts (One Attempt Policy)
     match /testAttempts/{attemptId} {
-      allow get: if isSignedIn() && (existing().studentId == request.auth.uid || isAdmin() || isTeacher());
+      allow get: if isSignedIn() && (existing().studentId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || isAdmin());
-      allow create: if isValidId(attemptId) && isSignedIn() && isCallerActive() && incoming().studentId == request.auth.uid && isValidAttempt(incoming());
+      // Official attempts and scores are written by the trusted server API.
+      allow create: if false;
       allow update: if isValidId(attemptId) && isAdmin();
       allow delete: if isValidId(attemptId) && isAdmin();
     }
@@ -288,19 +337,36 @@ service cloud.firestore {
     // 8. Notifications Collection
     match /notifications/{notificationId} {
       allow get, list: if isSignedIn();
-      allow write: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
+      allow create, update: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
+      allow delete: if isValidId(notificationId) && isAdmin();
     }
 
     // 9. Subjects Collection
     match /subjects/{subjectId} {
       allow get, list: if isSignedIn();
-      allow write: if isValidId(subjectId) && isAdmin() && isValidSubject(incoming());
+      allow create, update: if isValidId(subjectId) && isAdmin() && isValidSubject(incoming());
+      allow delete: if isValidId(subjectId) && isAdmin();
     }
 
-    // 10. Audit Logs Collection
+    // 10. PYQ catalogue metadata is public; only admins can manage it.
+    match /pyqs/{pyqId} {
+      allow get, list: if true;
+      allow create, update: if isValidId(pyqId) && isAdmin() && isValidPYQ(incoming()) && incoming().id == pyqId;
+      allow delete: if isValidId(pyqId) && isAdmin();
+    }
+
+    // 11. Public display settings; only admins can change platform configuration.
+    match /platformSettings/{settingsId} {
+      allow get: if settingsId == 'global';
+      allow list: if false;
+      allow create, update: if settingsId == 'global' && isAdmin() && isValidPlatformSettings(incoming());
+      allow delete: if settingsId == 'global' && isAdmin();
+    }
+
+    // 12. Audit Logs Collection
     match /auditLogs/{logId} {
       allow get, list: if isAdmin();
-      allow create: if isValidId(logId) && isSignedIn() && isCallerActive() && isValidAuditLog(incoming()) &&
+      allow create: if isValidId(logId) && isTeacher() && isValidAuditLog(incoming()) &&
                    (!('category' in incoming()) ||
                     (incoming().category != 'role_management' &&
                      incoming().category != 'account_status' &&

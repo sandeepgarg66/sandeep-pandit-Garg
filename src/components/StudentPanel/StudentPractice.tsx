@@ -1,29 +1,41 @@
-import React, { useState } from 'react';
-import { BookOpen, Layers, Zap, FileText, AlertCircle, Bookmark, CheckCircle2, XCircle, ChevronRight, HelpCircle } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Bookmark, CheckCircle2, Search, Shuffle, XCircle } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
-import { SUBJECTS_LIST } from '../../data/mockData';
 import { Question } from '../../types/quiz';
 
 export const StudentPractice: React.FC = () => {
-  const { questions, bookmarks, toggleBookmark, isBookmarked } = useQuiz();
-  const [selectedPracticeMode, setSelectedPracticeMode] = useState<string>('Subject-wise Practice');
+  const { questions, bookmarks, toggleBookmark, isBookmarked, setActiveSection } = useQuiz();
+  const [selectedSubject, setSelectedSubject] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [showBookmarkedOnly, setShowBookmarkedOnly] = useState(false);
   const [activePracticeQuestion, setActivePracticeQuestion] = useState<Question | null>(null);
   const [selectedPracticeAnswer, setSelectedPracticeAnswer] = useState<string | null>(null);
   const [showExplanation, setShowExplanation] = useState<boolean>(false);
 
-  const practiceModes = [
-    { title: 'Subject-wise Practice', desc: 'Focus specifically on Indian Polity, General Science, or Quantitative Aptitude.', icon: BookOpen, count: `${questions.length} Questions` },
-    { title: 'Topic-wise Practice', desc: 'Target key topics like Fundamental Rights, Quantum Radiation, or Harappan Ports.', icon: Layers, count: '12 Topics' },
-    { title: 'Random Questions Drill', desc: 'Shuffle full question bank across all categories for unexpected exam agility.', icon: Zap, count: 'Infinite Shuffle' },
-    { title: 'PYQ Practice', desc: 'Solve selected MCQs directly sourced from past competitive examination archives.', icon: FileText, count: '2024-2025 Papers' },
-    { title: 'Wrong Questions Revision', desc: 'Re-attempt tricky questions you previously made errors on to solidify concepts.', icon: AlertCircle, count: 'Saved Errata' },
-    { title: 'Bookmarked Questions', desc: 'Review questions you flagged for last-minute conceptual revision.', icon: Bookmark, count: `${bookmarks.length} Saved` },
-  ];
+  const subjects = useMemo(
+    () => Array.from(new Set(questions.map(question => question.subject).filter(Boolean))).sort(),
+    [questions]
+  );
+  const filteredQuestions = useMemo(() => {
+    const needle = searchTerm.trim().toLocaleLowerCase();
+    return questions.filter(question => {
+      if (selectedSubject && question.subject !== selectedSubject) return false;
+      if (showBookmarkedOnly && !isBookmarked(question.id)) return false;
+      if (!needle) return true;
+      return [question.statement, question.subject, question.topic]
+        .some(value => value.toLocaleLowerCase().includes(needle));
+    });
+  }, [questions, selectedSubject, searchTerm, showBookmarkedOnly, isBookmarked]);
 
   const handleStartDrill = (q: Question) => {
     setActivePracticeQuestion(q);
     setSelectedPracticeAnswer(null);
     setShowExplanation(false);
+  };
+
+  const handleRandomQuestion = () => {
+    if (filteredQuestions.length === 0) return;
+    handleStartDrill(filteredQuestions[Math.floor(Math.random() * filteredQuestions.length)]);
   };
 
   return (
@@ -42,56 +54,61 @@ export const StudentPractice: React.FC = () => {
         </div>
       </div>
 
-      {/* Modes Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {practiceModes.map((mode) => {
-          const Icon = mode.icon;
-          const isSelected = selectedPracticeMode === mode.title;
-
-          return (
-            <div
-              key={mode.title}
-              onClick={() => setSelectedPracticeMode(mode.title)}
-              className={`p-5 rounded-2xl glass-card border transition cursor-pointer flex flex-col justify-between ${
-                isSelected
-                  ? 'border-[#FF8C32] bg-[#FF8C32]/10 shadow-md shadow-orange-500/10'
-                  : 'border-white/10 hover:border-white/20'
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-[#FF8C32]">
-                    <Icon className="w-5 h-5" />
-                  </div>
-                  <span className="font-mono text-[11px] text-slate-400">
-                    {mode.count}
-                  </span>
-                </div>
-                <h3 className="font-heading font-bold text-base text-white">
-                  {mode.title}
-                </h3>
-                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                  {mode.desc}
-                </p>
-              </div>
-
-              <div className="pt-4 mt-3 border-t border-white/5 flex items-center justify-between text-xs font-semibold text-[#FF8C32]">
-                <span>{isSelected ? 'Active Mode' : 'Select Mode'}</span>
-                <ChevronRight className="w-4 h-4" />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
       {/* Questions list for selected practice mode */}
       <div className="space-y-4">
-        <h3 className="font-heading font-bold text-lg text-white">
-          Available Practice Questions ({questions.length})
-        </h3>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h3 className="font-heading font-bold text-lg text-white">Practice question bank</h3>
+            <p className="text-xs text-slate-400 mt-1">Practice answers do not affect official exam scores or leaderboard points.</p>
+          </div>
+          {questions.length > 0 && (
+            <button
+              type="button"
+              onClick={handleRandomQuestion}
+              disabled={filteredQuestions.length === 0}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition"
+            >
+              <Shuffle className="w-4 h-4" /> Random question
+            </button>
+          )}
+        </div>
+
+        {questions.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(10rem,14rem)_auto] gap-3">
+            <label className="relative block">
+              <span className="sr-only">Search practice questions</span>
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                value={searchTerm}
+                onChange={event => setSearchTerm(event.target.value)}
+                placeholder="Search questions, topics, or subjects..."
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+              />
+            </label>
+            <label>
+              <span className="sr-only">Filter by subject</span>
+              <select
+                value={selectedSubject}
+                onChange={event => setSelectedSubject(event.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FF8C32]"
+              >
+                <option value="">All subjects</option>
+                {subjects.map(subject => <option key={subject} value={subject}>{subject}</option>)}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowBookmarkedOnly(value => !value)}
+              aria-pressed={showBookmarkedOnly}
+              className={`inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl border text-xs font-semibold transition ${showBookmarkedOnly ? 'border-[#FF8C32] bg-[#FF8C32]/10 text-[#FF8C32]' : 'border-white/10 text-slate-300 hover:text-white'}`}
+            >
+              <Bookmark className="w-4 h-4" /> Saved ({bookmarks.length})
+            </button>
+          </div>
+        )}
 
         <div className="space-y-3">
-          {questions.map((q, idx) => {
+          {filteredQuestions.map((q, idx) => {
             const bookmarked = isBookmarked(q.id);
             return (
               <div
@@ -136,11 +153,23 @@ export const StudentPractice: React.FC = () => {
             );
           })}
         </div>
+
+        {questions.length === 0 ? (
+          <div className="rounded-2xl border border-white/10 bg-slate-900/70 p-6 sm:p-8 text-center space-y-3">
+            <p className="text-sm font-semibold text-white">Practice questions are not available yet.</p>
+            <p className="max-w-xl mx-auto text-xs leading-relaxed text-slate-400">No verified practice questions have been published for this account. You can browse official assessments that are currently available.</p>
+            <button type="button" onClick={() => setActiveSection('student-new-tests')} className="px-4 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs transition">
+              Browse assessments
+            </button>
+          </div>
+        ) : filteredQuestions.length === 0 ? (
+          <p className="rounded-xl border border-white/10 bg-slate-900/70 p-5 text-center text-xs text-slate-400">No questions match these filters.</p>
+        ) : null}
       </div>
 
       {/* Interactive Practice Question Modal */}
       {activePracticeQuestion && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0B0F19]/80 backdrop-blur-md">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0B0F19]/80 backdrop-blur-md" role="dialog" aria-modal="true" aria-labelledby="practice-question-title">
           <div className="w-full max-w-2xl bg-slate-900 border border-white/10 rounded-2xl p-6 sm:p-8 space-y-6 shadow-2xl animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex items-center gap-2 text-xs">
@@ -157,7 +186,7 @@ export const StudentPractice: React.FC = () => {
             </div>
 
             <div className="space-y-2">
-              <h4 className="font-heading text-base sm:text-lg font-bold text-white">
+                <h4 id="practice-question-title" className="font-heading text-base sm:text-lg font-bold text-white">
                 {activePracticeQuestion.statement}
               </h4>
               {activePracticeQuestion.statementHindi && (
@@ -233,7 +262,7 @@ export const StudentPractice: React.FC = () => {
               <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 text-xs space-y-1.5 animate-in fade-in duration-200">
                 <div className="flex items-center gap-1 text-emerald-400 font-bold uppercase tracking-wider text-[11px]">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Authoritative Examination Explanation:</span>
+                  <span>Explanation:</span>
                 </div>
                 <p className="text-slate-300 leading-relaxed">
                   {activePracticeQuestion.explanation}

@@ -63,7 +63,7 @@ export const SearchModal: React.FC = () => {
                     {test.title}
                   </h4>
                   <div className="flex items-center gap-3 text-[11px] text-slate-400 font-mono">
-                    <span>{test.questions.length} Qs</span>
+                    <span>{test.totalQuestions} Qs</span>
                     <span>•</span>
                     <span>{test.durationMinutes} Mins</span>
                     <span>•</span>

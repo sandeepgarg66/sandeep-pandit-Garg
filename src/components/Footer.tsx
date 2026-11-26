@@ -1,5 +1,5 @@
 import React from 'react';
-import { Flame, ShieldCheck, Mail, MapPin, Heart } from 'lucide-react';
+import { Flame, Heart } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 
 export const Footer: React.FC = () => {
@@ -27,10 +27,10 @@ export const Footer: React.FC = () => {
               </span>
             </div>
             <p className="text-slate-400 leading-relaxed text-xs">
-              A high-precision educational testing and practice ecosystem engineered for high-stakes competitive examinations. Providing authentic 5-option OMR testing with Option E no-response rules.
+              A learning platform for practice questions, published assessments, and result review. Official scores are calculated by the exam server after submission.
             </p>
             <div className="pt-2 text-[11px] text-slate-500">
-              Compatible across Web & Future Mobile Application.
+              Responsive web access for desktop and mobile screens.
             </div>
           </div>
 
@@ -83,42 +83,35 @@ export const Footer: React.FC = () => {
             </ul>
           </div>
 
-          {/* Col 3: Legal & Examination Terms */}
+          {/* Col 3: Examination Policies */}
           <div>
             <h4 className="font-heading text-xs uppercase tracking-wider text-white font-bold mb-4">
-              Integrity & Policies
+              Examination Policies
             </h4>
             <ul className="space-y-2 text-slate-400">
               <li>• One Candidate, One Attempt Policy</li>
               <li>• Option E (No Response) Marking Rule</li>
-              <li>• Non-Destructive Audit Trail</li>
-              <li>• Privacy Policy & Data Safeguards</li>
-              <li>• Terms & Examination Conditions</li>
+              <li>• Scores are confirmed after submission</li>
+              <li>• Privacy notice needs owner review before public launch</li>
+              <li>• Exam terms need owner review before public launch</li>
             </ul>
           </div>
 
-          {/* Col 4: Platform Coordination */}
+          {/* Col 4: Support */}
           <div>
             <h4 className="font-heading text-xs uppercase tracking-wider text-white font-bold mb-4">
-              Institutional Contact
+              Support
             </h4>
-            <ul className="space-y-2 text-xs">
-              <li className="flex items-center gap-2">
-                <Mail className="w-4 h-4 text-[#FF8C32] shrink-0" />
-                <span className="text-slate-300 break-all">exam.support@sanskar-narutoquiz.edu</span>
-              </li>
-              <li className="flex items-start gap-2">
-                <MapPin className="w-4 h-4 text-[#FF8C32] shrink-0 mt-0.5" />
-                <span>Konoha Academic Examination Board • All-India Prelims Portal</span>
-              </li>
-            </ul>
+            <p className="text-slate-400 leading-relaxed">
+              Support contact details will be published here after the site owner confirms them.
+            </p>
           </div>
         </div>
 
         {/* Bottom Copyright */}
         <div className="pt-8 border-t border-white/5 flex flex-wrap items-center justify-between gap-4 text-[11px] text-slate-500">
           <span>© {new Date().getFullYear()} Sanskar-X-NarutoQuiz. All rights reserved.</span>
-          <span>Designed with Premium Dark Glassmorphism & High-Stakes Examination Integrity.</span>
+          <span>Designed for clear exam practice and result review.</span>
         </div>
       </div>
     </footer>

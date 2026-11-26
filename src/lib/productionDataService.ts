@@ -25,6 +25,7 @@ import {
   PlatformSettings
 } from '../types/quiz';
 import { AdminStudentItem } from '../context/QuizContext';
+import { fetchTrustedLeaderboard, fetchTrustedPublishedTests } from './trustedExamApi';
 
 /**
  * PRODUCTION FIRESTORE DATA SERVICE
@@ -45,13 +46,7 @@ import { AdminStudentItem } from '../context/QuizContext';
  */
 
 export async function fetchPublishedTests(): Promise<Test[]> {
-  const q = query(collection(db, 'tests'), where('status', '==', 'Published'));
-  const snap = await getDocs(q);
-  const tests: Test[] = [];
-  snap.forEach(d => {
-    tests.push({ id: d.id, ...d.data() } as Test);
-  });
-  return tests;
+  return fetchTrustedPublishedTests();
 }
 
 export async function fetchTeacherTests(uid: string): Promise<Test[]> {
@@ -174,13 +169,7 @@ export async function fetchRealPlatformSettings(): Promise<PlatformSettings | nu
 }
 
 export async function fetchLeaderboardEntries(): Promise<LeaderboardEntryDoc[]> {
-  const q = query(collection(db, 'leaderboardEntries'), orderBy('lifetimePoints', 'desc'), limit(100));
-  const snap = await getDocs(q);
-  const entries: LeaderboardEntryDoc[] = [];
-  snap.forEach(d => {
-    entries.push({ id: d.id, ...d.data() } as LeaderboardEntryDoc);
-  });
-  return entries;
+  return fetchTrustedLeaderboard();
 }
 
 export async function fetchRealAuditLogs(): Promise<AdminAuditLog[]> {

@@ -458,7 +458,7 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
                 <span>AI Question Generator Configuration</span>
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Generates high-stakes competitive MCQs compliant with the 4-factual-option standard.
+                Drafts competitive exam questions in the four-option format. Review every generated answer before saving.
               </p>
             </div>
             <span className="text-[10px] uppercase font-bold px-2.5 py-1 rounded bg-[#FF8C32]/20 text-[#FF8C32] border border-[#FF8C32]/30">

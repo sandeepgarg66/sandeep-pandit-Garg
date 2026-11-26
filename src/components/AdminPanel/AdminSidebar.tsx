@@ -152,7 +152,7 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
               {firebaseUser?.displayName || 'Administrator'}
             </div>
             <div className="text-[10px] text-emerald-400 font-mono truncate">
-              {firebaseUser?.email || 'Super Admin • Live'}
+              {firebaseUser?.email || 'Admin account'}
             </div>
           </div>
         </div>

@@ -25,7 +25,7 @@ interface NewTestsSectionProps {
 }
 
 export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFilters = true }) => {
-  const { tests, startTestInstructions, hasAttempted, setActiveSection, getAttemptForTest } = useQuiz();
+  const { tests, dataError, startTestInstructions, hasAttempted, setActiveSection, getAttemptForTest } = useQuiz();
 
   const [searchKeyword, setSearchKeyword] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -33,6 +33,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
   const [availabilityFilter, setAvailabilityFilter] = useState<'All' | 'Available' | 'Attempted'>('All');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const itemsPerPage = limit || 6;
+  const publishedTestCount = useMemo(() => tests.filter(test => test.status === 'Published').length, [tests]);
 
   const categories = [
     'All',
@@ -93,13 +94,13 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
           <div>
             <div className="text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-[#FF8C32]" />
-              <span>Live Examination Portal</span>
+              <span>Published Assessment Catalog</span>
             </div>
             <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white">
               Available & Published Assessments
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              Official timed tests with authoritative 5-Option OMR rules & automated result generation.
+              Published timed tests with results calculated by the exam service after submission.
             </p>
           </div>
 
@@ -108,7 +109,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
               onClick={() => setActiveSection('student-new-tests')}
               className="px-3.5 sm:px-4 py-2 rounded-xl text-xs font-semibold glass-card text-slate-300 hover:text-white transition flex items-center gap-1.5 cursor-pointer shrink-0"
             >
-              <span>Explore All Assessments ({tests.length})</span>
+              <span>Explore All Assessments ({publishedTestCount})</span>
               <ArrowRight className="w-3.5 h-3.5 text-[#FF8C32]" />
             </button>
           )}
@@ -208,10 +209,12 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
             </div>
             <div className="space-y-1.5">
               <h3 className="font-heading font-bold text-base sm:text-lg text-white">
-                No matching assessments found
+                {dataError ? 'Assessments temporarily unavailable' : 'No matching assessments found'}
               </h3>
               <p className="text-xs text-slate-400 leading-relaxed max-w-sm mx-auto">
-                {searchKeyword || selectedCategory !== 'All' || selectedSubject !== 'All' || availabilityFilter !== 'All'
+                {dataError
+                  ? dataError
+                  : searchKeyword || selectedCategory !== 'All' || selectedSubject !== 'All' || availabilityFilter !== 'All'
                   ? 'No examinations matched your active filter selections. Try clearing your filters to view all scheduled tests.'
                   : 'Official examinations and practice tests will be published here once authoring educators and administrators publish new assessments.'}
               </p>
@@ -261,7 +264,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                       </span>
                     ) : (
                       <span className="text-xs text-slate-400 font-mono">
-                        {test.questions.length} Questions
+                        {test.totalQuestions} Questions
                       </span>
                     )}
                   </div>

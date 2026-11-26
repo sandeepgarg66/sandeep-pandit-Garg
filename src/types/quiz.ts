@@ -274,6 +274,7 @@ export type ActiveExamTest = Omit<Test, 'questions'> & {
 export interface LeaderboardEntryDoc {
   id: string;
   studentId: string;
+  publicIdVersion?: 2;
   name: string;
   avatar: string;
   lifetimePoints: number;

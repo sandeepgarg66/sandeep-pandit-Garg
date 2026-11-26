@@ -1,9 +1,11 @@
 import React from 'react';
-import { Flame, ArrowRight, BookOpen, ShieldCheck, Zap, Award } from 'lucide-react';
+import { Flame, ArrowRight, BookOpen } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 
 export const Hero: React.FC = () => {
   const { setActiveSection, tests, platformSettings } = useQuiz();
+  const publishedTests = tests.filter(test => test.status === 'Published');
+  const listedQuestionCount = publishedTests.reduce((total, test) => total + test.totalQuestions, 0);
 
   return (
     <div className="relative overflow-hidden bg-gradient-to-b from-[#0B0F19] via-[#111827] to-[#0B0F19] text-slate-100 pt-8 pb-16 border-b border-white/5">
@@ -40,7 +42,7 @@ export const Hero: React.FC = () => {
 
           {/* Description */}
           <p className="text-base sm:text-lg text-slate-300 leading-relaxed font-light max-w-2xl mx-auto">
-            A battle-tested examination platform engineered for competitive exam aspirants. Practice time-bound mock drills, conquer standardized OMR assessments with Option E negative-marking protection, and rise through the Chunin to Hokage leaderboards.
+            Prepare with published assessments, review results after submission, and follow daily, weekly, and global standings. Exam answers stay hidden until the server completes scoring.
           </p>
 
           {/* CTA Buttons */}
@@ -65,27 +67,27 @@ export const Hero: React.FC = () => {
           <div className="pt-8 border-t border-white/10 grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
             <div className="p-3">
               <div className="text-2xl sm:text-3xl font-extrabold font-mono text-[#FF8C32]">
-                {tests.length}+
+                {publishedTests.length}
               </div>
-              <div className="text-xs text-slate-400 mt-0.5">Live Published Tests</div>
+              <div className="text-xs text-slate-400 mt-0.5">Published assessments loaded</div>
             </div>
             <div className="p-3">
               <div className="text-2xl sm:text-3xl font-extrabold font-mono text-white">
-                5-Option
+                {listedQuestionCount}
               </div>
-              <div className="text-xs text-slate-400 mt-0.5">OMR Standard (A–E)</div>
+              <div className="text-xs text-slate-400 mt-0.5">Questions in this catalog</div>
             </div>
             <div className="p-3">
               <div className="text-2xl sm:text-3xl font-extrabold font-mono text-[#FF8C32]">
-                100%
+                A–D + E
               </div>
-              <div className="text-xs text-slate-400 mt-0.5">Negative Mark Accuracy</div>
+              <div className="text-xs text-slate-400 mt-0.5">Four choices + no response</div>
             </div>
             <div className="p-3">
               <div className="text-2xl sm:text-3xl font-extrabold font-mono text-white">
-                Triple
+                3 boards
               </div>
-              <div className="text-xs text-slate-400 mt-0.5">Daily, Weekly & Global Ranks</div>
+              <div className="text-xs text-slate-400 mt-0.5">Daily, weekly & global</div>
             </div>
           </div>
         </div>

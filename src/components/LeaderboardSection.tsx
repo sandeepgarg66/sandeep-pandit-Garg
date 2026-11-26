@@ -187,7 +187,7 @@ export const LeaderboardSection: React.FC = () => {
                   <thead className="bg-slate-900/80 text-slate-400 text-xs uppercase tracking-wider border-b border-white/10">
                     <tr>
                       <th className="px-5 py-3.5 text-center">Rank</th>
-                      <th className="px-5 py-3.5">Candidate Aspirant</th>
+                      <th className="px-5 py-3.5">Candidate</th>
                       <th className="px-5 py-3.5 text-center">Class / Badge</th>
                       <th className="px-5 py-3.5 text-center">Tests Taken</th>
                       <th className="px-5 py-3.5 text-center">Accuracy</th>
@@ -219,9 +219,6 @@ export const LeaderboardSection: React.FC = () => {
                           <div>
                             <span className="font-bold text-white block">
                               {entry.name}
-                            </span>
-                            <span className="text-[10px] text-slate-400 font-mono">
-                              ID: {entry.studentId}
                             </span>
                           </div>
                         </div>

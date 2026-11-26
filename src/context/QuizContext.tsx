@@ -33,8 +33,7 @@ import {
   MOCK_AUDIT_LOGS,
   MOCK_NOTIFICATIONS,
   MOCK_PYQS,
-  INITIAL_PLATFORM_SETTINGS,
-  SUBJECTS_LIST
+  INITIAL_PLATFORM_SETTINGS
 } from '../data/mockData';
 import {
   auth,
@@ -45,7 +44,7 @@ import {
   logOutUser
 } from '../lib/firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import {
   apiChangeUserRole,
   apiChangeUserStatus,
@@ -55,14 +54,13 @@ import {
 } from '../lib/adminRoleApi';
 import type { RoleActionId } from '../lib/roleManagementRules';
 import {
-  initializeExamSession,
   persistExamSession,
   clearExamSession,
-  calculateAndPersistTestResult,
   checkStudentAttempted,
   fetchCandidateSubmissions,
   sanitizeTestForCandidate
 } from '../lib/examService';
+import { fetchMyLeaderboardPublicId, startTrustedExam, submitTrustedExam } from '../lib/trustedExamApi';
 import {
   fetchPublishedTests,
   fetchTeacherTests,
@@ -151,7 +149,7 @@ interface QuizContextType {
   // Examination Engine
   activeExam: ActiveExamState;
   startTestInstructions: (test: Test) => Promise<void>;
-  beginExamination: () => void;
+  beginExamination: () => Promise<void>;
   selectAnswer: (questionId: string, option: StudentResponseKey) => void;
   clearResponse: (questionId: string) => void;
   markForReview: (questionId: string) => void;
@@ -344,7 +342,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [notifications, setNotifications] = useState<NotificationAnnouncement[]>(MOCK_NOTIFICATIONS);
   const [pyqs, setPYQs] = useState<PYQSet[]>(MOCK_PYQS);
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings>(INITIAL_PLATFORM_SETTINGS);
-  const [subjects, setSubjects] = useState<SubjectItem[]>(SUBJECTS_LIST);
+  const [subjects, setSubjects] = useState<SubjectItem[]>([]);
   const [dailyLeaderboardState, setDailyLeaderboardState] = useState<LeaderboardEntry[]>(DAILY_LEADERBOARD);
   const [weeklyLeaderboardState, setWeeklyLeaderboardState] = useState<LeaderboardEntry[]>(WEEKLY_LEADERBOARD);
   const [globalLeaderboardState, setGlobalLeaderboardState] = useState<LeaderboardEntry[]>(GLOBAL_LEADERBOARD);
@@ -355,6 +353,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [actionBanner, setActionBanner] = useState<ActionBannerState | null>(null);
 
   const activeExamTestRef = useRef<Test | null>(null);
+  const activeExamSessionIdRef = useRef<string | null>(null);
+  const myLeaderboardPublicIdRef = useRef<string | null>(null);
+  const isStartingExamRef = useRef(false);
   const isSubmittingRef = useRef<boolean>(false);
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
@@ -410,25 +411,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setDataError(null);
 
       try {
-        const [publishedTests, lbDocs, realSubjects, realPyqs, fetchedSettings] = await Promise.all([
-          fetchPublishedTests(),
+        const [publishedTests, lbDocs, realSubjects, realPyqs, fetchedSettings, myLeaderboardPublicId] = await Promise.all([
+          fetchPublishedTests().catch(error => {
+            if (verifiedRole === 'admin' || verifiedRole === 'teacher') return [] as Test[];
+            throw error;
+          }),
           fetchLeaderboardEntries().catch(() => [] as LeaderboardEntryDoc[]),
           fetchRealSubjects().catch(() => [] as SubjectItem[]),
           fetchRealPYQs().catch(() => [] as PYQSet[]),
-          fetchRealPlatformSettings().catch(() => null)
+          fetchRealPlatformSettings().catch(() => null),
+          firebaseUser?.uid ? fetchMyLeaderboardPublicId() : Promise.resolve(null)
         ]);
         if (!isMounted) return;
+        myLeaderboardPublicIdRef.current = myLeaderboardPublicId;
 
         const effectiveSettings: PlatformSettings = fetchedSettings
           ? { ...INITIAL_PLATFORM_SETTINGS, ...fetchedSettings }
           : INITIAL_PLATFORM_SETTINGS;
         setPlatformSettings(effectiveSettings);
 
-        if (realSubjects && realSubjects.length > 0) {
-          setSubjects(realSubjects);
-        } else {
-          setSubjects(SUBJECTS_LIST);
-        }
+        setSubjects(realSubjects || []);
 
         setPYQs(realPyqs || []);
 
@@ -439,10 +441,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setWeeklyLeaderboardState(computedBoards.weekly);
         setGlobalLeaderboardState(computedBoards.global);
 
-        if (firebaseUser?.uid && computedBoards.rankByStudentId[firebaseUser.uid]) {
-          const standing = computedBoards.rankByStudentId[firebaseUser.uid];
+        if (myLeaderboardPublicId && computedBoards.rankByStudentId[myLeaderboardPublicId]) {
+          const standing = computedBoards.rankByStudentId[myLeaderboardPublicId];
           setStudentProfile(prev =>
-            prev.uid === firebaseUser.uid
+            prev.uid === firebaseUser?.uid
               ? {
                   ...prev,
                   currentGlobalRank: standing.globalRank,
@@ -517,8 +519,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch (err) {
         console.error('Failed to load Firestore data:', err);
         if (isMounted) {
+          const message = err instanceof Error ? err.message : '';
           setDataError(
-            'डेटाबेस से परीक्षा व लीडरबोर्ड डेटा लोड नहीं हो सका। कृपया इंटरनेट या अनुमति जांचकर पुनः प्रयास करें। (Failed to load data from Firestore. Please retry.)'
+            message || 'डेटाबेस से परीक्षा व लीडरबोर्ड डेटा लोड नहीं हो सका। कृपया इंटरनेट या अनुमति जांचकर पुनः प्रयास करें। (Failed to load data. Please retry.)'
           );
         }
       } finally {
@@ -775,7 +778,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               }))
             : [];
 
-          const standing = latestRankMapRef.current[user.uid];
+          const publicLeaderboardId = myLeaderboardPublicIdRef.current;
+          const standing = publicLeaderboardId
+            ? latestRankMapRef.current[publicLeaderboardId]
+            : undefined;
           setStudentProfile({
             uid: user.uid,
             name: user.displayName || 'Candidate Aspirant',
@@ -894,7 +900,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    if (!test.questions || test.questions.length === 0) {
+    if (!test.totalQuestions || test.totalQuestions < 1) {
       showActionBanner(
         'warning',
         `परीक्षा '${test.title}' में अभी कोई प्रश्न उपलब्ध नहीं है।`
@@ -937,22 +943,79 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setActiveSection('exam');
   };
 
-  const beginExamination = () => {
-    if (!activeExam.test) return;
-    const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
-    const session = initializeExamSession(activeExam.test, uid);
-    const remainingSecs = Math.max(0, Math.floor((session.serverDeadlineMs - Date.now()) / 1000));
+  const beginExamination = async () => {
+    if (!activeExam.test || isStartingExamRef.current) return;
+    isStartingExamRef.current = true;
+    try {
+      const session = await startTrustedExam(activeExam.test.id);
+      const uid = auth.currentUser?.uid;
+      if (!uid) throw new Error('Please sign in again before starting this examination.');
+      const initialStates: Record<string, QuestionState> = {};
+      session.test.questions.forEach((question, index) => {
+        initialStates[question.id] = index === 0 ? 'not_answered' : 'not_visited';
+      });
+      let answers: Record<string, StudentResponseKey> = {};
+      let questionStates = initialStates;
+      let currentQuestionIndex = 0;
+      try {
+        const saved = localStorage.getItem(`active_session_${session.test.id}_${uid}`);
+        const previous = saved ? JSON.parse(saved) as {
+          startedAt?: string;
+          serverDeadlineMs?: number;
+          answers?: Record<string, StudentResponseKey>;
+          questionStates?: Record<string, QuestionState>;
+          currentQuestionIndex?: number;
+        } : null;
+        if (previous?.startedAt === session.startedAt && previous.serverDeadlineMs === session.deadlineMs) {
+          answers = Object.fromEntries(
+            Object.entries(previous.answers || {}).filter(([id, answer]) =>
+              session.test.questions.some(question => question.id === id) && ['A', 'B', 'C', 'D', 'E'].includes(answer)
+            )
+          );
+          questionStates = { ...initialStates };
+          for (const [id, state] of Object.entries(previous.questionStates || {})) {
+            if (id in questionStates && ['answered', 'not_answered', 'not_visited', 'marked_for_review', 'answered_and_marked'].includes(state)) {
+              questionStates[id] = state;
+            }
+          }
+          currentQuestionIndex = Math.max(0, Math.min(
+            session.test.questions.length - 1,
+            Number(previous.currentQuestionIndex) || 0
+          ));
+        }
+      } catch {
+        // Ignore a malformed local resume record; the server session remains authoritative.
+      }
+      const remainingSeconds = Math.max(0, Math.floor((session.deadlineMs - Date.now()) / 1000));
 
-    setActiveExam(prev => ({
-      ...prev,
-      status: 'in_progress',
-      answers: session.answers,
-      questionStates: session.questionStates,
-      currentQuestionIndex: session.currentQuestionIndex,
-      serverDeadlineMs: session.serverDeadlineMs,
-      startedAt: session.startedAt,
-      remainingSeconds: remainingSecs
-    }));
+      activeExamSessionIdRef.current = session.sessionId;
+      activeExamTestRef.current = session.test as Test;
+      myLeaderboardPublicIdRef.current = session.leaderboardPublicId;
+      persistExamSession(session.test.id, uid, {
+        startedAt: session.startedAt,
+        serverDeadlineMs: session.deadlineMs,
+        answers,
+        questionStates,
+        currentQuestionIndex,
+        isSubmitted: false
+      });
+      setActiveExam(prev => ({
+        ...prev,
+        test: session.test,
+        status: 'in_progress',
+        answers,
+        questionStates,
+        currentQuestionIndex,
+        serverDeadlineMs: session.deadlineMs,
+        startedAt: session.startedAt,
+        remainingSeconds
+      }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The examination could not be started.';
+      showActionBanner('error', message);
+    } finally {
+      isStartingExamRef.current = false;
+    }
   };
 
   const selectAnswer = (questionId: string, option: StudentResponseKey) => {
@@ -1103,23 +1166,23 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const submitTest = async () => {
     if (isSubmittingRef.current) return;
-    const fullTest = activeExamTestRef.current;
-    if (!fullTest || !activeExam.test) return;
+    const examTest = activeExam.test;
+    const sessionId = activeExamSessionIdRef.current;
+    if (!examTest || !sessionId) return;
     const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
 
     isSubmittingRef.current = true;
     try {
-      const attemptResult = await calculateAndPersistTestResult(
-        fullTest,
-        studentProfile,
-        activeExam.answers,
-        activeExam.questionStates,
-        activeExam.startedAt,
-        activeExam.serverDeadlineMs,
-        platformSettings
-      );
+      const { attempt: attemptResult, reviewTest, leaderboardPublicId } = await submitTrustedExam({
+        sessionId,
+        answers: activeExam.answers,
+        questionStates: activeExam.questionStates
+      });
 
-      clearExamSession(fullTest.id, uid);
+      activeExamTestRef.current = reviewTest;
+      activeExamSessionIdRef.current = null;
+      myLeaderboardPublicIdRef.current = leaderboardPublicId;
+      clearExamSession(examTest.id, uid);
       setCompletedAttempts(prev => [attemptResult, ...prev]);
 
       // Refresh public leaderboards cleanly after submission
@@ -1131,7 +1194,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setDailyLeaderboardState(computed.daily);
           setWeeklyLeaderboardState(computed.weekly);
           setGlobalLeaderboardState(computed.global);
-          const standing = uid ? computed.rankByStudentId[uid] : undefined;
+          const standing = myLeaderboardPublicIdRef.current
+            ? computed.rankByStudentId[myLeaderboardPublicIdRef.current]
+            : undefined;
           if (standing) {
             setStudentProfile(prev => ({
               ...prev,
@@ -1159,10 +1224,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           currentWeeklyPoints: prev.currentWeeklyPoints + pointsEarned,
           recentTestActivity: [
             {
-              testName: fullTest.title,
+              testName: examTest.title,
               date: 'Just now',
               score: attemptResult.obtainedMarks,
-              maxScore: fullTest.maxMarks,
+              maxScore: examTest.maxMarks,
               accuracy: attemptResult.accuracy
             },
             ...prev.recentTestActivity.slice(0, 4)
@@ -1173,7 +1238,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       // Reveal full Test (with correctAnswer & explanation) ONLY now that exam is submitted
       setActiveExam(prev => ({
         ...prev,
-        test: fullTest,
+        test: reviewTest,
         status: 'submitted',
         lastAttemptResult: attemptResult,
         serverDeadlineMs: 0
@@ -1195,6 +1260,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       clearExamSession(activeExam.test.id, uid);
     }
     activeExamTestRef.current = null;
+    activeExamSessionIdRef.current = null;
     setActiveExam({
       test: null,
       status: 'idle',
@@ -1846,19 +1912,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     // 1. Save to users/{uid} safely merging any pre-existing metadata
     await setDoc(doc(db, 'users', user.uid), userData, { merge: true });
 
-    // 2. Initialize studentProfiles/{uid} if absent
-    await setDoc(doc(db, 'studentProfiles', user.uid), {
-      uid: user.uid,
-      rankTitle: isTeacherRequest ? 'Teacher Applicant (Student Access)' : 'Academy Aspirant',
-      totalTestsAttempted: 0,
-      totalQuestionsSolved: 0,
-      averageAccuracy: 0,
-      lifetimePoints: 0,
-      currentDailyPoints: 0,
-      currentWeeklyPoints: 0,
-      currentGlobalRank: 0,
-      streakDays: 0
-    }, { merge: true });
+    // 2. Create the student profile only once. Re-running role setup must not
+    // reset scores earned by a returning student.
+    const studentProfileRef = doc(db, 'studentProfiles', user.uid);
+    await runTransaction(db, async transaction => {
+      const profileSnapshot = await transaction.get(studentProfileRef);
+      if (!profileSnapshot.exists()) {
+        transaction.set(studentProfileRef, {
+          uid: user.uid,
+          rankTitle: isTeacherRequest ? 'Teacher Applicant (Student Access)' : 'Academy Aspirant',
+          totalTestsAttempted: 0,
+          totalQuestionsSolved: 0,
+          averageAccuracy: 0,
+          lifetimePoints: 0,
+          currentDailyPoints: 0,
+          currentWeeklyPoints: 0,
+          currentGlobalRank: 0,
+          streakDays: 0
+        });
+      }
+    });
 
     // 3. If requesting Teacher access, create teacherProfiles/{uid} with Pending status
     if (isTeacherRequest) {
@@ -2001,9 +2074,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const addAuditLog = (log: Omit<AdminAuditLog, 'id' | 'timestamp'>) => {
     const newLog: AdminAuditLog = {
       ...log,
-      id: `log-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      ipAddress: '127.0.0.1'
+      id: `log-${crypto.randomUUID()}`,
+      timestamp: new Date().toISOString()
     };
     setAuditLogs(prev => [newLog, ...prev.slice(0, 49)]);
     if (auth.currentUser) {

@@ -216,10 +216,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <Users className="w-4 h-4 text-blue-400" />
           </div>
           <div className="text-2xl font-mono font-extrabold text-white">{allStudents.length}</div>
-          <div className="text-[10px] text-emerald-400 flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            100% Verified
-          </div>
+          <div className="text-[10px] text-slate-400">Current registered student records</div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1 hover:border-[#FF8C32]/30 transition">

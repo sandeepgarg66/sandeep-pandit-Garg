@@ -1,35 +1,55 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { QuizProvider, useQuiz } from './context/QuizContext';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
 import { QuickCategories } from './components/QuickCategories';
 import { NewTestsSection } from './components/NewTestsSection';
 import { LeaderboardSection } from './components/LeaderboardSection';
-import { SearchModal } from './components/SearchModal';
 import { Footer } from './components/Footer';
 
 // Student Panel Components
-import { StudentLayout } from './components/StudentPanel/StudentLayout';
-import { StudentDashboardHome } from './components/StudentPanel/StudentDashboardHome';
-import { StudentPractice } from './components/StudentPanel/StudentPractice';
-import { StudentPerformance } from './components/StudentPanel/StudentPerformance';
-import { StudentPreviousRank } from './components/StudentPanel/StudentPreviousRank';
-import { StudentBookmarks } from './components/StudentPanel/StudentBookmarks';
-import { StudentProfileSettings } from './components/StudentPanel/StudentProfileSettings';
+const StudentLayout = lazy(() => import('./components/StudentPanel/StudentLayout').then(module => ({ default: module.StudentLayout })));
+const StudentDashboardHome = lazy(() => import('./components/StudentPanel/StudentDashboardHome').then(module => ({ default: module.StudentDashboardHome })));
+const StudentPractice = lazy(() => import('./components/StudentPanel/StudentPractice').then(module => ({ default: module.StudentPractice })));
+const StudentPerformance = lazy(() => import('./components/StudentPanel/StudentPerformance').then(module => ({ default: module.StudentPerformance })));
+const StudentPreviousRank = lazy(() => import('./components/StudentPanel/StudentPreviousRank').then(module => ({ default: module.StudentPreviousRank })));
+const StudentBookmarks = lazy(() => import('./components/StudentPanel/StudentBookmarks').then(module => ({ default: module.StudentBookmarks })));
+const StudentProfileSettings = lazy(() => import('./components/StudentPanel/StudentProfileSettings').then(module => ({ default: module.StudentProfileSettings })));
 
 // Exam Engine Components
-import { TestInstructions } from './components/ExamEngine/TestInstructions';
-import { ExaminationScreen } from './components/ExamEngine/ExaminationScreen';
-import { TestResultScreen } from './components/ExamEngine/TestResultScreen';
+const TestInstructions = lazy(() => import('./components/ExamEngine/TestInstructions').then(module => ({ default: module.TestInstructions })));
+const ExaminationScreen = lazy(() => import('./components/ExamEngine/ExaminationScreen').then(module => ({ default: module.ExaminationScreen })));
+const TestResultScreen = lazy(() => import('./components/ExamEngine/TestResultScreen').then(module => ({ default: module.TestResultScreen })));
 
 // Teacher & Admin Panels + Auth Guards
-import { TeacherDashboard } from './components/TeacherPanel/TeacherDashboard';
-import { AdminDashboard } from './components/AdminPanel/AdminDashboard';
-import { AuthModal } from './components/Auth/AuthModal';
+const TeacherDashboard = lazy(() => import('./components/TeacherPanel/TeacherDashboard').then(module => ({ default: module.TeacherDashboard })));
+const AdminDashboard = lazy(() => import('./components/AdminPanel/AdminDashboard').then(module => ({ default: module.AdminDashboard })));
 import { TeacherPendingScreen } from './components/Auth/TeacherPendingScreen';
-import { RoleSelectionModal } from './components/Auth/RoleSelectionModal';
 import { AccessDeniedPage } from './components/Auth/AccessDeniedPage';
 import { SuspendedAccountScreen } from './components/Auth/SuspendedAccountScreen';
+
+const LazySearchModal = lazy(() => import('./components/SearchModal').then(module => ({ default: module.SearchModal })));
+const LazyAuthModal = lazy(() => import('./components/Auth/AuthModal').then(module => ({ default: module.AuthModal })));
+const LazyRoleSelectionModal = lazy(() => import('./components/Auth/RoleSelectionModal').then(module => ({ default: module.RoleSelectionModal })));
+
+function SearchModalHost() {
+  const { isSearchOpen } = useQuiz();
+  return isSearchOpen ? <Suspense fallback={null}><LazySearchModal /></Suspense> : null;
+}
+
+function AuthModalHost() {
+  const { isAuthModalOpen, closeAuthModal, authModalMode } = useQuiz();
+  return isAuthModalOpen ? (
+    <Suspense fallback={null}>
+      <LazyAuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+    </Suspense>
+  ) : null;
+}
+
+function RoleSelectionModalHost() {
+  const { isRoleSelectionModalOpen } = useQuiz();
+  return isRoleSelectionModalOpen ? <Suspense fallback={null}><LazyRoleSelectionModal /></Suspense> : null;
+}
 
 const PROTECTED_PRIVATE_STUDENT_SECTIONS = new Set([
   'student-dashboard',
@@ -58,9 +78,6 @@ function MainAppContent() {
   const {
     activeSection,
     activeExam,
-    isAuthModalOpen,
-    closeAuthModal,
-    authModalMode,
     firebaseUser,
     verifiedRole,
     accountStatus,
@@ -85,7 +102,7 @@ function MainAppContent() {
           <SuspendedAccountScreen />
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </div>
     );
   }
@@ -95,7 +112,7 @@ function MainAppContent() {
     return (
       <>
         <TestInstructions />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </>
     );
   }
@@ -108,7 +125,7 @@ function MainAppContent() {
     return (
       <>
         <TestResultScreen />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </>
     );
   }
@@ -123,7 +140,7 @@ function MainAppContent() {
     return (
       <>
         <AuthVerificationLoader />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </>
     );
   }
@@ -137,7 +154,7 @@ function MainAppContent() {
           <SuspendedAccountScreen />
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </div>
     );
   }
@@ -158,7 +175,7 @@ function MainAppContent() {
           )}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </div>
     );
   }
@@ -183,7 +200,7 @@ function MainAppContent() {
           )}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </div>
     );
   }
@@ -202,7 +219,7 @@ function MainAppContent() {
           )}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </div>
     );
   }
@@ -217,7 +234,7 @@ function MainAppContent() {
             <AccessDeniedPage requiredRole="student" attemptedSection={`/${activeSection}`} />
           </main>
           <Footer />
-          <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+          <AuthModalHost />
         </div>
       );
     }
@@ -235,7 +252,7 @@ function MainAppContent() {
           {activeSection === 'student-bookmarks' && <StudentBookmarks />}
           {activeSection === 'student-profile' && <StudentProfileSettings />}
         </StudentLayout>
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        <AuthModalHost />
       </div>
     );
   }
@@ -251,8 +268,7 @@ function MainAppContent() {
         <LeaderboardSection />
       </main>
       <Footer />
-      <SearchModal />
-      <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+      <AuthModalHost />
     </div>
   );
 }
@@ -260,9 +276,15 @@ function MainAppContent() {
 export function App() {
   return (
     <QuizProvider>
-      <MainAppContent />
-      <SearchModal />
-      <RoleSelectionModal />
+      <Suspense fallback={
+        <div className="min-h-screen flex items-center justify-center bg-[#0B0F19] text-sm text-slate-300" role="status" aria-live="polite">
+          Loading your workspace…
+        </div>
+      }>
+        <MainAppContent />
+        <SearchModalHost />
+      </Suspense>
+      <RoleSelectionModalHost />
     </QuizProvider>
   );
 }

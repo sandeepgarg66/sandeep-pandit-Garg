@@ -251,7 +251,7 @@ export const TeacherDashboard: React.FC = () => {
               {firebaseUser?.displayName || 'Faculty Educator'}
             </h2>
             <p className="text-[11px] sm:text-xs text-slate-400 truncate">
-              {firebaseUser?.email || 'Department of Competitive Examination & Shastra Pedagogy'}
+              {firebaseUser?.email || 'Educator account'}
             </p>
           </div>
         </div>

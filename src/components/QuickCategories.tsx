@@ -20,7 +20,7 @@ export const QuickCategories: React.FC = () => {
       id: 'Daily Test',
       title: 'Daily Tests',
       subtitle: 'प्रतिदिन अभ्यास',
-      description: 'Quick morning speed drills with instant rank calculation to sharpen recall and exam reflexes.',
+      description: 'Browse short timed assessments when they are published to the test catalog.',
       icon: Clock,
       color: 'text-orange-400'
     },
@@ -28,7 +28,7 @@ export const QuickCategories: React.FC = () => {
       id: 'Weekly Test',
       title: 'Weekly Tests',
       subtitle: 'साप्ताहिक परीक्षा',
-      description: 'Full syllabus sectional drills held every weekend to consolidate weekly preparation.',
+      description: 'Find syllabus-based assessments when they are available in the catalog.',
       icon: Calendar,
       color: 'text-amber-400'
     },
@@ -36,7 +36,7 @@ export const QuickCategories: React.FC = () => {
       id: 'Mock Test',
       title: 'Mock Tests',
       subtitle: 'सम्पूर्ण मॉक टेस्ट',
-      description: 'Exact exam simulation matching real exam timeframes, question weights, and negative marking.',
+      description: 'Practice in a timed exam-style format using the scoring rules shown for each test.',
       icon: Award,
       color: 'text-rose-400'
     },
@@ -44,7 +44,7 @@ export const QuickCategories: React.FC = () => {
       id: 'PYQ Test',
       title: 'Previous Year Questions (PYQ)',
       subtitle: 'विगत वर्ष प्रश्न',
-      description: 'Authentic previous year question papers categorized by exam year with verified answer keys.',
+      description: 'Past-year assessments appear here after their sources and answer keys are reviewed and published.',
       icon: FileText,
       color: 'text-sky-400'
     },
@@ -52,7 +52,7 @@ export const QuickCategories: React.FC = () => {
       id: 'Chapter Test',
       title: 'Chapter Tests',
       subtitle: 'अध्याय-वार टेस्ट',
-      description: 'Micro-tests targeting single constitutional articles, physics formulas, or history dynasties.',
+      description: 'Open topic-focused tests that have been added to the published assessment catalog.',
       icon: Layers,
       color: 'text-emerald-400'
     },
@@ -60,7 +60,7 @@ export const QuickCategories: React.FC = () => {
       id: 'Subject-wise Test',
       title: 'Subject-wise Tests',
       subtitle: 'विषय-वार टेस्ट',
-      description: 'Deep-dive subject mastery evaluations across Polity, Science, Quant, History, and Reasoning.',
+      description: 'Browse published assessments grouped by their configured subject.',
       icon: BookMarked,
       color: 'text-purple-400'
     }
@@ -94,7 +94,7 @@ export const QuickCategories: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {categories.map((cat) => {
             const Icon = cat.icon;
-            const count = tests.filter(t => t.category === cat.id).length;
+            const count = tests.filter(t => t.status === 'Published' && t.category === cat.id).length;
 
             return (
               <div
@@ -124,7 +124,7 @@ export const QuickCategories: React.FC = () => {
                 </div>
 
                 <div className="pt-4 mt-4 border-t border-white/5 flex items-center justify-between text-xs text-slate-300 font-semibold group-hover:text-[#FF8C32]">
-                  <span>Explore Drills</span>
+                  <span>Browse assessments</span>
                   <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition" />
                 </div>
               </div>

@@ -22,8 +22,18 @@ interface StudentLayoutProps {
 }
 
 export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
-  const { activeSection, setActiveSection, studentProfile, verifiedRole, teacherStatus, setCurrentRole } = useQuiz();
+  const { activeSection, setActiveSection, studentProfile, firebaseUser, verifiedRole, teacherStatus, setCurrentRole } = useQuiz();
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+
+  const isGuest = !firebaseUser;
+  const hasLoadedProfile = !!firebaseUser && studentProfile.uid === firebaseUser.uid;
+  const displayName = isGuest
+    ? 'Guest'
+    : firebaseUser.displayName || (hasLoadedProfile ? studentProfile.name : 'Student');
+  const profilePhotoURL = hasLoadedProfile ? studentProfile.photoURL : '';
+  const rankLabel = !hasLoadedProfile || studentProfile.currentGlobalRank < 1
+    ? 'Not ranked yet'
+    : `Global Rank #${studentProfile.currentGlobalRank}`;
 
   const canAccessTeacherPanel = verifiedRole === 'teacher' || verifiedRole === 'admin';
   const handleGoTeacherWorkspace = () => {
@@ -66,7 +76,9 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
           <div className="min-w-0">
             <div className="text-xs font-bold text-white truncate">{currentTab.label}</div>
             <div className="text-[10px] text-slate-400 truncate">
-              {studentProfile.name} • #{studentProfile.currentGlobalRank || 1}
+              {isGuest ? 'Guest session' : hasLoadedProfile && studentProfile.currentGlobalRank > 0
+                ? `${displayName} • #${studentProfile.currentGlobalRank}`
+                : displayName}
             </div>
           </div>
         </div>
@@ -96,28 +108,28 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
             <div className="p-4 border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="relative shrink-0">
-                  {studentProfile.photoURL ? (
+                  {profilePhotoURL ? (
                     <img
-                      src={studentProfile.photoURL}
-                      alt={studentProfile.name}
+                      src={profilePhotoURL}
+                      alt={displayName}
                       className="w-10 h-10 rounded-full object-cover border-2 border-[#FF8C32]"
                     />
                   ) : (
                     <div className="w-10 h-10 rounded-full bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-bold text-sm flex items-center justify-center">
-                      {(studentProfile.name || 'A').charAt(0).toUpperCase()}
+                      displayName.charAt(0).toUpperCase()
                     </div>
                   )}
-                  <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-[#0B0F19]" />
+                  <span className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#0B0F19] ${isGuest ? 'bg-slate-500' : 'bg-emerald-500'}`} />
                 </div>
                 <div className="min-w-0">
                   <h4 className="font-heading font-bold text-xs text-white truncate">
-                    {studentProfile.name}
+                    {displayName}
                   </h4>
-                  <div className="text-[11px] text-[#FF8C32] font-semibold truncate">
+                  {hasLoadedProfile && <div className="text-[11px] text-[#FF8C32] font-semibold truncate">
                     {studentProfile.rankTitle}
-                  </div>
+                  </div>}
                   <div className="text-[10px] text-slate-400 font-mono">
-                    Global Rank #{studentProfile.currentGlobalRank}
+                    {isGuest ? 'Guest preview' : rankLabel}
                   </div>
                 </div>
               </div>
@@ -203,28 +215,28 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
         {/* Student Mini Card Header */}
         <div className="p-5 border-b border-white/10 flex items-center gap-3">
           <div className="relative">
-            {studentProfile.photoURL ? (
+            {profilePhotoURL ? (
               <img
-                src={studentProfile.photoURL}
-                alt={studentProfile.name}
+                src={profilePhotoURL}
+                alt={displayName}
                 className="w-11 h-11 rounded-full object-cover border-2 border-[#FF8C32]"
               />
             ) : (
               <div className="w-11 h-11 rounded-full bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-bold text-base flex items-center justify-center">
-                {(studentProfile.name || 'A').charAt(0).toUpperCase()}
+                displayName.charAt(0).toUpperCase()
               </div>
             )}
-            <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 border-2 border-[#0B0F19]" />
+            <span className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-[#0B0F19] ${isGuest ? 'bg-slate-500' : 'bg-emerald-500'}`} />
           </div>
           <div className="min-w-0">
             <h4 className="font-heading font-bold text-sm text-white truncate">
-              {studentProfile.name}
+              {displayName}
             </h4>
-            <div className="text-[11px] text-[#FF8C32] font-semibold truncate">
+            {hasLoadedProfile && <div className="text-[11px] text-[#FF8C32] font-semibold truncate">
               {studentProfile.rankTitle}
-            </div>
+            </div>}
             <div className="text-[10px] text-slate-400 font-mono">
-              Global Rank #{studentProfile.currentGlobalRank}
+              {isGuest ? 'Guest preview' : rankLabel}
             </div>
           </div>
         </div>

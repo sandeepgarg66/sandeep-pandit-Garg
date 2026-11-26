@@ -96,6 +96,10 @@ export function isAdminSdkConfigured(): boolean {
   return Boolean(auth && db);
 }
 
+export function getAdminFirestore(): Firestore | null {
+  return tryInitAdminSdk().db;
+}
+
 // ---------------------------------------------------------------------------
 // Cryptographic Firebase ID Token Verification (Google Public x509 Certs)
 // ---------------------------------------------------------------------------

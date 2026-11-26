@@ -36,7 +36,6 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<{ text: string;
     data: new Uint8Array(buffer),
     useSystemFonts: true,
     disableFontFace: true,
-    isEvalSupported: false,
     verbosity: 0
   });
 
@@ -67,7 +66,7 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<{ text: string;
       pageTexts.push(lines.filter(Boolean).join('\n'));
     }
   } finally {
-    await pdfDoc.destroy().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
   }
 
   return {
