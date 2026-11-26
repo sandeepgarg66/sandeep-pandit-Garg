@@ -20,12 +20,14 @@ export const ReportsAnalyticsView: React.FC = () => {
     : '0.0';
 
   const totalQuestionsEncountered = completedAttempts.reduce((acc, a) => acc + (a.correctCount + a.wrongCount + (a.unansweredCount || 0)), 0);
-  const totalOptionEUsed = completedAttempts.reduce((acc, a) => acc + (a.unansweredCount || 0), 0);
+  const totalOptionEUsed = completedAttempts.reduce(
+    (total, attempt) => total + Object.values(attempt.answers || {}).filter(answer => answer === 'E').length,
+    0
+  );
+  const totalUnanswered = completedAttempts.reduce((total, attempt) => total + (attempt.unansweredCount || 0), 0);
   const optionEAdoption = totalQuestionsEncountered > 0
     ? ((totalOptionEUsed / totalQuestionsEncountered) * 100).toFixed(1)
     : '0.0';
-
-  const completionRatio = totalAttempts > 0 ? '100%' : '0%';
 
   const avgTimeTakenSeconds = totalAttempts > 0
     ? Math.round(completedAttempts.reduce((acc, a) => acc + (a.timeTakenSeconds || 0), 0) / totalAttempts)
@@ -50,34 +52,34 @@ export const ReportsAnalyticsView: React.FC = () => {
           Institutional Reports & Performance Analytics
         </h2>
         <p className="text-xs text-slate-400 mt-0.5">
-          Real-time metrics on test participation, subject distribution, candidate accuracy benchmarks, and Option E usage telemetry.
+          Current metrics on submitted exam attempts, subject distribution, candidate accuracy, and explicit Option E selections.
         </p>
       </div>
 
       {/* Top 4 KPI Metrics */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
-          <span className="text-[10px] text-slate-400 uppercase font-semibold">Total Attempt Velocity</span>
+          <span className="text-[10px] text-slate-400 uppercase font-semibold">Submitted Assessments</span>
           <div className="text-2xl font-mono font-extrabold text-white">{totalAttempts}</div>
-          <div className="text-[10px] text-emerald-400 font-semibold">{totalAttempts > 0 ? `${totalAttempts} verified submissions` : 'Awaiting candidate submissions'}</div>
+          <div className="text-[10px] text-slate-400">Official exam results currently available</div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
-          <span className="text-[10px] text-slate-400 uppercase font-semibold">Mean Platform Accuracy</span>
+          <span className="text-[10px] text-slate-400 uppercase font-semibold">Mean Attempt Accuracy</span>
           <div className="text-2xl font-mono font-extrabold text-[#FF8C32]">{meanAccuracy}%</div>
-          <div className="text-[10px] text-slate-400">{totalAttempts > 0 ? 'Dynamic student average' : 'Awaiting submissions'}</div>
+          <div className="text-[10px] text-slate-400">Average accuracy across submitted exams</div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
           <span className="text-[10px] text-slate-400 uppercase font-semibold">Option E (OMR) Adoption</span>
           <div className="text-2xl font-mono font-extrabold text-amber-300">{optionEAdoption}%</div>
-          <div className="text-[10px] text-emerald-400">{totalOptionEUsed} safe unattempted selections</div>
+          <div className="text-[10px] text-slate-400">{totalOptionEUsed} explicit Option E selections</div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
-          <span className="text-[10px] text-slate-400 uppercase font-semibold">Completion Ratio</span>
-          <div className="text-2xl font-mono font-extrabold text-purple-300">{completionRatio}</div>
-          <div className="text-[10px] text-slate-400">{totalAttempts > 0 ? 'Full session submissions' : 'No drop-outs'}</div>
+          <span className="text-[10px] text-slate-400 uppercase font-semibold">Unanswered Questions</span>
+          <div className="text-2xl font-mono font-extrabold text-purple-300">{totalUnanswered}</div>
+          <div className="text-[10px] text-slate-400">Blank and Option E responses</div>
         </div>
       </div>
 
@@ -140,11 +142,11 @@ export const ReportsAnalyticsView: React.FC = () => {
 
               <div className="p-3.5 rounded-2xl bg-white/5 border border-white/5 flex items-center justify-between">
                 <div>
-                  <div className="font-bold text-white">Negative Mark Avoidance</div>
-                  <div className="text-[11px] text-slate-400">Option E selections protecting scores</div>
+                  <div className="font-bold text-white">Unanswered Responses</div>
+                  <div className="text-[11px] text-slate-400">Blank and Option E answers in submitted exams</div>
                 </div>
                 <span className="text-base font-mono font-bold text-amber-300">
-                  {totalOptionEUsed > 0 ? `${totalOptionEUsed} questions saved` : '0 questions'}
+                  {totalUnanswered} questions
                 </span>
               </div>
 
@@ -163,7 +165,7 @@ export const ReportsAnalyticsView: React.FC = () => {
           </div>
 
           <div className="p-3.5 rounded-2xl bg-purple-950/30 border border-purple-500/20 text-purple-200 text-xs">
-            <strong>Institutional Insight:</strong> Candidates who deliberately utilize <strong>Option E</strong> for uncertain questions scored on average <strong>18% higher net marks</strong> by preventing negative deductions.
+            <strong>Report note:</strong> These figures summarize submitted exam attempts. Unsubmitted or abandoned exam sessions are not included.
           </div>
         </div>
       </div>
