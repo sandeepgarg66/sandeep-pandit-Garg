@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ShieldAlert, Clock, CheckCircle2, AlertTriangle, ArrowLeft, Play, Flame } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { getAssessmentDisplayTitle } from '../../lib/assessmentTitle';
 
 export const TestInstructions: React.FC = () => {
   const { activeExam, beginExamination, cancelExam, studentProfile } = useQuiz();
@@ -19,7 +20,7 @@ export const TestInstructions: React.FC = () => {
               Official Examination Briefing
             </span>
             <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white truncate">
-              {test.title}
+              {getAssessmentDisplayTitle(test)}
             </h2>
             <p className="text-xs text-slate-400">
               Subject: <strong className="text-slate-200">{test.subject}</strong> • Topic: <strong className="text-slate-200">{test.topic}</strong>

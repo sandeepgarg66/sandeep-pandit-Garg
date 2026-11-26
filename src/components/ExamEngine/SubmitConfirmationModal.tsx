@@ -1,6 +1,7 @@
 import React from 'react';
 import { Send, AlertTriangle, CheckCircle, HelpCircle, X } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { getAssessmentDisplayTitle } from '../../lib/assessmentTitle';
 
 interface SubmitConfirmationModalProps {
   isOpen: boolean;
@@ -48,7 +49,7 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
               <h3 className="font-heading font-bold text-lg text-white">
                 Final Examination Submission
               </h3>
-              <p className="text-xs text-slate-400">{test.title}</p>
+              <p className="text-xs text-slate-400">{getAssessmentDisplayTitle(test)}</p>
             </div>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-white transition">

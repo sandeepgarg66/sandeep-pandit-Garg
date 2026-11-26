@@ -1,6 +1,7 @@
 import React from 'react';
 import { Search, X, Clock, ArrowRight, Play, BookOpen } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
+import { getAssessmentDisplayTitle } from '../lib/assessmentTitle';
 
 export const SearchModal: React.FC = () => {
   const { isSearchOpen, setIsSearchOpen, searchQuery, setSearchQuery, tests, startTestInstructions, setActiveSection } = useQuiz();
@@ -8,7 +9,7 @@ export const SearchModal: React.FC = () => {
   if (!isSearchOpen) return null;
 
   const results = tests.filter(t =>
-    t.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    getAssessmentDisplayTitle(t).toLowerCase().includes(searchQuery.toLowerCase()) ||
     t.subject.toLowerCase().includes(searchQuery.toLowerCase()) ||
     t.topic.toLowerCase().includes(searchQuery.toLowerCase()) ||
     t.category.toLowerCase().includes(searchQuery.toLowerCase())
@@ -60,7 +61,7 @@ export const SearchModal: React.FC = () => {
                     <span className="text-slate-400">{test.subject}</span>
                   </div>
                   <h4 className="font-bold text-xs sm:text-sm text-white truncate">
-                    {test.title}
+                    {getAssessmentDisplayTitle(test)}
                   </h4>
                   <div className="flex items-center gap-3 text-[11px] text-slate-400 font-mono">
                     <span>{test.totalQuestions} Qs</span>

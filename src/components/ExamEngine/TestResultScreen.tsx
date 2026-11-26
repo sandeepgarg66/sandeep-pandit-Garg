@@ -13,6 +13,7 @@ import {
   Home
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { getAssessmentDisplayTitle } from '../../lib/assessmentTitle';
 
 export const TestResultScreen: React.FC = () => {
   const { activeExam, cancelExam, setActiveSection, toggleBookmark, isBookmarked } = useQuiz();
@@ -35,7 +36,7 @@ export const TestResultScreen: React.FC = () => {
               Official Assessment Result
             </span>
             <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white mt-2 truncate">
-              {result.testTitle}
+              {getAssessmentDisplayTitle(test)}
             </h2>
             <p className="text-xs text-slate-400">
               Candidate: <strong className="text-slate-200">{result.studentName}</strong> • Category: <strong className="text-[#FF8C32]">{result.category}</strong>

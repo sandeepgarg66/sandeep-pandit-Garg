@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { Test, TestCategory } from '../types/quiz';
+import { getAssessmentDisplayTitle } from '../lib/assessmentTitle';
 
 interface NewTestsSectionProps {
   limit?: number;
@@ -65,7 +66,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
       // Search keyword
       if (
         searchKeyword.trim() &&
-        !test.title.toLowerCase().includes(searchKeyword.toLowerCase()) &&
+        !getAssessmentDisplayTitle(test).toLowerCase().includes(searchKeyword.toLowerCase()) &&
         !test.topic.toLowerCase().includes(searchKeyword.toLowerCase()) &&
         !test.subject.toLowerCase().includes(searchKeyword.toLowerCase())
       ) {
@@ -271,7 +272,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
 
                   <div>
                     <h3 className="font-heading text-lg font-bold text-white group-hover:text-[#FF8C32] transition line-clamp-2">
-                      {test.title}
+                      {getAssessmentDisplayTitle(test)}
                     </h3>
                     <p className="text-xs text-slate-400 mt-1 line-clamp-2 leading-relaxed">
                       {test.description}

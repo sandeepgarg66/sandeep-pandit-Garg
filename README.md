@@ -23,7 +23,7 @@ Before opening the site to real candidates:
 2. Deploy the Express server over HTTPS. A static-only hosting setup cannot serve `/api/exams/*` or `/api/leaderboard*`.
 3. Run `firestore.rules` against a staging Firebase Emulator project and confirm student, teacher, admin, profile, exam, and attempt access. These local rules are not deployed automatically.
 4. Exercise registration, teacher approval, test publishing, one-attempt locking, expiry, reconnect/resume, scoring, negative marking, answer review, and leaderboard updates with staging accounts.
-5. Review test content for empty assessments and placeholder questions. Keep real student data out of staging and never clear production collections as part of verification.
+5. Review test content for empty assessments, placeholder questions, and placeholder titles such as “Untitled Assessment” before publication. The public interface falls back to subject/topic labels, but an authorized educator or admin must correct the actual test title. Keep real student data out of staging and never clear production collections as part of verification.
 6. Add and review the site's privacy notice, terms, retention, account deletion/export process, and AI-import disclosure before collecting real student data.
 
 Gemini question generation is disabled by default with `GEMINI_QUESTION_GENERATION_ENABLED=false`. The current [Gemini API Additional Terms](https://aistudio.google.com/docs/terms) say API clients must not be directed to or likely accessed by people under 18. Confirm the intended audience is eligible before enabling the feature; manual question entry and document import do not depend on this flag.

@@ -18,6 +18,7 @@ import {
 import { useQuiz } from '../../context/QuizContext';
 import { QuestionState, StudentResponseKey } from '../../types/quiz';
 import { SubmitConfirmationModal } from './SubmitConfirmationModal';
+import { getAssessmentDisplayTitle } from '../../lib/assessmentTitle';
 
 export const ExaminationScreen: React.FC = () => {
   const {
@@ -90,7 +91,7 @@ export const ExaminationScreen: React.FC = () => {
             </div>
             <div className="min-w-0 flex-1">
               <h2 className="font-heading font-bold text-xs sm:text-base text-white truncate">
-                {test.title}
+                {getAssessmentDisplayTitle(test)}
               </h2>
               <div className="text-[9px] sm:text-xs text-slate-400 flex items-center gap-1.5 truncate">
                 <span className="hidden sm:inline">Candidate: <strong className="text-slate-200">{studentProfile.name.split(' ')[0]}</strong></span>
