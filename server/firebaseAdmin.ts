@@ -291,6 +291,20 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
   }
 
   async deleteAccountData(uid: string, auditLogCreate: AdminAuditLog): Promise<boolean> {
+    // Block the account before touching Auth or profile data. If a later step
+    // fails, the account stays suspended and an administrator can safely retry.
+    await this.db.collection('users').doc(uid).set(
+      { accountStatus: 'Suspended', updatedAt: new Date().toISOString() },
+      { merge: true }
+    );
+
+    try {
+      await this.auth.deleteUser(uid);
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
+      if (code !== 'auth/user-not-found') throw err;
+    }
+
     const batch = this.db.batch();
     batch.delete(this.db.collection('users').doc(uid));
     batch.delete(this.db.collection('teacherProfiles').doc(uid));
@@ -300,11 +314,6 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
       stripUndefined(auditLogCreate as unknown as Record<string, unknown>)
     );
     await batch.commit();
-    try {
-      await this.auth.deleteUser(uid);
-    } catch (err) {
-      console.warn('Auth user delete notice (user may already be removed):', err);
-    }
     return true;
   }
 

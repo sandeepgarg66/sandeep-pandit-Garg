@@ -281,6 +281,28 @@ function resolveSectionFromLocation(): string {
 
 const QuizContext = createContext<QuizContextType | undefined>(undefined);
 
+function localCalendarDay(date: Date): string {
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+function calculateAttemptStreakDays(attempts: TestAttempt[], now = new Date()): number {
+  const submittedDays = new Set<string>();
+  for (const attempt of attempts) {
+    const submittedAt = new Date(attempt.submittedAt);
+    if (Number.isFinite(submittedAt.getTime())) submittedDays.add(localCalendarDay(submittedAt));
+  }
+
+  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (!submittedDays.has(localCalendarDay(day))) day.setDate(day.getDate() - 1);
+
+  let streakDays = 0;
+  while (submittedDays.has(localCalendarDay(day))) {
+    streakDays += 1;
+    day.setDate(day.getDate() - 1);
+  }
+  return streakDays;
+}
+
 export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [currentRole, setCurrentRoleState] = useState<UserRole>('student');
   const [verifiedRole, setVerifiedRole] = useState<UserRole | null>(null);
@@ -757,10 +779,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           const totalSolved = userAttempts
             ? userAttempts.reduce((acc, a) => acc + (a.correctCount + a.wrongCount), 0)
             : 0;
-          const avgAcc =
-            totalAttempts > 0
-              ? Math.round((userAttempts.reduce((acc, a) => acc + a.accuracy, 0) / totalAttempts) * 10) / 10
-              : 0;
+          const totalCorrect = userAttempts.reduce((acc, attempt) => acc + attempt.correctCount, 0);
+          const avgAcc = totalSolved > 0 ? Math.round((totalCorrect / totalSolved) * 1000) / 10 : 0;
           const pts = userAttempts
             ? userAttempts.reduce((acc, a) => acc + Math.round(a.obtainedMarks * 10), 0)
             : 0;
@@ -797,7 +817,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             currentDailyPoints: standing?.dailyPoints || 0,
             currentWeeklyPoints: standing?.weeklyPoints || 0,
             currentGlobalRank: standing?.globalRank || 0,
-            streakDays: totalAttempts > 0 ? 1 : 0,
+            streakDays: calculateAttemptStreakDays(userAttempts),
             recentTestActivity: recentActs
           });
         } finally {
@@ -1183,7 +1203,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       activeExamSessionIdRef.current = null;
       myLeaderboardPublicIdRef.current = leaderboardPublicId;
       clearExamSession(examTest.id, uid);
-      setCompletedAttempts(prev => [attemptResult, ...prev]);
+      const alreadyCounted = completedAttempts.some(attempt => attempt.id === attemptResult.id);
+      const updatedAttempts = [
+        ...(alreadyCounted ? completedAttempts : [attemptResult, ...completedAttempts])
+      ].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+      setCompletedAttempts(updatedAttempts);
 
       // Refresh public leaderboards cleanly after submission
       fetchLeaderboardEntries()
@@ -1209,31 +1233,39 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         .catch(() => {});
 
       const pointsEarned = Math.round(attemptResult.obtainedMarks * 10);
+      const totalAttemptedQuestions = updatedAttempts.reduce(
+        (total, attempt) => total + attempt.correctCount + attempt.wrongCount,
+        0
+      );
+      const totalCorrectAnswers = updatedAttempts.reduce((total, attempt) => total + attempt.correctCount, 0);
+      const overallAccuracy = totalAttemptedQuestions > 0
+        ? Math.round((totalCorrectAnswers / totalAttemptedQuestions) * 1000) / 10
+        : 0;
+      const lifetimePoints = updatedAttempts.reduce((total, attempt) => total + Math.round(attempt.obtainedMarks * 10), 0);
+      const recentActivity = updatedAttempts.slice(0, 5).map(attempt => ({
+        testName: attempt.testTitle,
+        date: new Date(attempt.submittedAt).toLocaleDateString('en-GB', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric'
+        }),
+        score: attempt.obtainedMarks,
+        maxScore: attempt.maxMarks,
+        accuracy: attempt.accuracy
+      }));
 
-      // Update Student Profile Stats locally alongside Firestore persistence
-      setStudentProfile(prev => {
-        const newTotal = prev.totalTestsAttempted + 1;
-        const newPoints = prev.lifetimePoints + pointsEarned;
-        return {
-          ...prev,
-          totalTestsAttempted: newTotal,
-          totalQuestionsSolved:
-            prev.totalQuestionsSolved + (attemptResult.correctCount + attemptResult.wrongCount),
-          lifetimePoints: newPoints,
-          currentDailyPoints: prev.currentDailyPoints + pointsEarned,
-          currentWeeklyPoints: prev.currentWeeklyPoints + pointsEarned,
-          recentTestActivity: [
-            {
-              testName: examTest.title,
-              date: 'Just now',
-              score: attemptResult.obtainedMarks,
-              maxScore: examTest.maxMarks,
-              accuracy: attemptResult.accuracy
-            },
-            ...prev.recentTestActivity.slice(0, 4)
-          ]
-        };
-      });
+      // Recompute from saved attempts so retries cannot inflate student statistics.
+      setStudentProfile(prev => ({
+        ...prev,
+        totalTestsAttempted: updatedAttempts.length,
+        totalQuestionsSolved: totalAttemptedQuestions,
+        averageAccuracy: overallAccuracy,
+        lifetimePoints,
+        currentDailyPoints: alreadyCounted ? prev.currentDailyPoints : prev.currentDailyPoints + pointsEarned,
+        currentWeeklyPoints: alreadyCounted ? prev.currentWeeklyPoints : prev.currentWeeklyPoints + pointsEarned,
+        streakDays: calculateAttemptStreakDays(updatedAttempts),
+        recentTestActivity: recentActivity
+      }));
 
       // Reveal full Test (with correctAnswer & explanation) ONLY now that exam is submitted
       setActiveExam(prev => ({

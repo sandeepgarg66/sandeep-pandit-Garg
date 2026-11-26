@@ -93,7 +93,9 @@ export const StudentDashboardHome: React.FC = () => {
                   {studentProfile.rankTitle}
                 </span>
                 <span className="text-xs text-slate-400 font-mono">
-                  {studentProfile.streakDays > 0 ? `${studentProfile.streakDays} Days Continuous Streak 🔥` : 'Ready to start'}
+                  {studentProfile.streakDays > 0
+                    ? `${studentProfile.streakDays} day${studentProfile.streakDays === 1 ? '' : 's'} active streak 🔥`
+                    : studentProfile.totalTestsAttempted > 0 ? 'No active streak' : 'Start your streak'}
                 </span>
               </div>
               <h2 className="font-heading text-2xl sm:text-3xl font-extrabold text-white mt-1">

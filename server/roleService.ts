@@ -612,6 +612,13 @@ export async function executeDeleteUserAccount(params: {
   const { callerToken, store, body, ipAddress } = params;
   const caller = await resolveVerifiedCallerAdmin(callerToken, store);
 
+  if (store.mode !== 'admin_sdk' || !store.deleteAccountData) {
+    throw new RoleServiceHttpError(
+      503,
+      'Permanent account deletion requires the server Firebase Admin SDK. No account data was changed.'
+    );
+  }
+
   if (body.confirmDelete !== true) {
     throw new RoleServiceHttpError(400, 'Explicit destructive confirmation is required to delete a user account.');
   }
@@ -663,9 +670,7 @@ export async function executeDeleteUserAccount(params: {
     category: 'account_status'
   };
 
-  if (store.deleteAccountData) {
-    await store.deleteAccountData(targetUid, auditLog);
-  }
+  await store.deleteAccountData(targetUid, auditLog);
 
   return { success: true, targetUid, auditLog };
 }

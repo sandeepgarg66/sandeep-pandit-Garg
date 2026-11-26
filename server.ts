@@ -68,9 +68,8 @@ async function authenticateRequest(req: Request) {
     const callerToken = await verifyCallerFirebaseIdToken(token);
     const store = createRoleStoreForCaller(token);
     return { callerToken, store };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Invalid or expired Firebase ID token.';
-    throw new RoleServiceHttpError(401, `Unauthorized: ${msg}`);
+  } catch {
+    throw new RoleServiceHttpError(401, 'Unauthorized: Invalid or expired Firebase ID token.');
   }
 }
 
