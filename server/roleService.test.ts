@@ -228,3 +228,21 @@ test('executeDeleteUserAccount requires explicit confirmDelete and protects last
   assert.equal(users.has('student-1'), false);
   assert.equal(auditLogs[0].actionPerformed, 'Delete User Account');
 });
+
+test('executeDeleteUserAccount fails closed without Firebase Admin SDK', async () => {
+  const { store, users, auditLogs } = createInMemoryStore(makeSeedUsers());
+  const fallbackStore: RoleStoreAdapter = { ...store, mode: 'verified_token_rest' };
+
+  await assert.rejects(
+    () =>
+      executeDeleteUserAccount({
+        callerToken: adminCallerToken,
+        store: fallbackStore,
+        body: { targetUid: 'student-1', confirmDelete: true }
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 503
+  );
+
+  assert.equal(users.has('student-1'), true);
+  assert.equal(auditLogs.length, 0);
+});
