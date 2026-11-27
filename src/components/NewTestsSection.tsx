@@ -275,7 +275,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                       {getAssessmentDisplayTitle(test)}
                     </h3>
                     <p className="text-xs text-slate-400 mt-1 line-clamp-2 leading-relaxed">
-                      {test.description}
+                      {test.description && test.description.trim().length > 2 && !/^(?:x|mm)$/i.test(test.description.trim()) ? test.description : null}
                     </p>
                   </div>
 
