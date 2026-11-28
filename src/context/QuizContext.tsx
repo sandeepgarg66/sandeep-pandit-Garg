@@ -1930,12 +1930,16 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       email: user.email || '',
       photoURL: user.photoURL || existingData?.photoURL || '',
       role: finalRole,
-      requestedRole: isOwner ? undefined : role,
+      ...(!isOwner ? { requestedRole: role } : {}),
       accountStatus: 'Active',
       teacherApprovalStatus: approvalStatus,
-      qualification: isTeacherRequest ? (details?.qualification?.trim() || 'Academic Faculty') : undefined,
-      specialization: isTeacherRequest ? (details?.specialization?.trim() || 'General Studies & CSAT') : undefined,
-      appliedAt: isTeacherRequest ? nowIso : undefined,
+      ...(isTeacherRequest
+        ? {
+            qualification: details?.qualification?.trim() || 'Academic Faculty',
+            specialization: details?.specialization?.trim() || 'General Studies & CSAT',
+            appliedAt: nowIso
+          }
+        : {}),
       lastLoginAt: nowIso,
       createdAt: existingData?.createdAt || nowIso,
       updatedAt: nowIso
