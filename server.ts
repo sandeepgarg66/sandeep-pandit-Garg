@@ -73,8 +73,7 @@ async function authenticateRequest(req: Request) {
   }
 }
 
-async function startServer() {
-  const app = express();
+const app = express();
   app.disable('x-powered-by');
   const proxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
   if (Number.isInteger(proxyHops) && proxyHops > 0 && proxyHops <= 5) {
@@ -269,31 +268,39 @@ async function startServer() {
     res.status(500).json({ error: 'The request could not be completed. Please try again.' });
   });
 
-  if (!IS_PRODUCTION) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa'
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get(/^(?!\/api(?:\/|$)).*/, (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  }
+export default app;
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `Sanskar-X-NarutoQuiz server listening on http://0.0.0.0:${PORT} (AdminSDK: ${
-        isAdminSdkConfigured() ? 'Configured' : 'Verified-Token REST mode'
-      })`
-    );
+// Vercel imports this Express app as a serverless function. Keep the local
+// Vite middleware and listener for `npm run dev` / `npm start` only.
+if (process.env.VERCEL !== '1') {
+  const attachLocalFrontend = async () => {
+    if (!IS_PRODUCTION) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa'
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get(/^(?!\/api(?:\/|$)).*/, (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(
+        `Sanskar-X-NarutoQuiz server listening on http://0.0.0.0:${PORT} (AdminSDK: ${
+          isAdminSdkConfigured() ? 'Configured' : 'Verified-Token REST mode'
+        })`
+      );
+    });
+  };
+
+  attachLocalFrontend().catch(err => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
   });
 }
 
-startServer().catch(err => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
