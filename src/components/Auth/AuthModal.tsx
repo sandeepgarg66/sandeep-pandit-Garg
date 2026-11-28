@@ -260,9 +260,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         photoURL: user.photoURL || '',
         accountStatus: 'Active',
         teacherApprovalStatus: isTeacherRequest ? 'Pending' : 'None',
-        qualification: isTeacherRequest ? (qualification.trim() || 'Academic Faculty') : undefined,
-        specialization: isTeacherRequest ? (specialization.trim() || 'Indian Polity & Governance') : undefined,
-        appliedAt: isTeacherRequest ? nowIso : undefined,
+        ...(isTeacherRequest
+          ? {
+              qualification: qualification.trim() || 'Academic Faculty',
+              specialization: specialization.trim() || 'Indian Polity & Governance',
+              appliedAt: nowIso
+            }
+          : {}),
         lastLoginAt: nowIso,
         createdAt: nowIso,
         updatedAt: nowIso
