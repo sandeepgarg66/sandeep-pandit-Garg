@@ -25,23 +25,73 @@ const EXCLUDED_BUILD_ONLY_PACKAGES = new Set([
   '@firebase/rules-unit-testing'
 ]);
 
-function createIsolatedRuntimeNodeModules(targetNodeModulesDir: string): void {
-  const sourceNodeModules = path.join(ROOT_DIR, 'node_modules');
+interface StageDependencyFsOps {
+  realpathSync: typeof fs.realpathSync;
+  statSync: typeof fs.statSync;
+  symlinkSync: typeof fs.symlinkSync;
+  copyFileSync: typeof fs.copyFileSync;
+}
+
+const DEFAULT_STAGE_FS_OPS: StageDependencyFsOps = {
+  realpathSync: fs.realpathSync,
+  statSync: fs.statSync,
+  symlinkSync: fs.symlinkSync,
+  copyFileSync: fs.copyFileSync
+};
+
+function stageDependencyEntry(
+  srcPath: string,
+  dstPath: string,
+  platform: NodeJS.Platform = process.platform,
+  ops: StageDependencyFsOps = DEFAULT_STAGE_FS_OPS
+): void {
+  const resolvedSrc = ops.realpathSync(srcPath);
+  const isDirectory = ops.statSync(resolvedSrc).isDirectory();
+
+  if (platform === 'win32') {
+    if (isDirectory) {
+      // NTFS directory junctions work on Windows 11 without Administrator privileges or Developer Mode.
+      ops.symlinkSync(resolvedSrc, dstPath, 'junction');
+    } else {
+      ops.copyFileSync(resolvedSrc, dstPath);
+    }
+    return;
+  }
+
+  ops.symlinkSync(resolvedSrc, dstPath, isDirectory ? 'dir' : 'file');
+}
+
+function createIsolatedRuntimeNodeModules(
+  targetNodeModulesDir: string,
+  sourceNodeModules: string = path.join(ROOT_DIR, 'node_modules'),
+  platform: NodeJS.Platform = process.platform
+): void {
   fs.mkdirSync(targetNodeModulesDir, { recursive: true });
 
   for (const entry of fs.readdirSync(sourceNodeModules, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
 
     if (entry.name.startsWith('@')) {
+      if (EXCLUDED_BUILD_ONLY_PACKAGES.has(entry.name)) {
+        continue;
+      }
       const scopeSrc = path.join(sourceNodeModules, entry.name);
+      if (!fs.statSync(scopeSrc).isDirectory()) {
+        continue;
+      }
       const scopeDst = path.join(targetNodeModulesDir, entry.name);
       fs.mkdirSync(scopeDst, { recursive: true });
       for (const scopedEntry of fs.readdirSync(scopeSrc, { withFileTypes: true })) {
+        if (scopedEntry.name.startsWith('.')) continue;
         const pkgName = `${entry.name}/${scopedEntry.name}`;
-        if (EXCLUDED_BUILD_ONLY_PACKAGES.has(entry.name) || EXCLUDED_BUILD_ONLY_PACKAGES.has(pkgName)) {
+        if (EXCLUDED_BUILD_ONLY_PACKAGES.has(pkgName)) {
           continue;
         }
-        fs.symlinkSync(path.join(scopeSrc, scopedEntry.name), path.join(scopeDst, scopedEntry.name));
+        stageDependencyEntry(
+          path.join(scopeSrc, scopedEntry.name),
+          path.join(scopeDst, scopedEntry.name),
+          platform
+        );
       }
       continue;
     }
@@ -49,7 +99,11 @@ function createIsolatedRuntimeNodeModules(targetNodeModulesDir: string): void {
     if (EXCLUDED_BUILD_ONLY_PACKAGES.has(entry.name)) {
       continue;
     }
-    fs.symlinkSync(path.join(sourceNodeModules, entry.name), path.join(targetNodeModulesDir, entry.name));
+    stageDependencyEntry(
+      path.join(sourceNodeModules, entry.name),
+      path.join(targetNodeModulesDir, entry.name),
+      platform
+    );
   }
 }
 
@@ -207,6 +261,10 @@ try {
   });
   assert.equal(adminRoleRes.status, 401);
 
+  // Confirm build-only TypeScript/loader dependencies remain absent inside isolated deployment dir
+  await assert.rejects(() => import('tsx'), { code: 'ERR_MODULE_NOT_FOUND' });
+  await assert.rejects(() => import('typescript'), { code: 'ERR_MODULE_NOT_FOUND' });
+
   // Also test real firebase-admin/auth loading in isolated runtime without private credentials/data
   const bundleMod = await import('./dist-server/apiApp.mjs');
   assert.equal(typeof bundleMod.createApiApp, 'function');
@@ -222,12 +280,19 @@ try {
 `
     );
 
-    const cleanEnv = {
+    const cleanEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH || '',
       VERCEL: '1',
       VERCEL_ENV: 'preview',
       NODE_ENV: 'production'
     };
+    if (process.platform === 'win32') {
+      for (const key of ['SystemRoot', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT'] as const) {
+        if (process.env[key]) {
+          cleanEnv[key] = process.env[key];
+        }
+      }
+    }
 
     const { stdout } = await execFileAsync(process.execPath, [runnerScript], {
       cwd: emptyCwdDir,
@@ -237,7 +302,73 @@ try {
     assert.equal(parsed.verified, true);
     assert.equal(parsed.loadedBeforeAuthCount, 0);
   } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('createIsolatedRuntimeNodeModules uses Windows directory junctions safely without admin rights and preserves targets on cleanup', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'narutoquiz-stage-deps-'));
+  const fakeSourceModules = path.join(tmpRoot, 'src-node-modules');
+  const fakeTargetModules = path.join(tmpRoot, 'dst-node-modules');
+
+  try {
+    const dirPkg = path.join(fakeSourceModules, 'runtime-pkg');
+    const scopedDirPkg = path.join(fakeSourceModules, '@babel', 'code-frame');
+    const excludedScopePkg = path.join(fakeSourceModules, '@esbuild', 'linux-x64');
+    const excludedTopPkg = path.join(fakeSourceModules, 'tsx');
+    const strayFilePkg = path.join(fakeSourceModules, 'single-file-entry.js');
+
+    fs.mkdirSync(dirPkg, { recursive: true });
+    fs.mkdirSync(scopedDirPkg, { recursive: true });
+    fs.mkdirSync(excludedScopePkg, { recursive: true });
+    fs.mkdirSync(excludedTopPkg, { recursive: true });
+    fs.writeFileSync(path.join(dirPkg, 'index.js'), 'export default 1;\n');
+    fs.writeFileSync(path.join(scopedDirPkg, 'index.js'), 'export default 2;\n');
+    fs.writeFileSync(strayFilePkg, 'export default 3;\n');
+
+    const recordedSyms: Array<{ src: string; dst: string; type?: fs.symlink.Type }> = [];
+    const recordedCopies: Array<{ src: string; dst: string }> = [];
+
+    stageDependencyEntry(scopedDirPkg, path.join(tmpRoot, 'win-dir-dst'), 'win32', {
+      realpathSync: fs.realpathSync,
+      statSync: fs.statSync,
+      symlinkSync: (target, linkPath, type) => {
+        recordedSyms.push({ src: String(target), dst: String(linkPath), type });
+      },
+      copyFileSync: (src, dst) => {
+        recordedCopies.push({ src: String(src), dst: String(dst) });
+      }
+    });
+    stageDependencyEntry(strayFilePkg, path.join(tmpRoot, 'win-file-dst'), 'win32', {
+      realpathSync: fs.realpathSync,
+      statSync: fs.statSync,
+      symlinkSync: (target, linkPath, type) => {
+        recordedSyms.push({ src: String(target), dst: String(linkPath), type });
+      },
+      copyFileSync: (src, dst) => {
+        recordedCopies.push({ src: String(src), dst: String(dst) });
+      }
+    });
+
+    assert.equal(recordedSyms.length, 1);
+    assert.equal(recordedSyms[0].type, 'junction');
+    assert.equal(recordedSyms[0].src, fs.realpathSync(scopedDirPkg));
+    assert.equal(recordedCopies.length, 1);
+    assert.equal(recordedCopies[0].src, fs.realpathSync(strayFilePkg));
+
+    createIsolatedRuntimeNodeModules(fakeTargetModules, fakeSourceModules, process.platform);
+    assert.equal(fs.existsSync(path.join(fakeTargetModules, '@babel', 'code-frame', 'index.js')), true);
+    assert.equal(fs.existsSync(path.join(fakeTargetModules, 'runtime-pkg', 'index.js')), true);
+    assert.equal(fs.existsSync(path.join(fakeTargetModules, 'single-file-entry.js')), true);
+    assert.equal(fs.existsSync(path.join(fakeTargetModules, 'tsx')), false);
+    assert.equal(fs.existsSync(path.join(fakeTargetModules, '@esbuild')), false);
+
+    // Removing the isolated target must never delete source package contents
+    fs.rmSync(fakeTargetModules, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    assert.equal(fs.existsSync(path.join(scopedDirPkg, 'index.js')), true);
+    assert.equal(fs.existsSync(path.join(dirPkg, 'index.js')), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
