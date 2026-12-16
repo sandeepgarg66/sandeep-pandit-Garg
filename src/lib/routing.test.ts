@@ -33,8 +33,9 @@ test('vercel.json configures SPA rewrite to index.html while preserving native /
   const vercelPath = path.resolve(process.cwd(), 'vercel.json');
   const parsed = JSON.parse(fs.readFileSync(vercelPath, 'utf-8'));
 
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].ts')), true);
-  assert.equal(parsed.functions?.['api/[...all].ts']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].ts')), false);
+  assert.equal(parsed.functions?.['api/[...all].js']?.includeFiles, 'firebase-applet-config.json');
 
   assert.ok(Array.isArray(parsed.rewrites) && parsed.rewrites.length >= 1);
   const pathStrippingApiRewrite = parsed.rewrites.find(
@@ -56,10 +57,24 @@ test('vercel.json configures SPA rewrite to index.html while preserving native /
   }
   assert.equal(matcher.test('/unknown-route'), true);
 
+  assert.equal(matcher.test('/api'), false);
   assert.equal(matcher.test('/api/health'), false);
   assert.equal(matcher.test('/api/contact'), false);
+  assert.equal(matcher.test('/api/exams/test-123/start'), false);
+  assert.equal(matcher.test('/api/exams/test-123/submit'), false);
+  assert.equal(matcher.test('/api/exams/test-123/review'), false);
   assert.equal(matcher.test('/api/ai/generate-questions'), false);
   assert.equal(matcher.test('/api/admin/users/auth-metadata'), false);
   assert.equal(matcher.test('/assets/index-abc123.js'), false);
   assert.equal(matcher.test('/assets/logo.png'), false);
+
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/index.js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/index.ts')), false);
+});
+
+test('TestResultScreen narrows SanitizedExamQuestion cleanly without unsafe Question casts', () => {
+  const resultScreenPath = path.resolve(process.cwd(), 'src/components/ExamEngine/TestResultScreen.tsx');
+  const source = fs.readFileSync(resultScreenPath, 'utf-8');
+  assert.equal(source.includes('as Question'), false, 'TestResultScreen must not cast sanitized questions as Question');
+  assert.equal(source.includes('hasRevealedQuestionKey'), true);
 });

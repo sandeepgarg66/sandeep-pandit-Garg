@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { User, Key, Check, Save, AlertTriangle } from 'lucide-react';
+import { User, Key, Check, Save, AlertTriangle, ShieldCheck } from 'lucide-react';
 import {
   updateProfile,
   updatePassword,
@@ -9,6 +9,8 @@ import {
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { useQuiz } from '../../context/QuizContext';
 import { auth, db } from '../../lib/firebase';
+import { hasPasswordProviderLinked, isEmailPasswordAuthEnabled } from '../../lib/authConfig';
+import { stripUndefinedDeep } from '../../lib/questionPersistence';
 
 export const StudentProfileSettings: React.FC = () => {
   const { studentProfile, setStudentProfile, firebaseUser, showActionBanner } = useQuiz();
@@ -22,6 +24,9 @@ export const StudentProfileSettings: React.FC = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
+
+  const canManagePassword =
+    isEmailPasswordAuthEnabled() && hasPasswordProviderLinked(firebaseUser?.providerData);
 
   useEffect(() => {
     setName(studentProfile.name);
@@ -54,7 +59,7 @@ export const StudentProfileSettings: React.FC = () => {
       return;
     }
 
-    if (newPassword && newPassword.length < 8) {
+    if (canManagePassword && newPassword && newPassword.length < 8) {
       setSaveError('नया पासवर्ड कम से कम 8 अक्षरों का होना चाहिए। (New password must be at least 8 characters.)');
       return;
     }
@@ -73,7 +78,7 @@ export const StudentProfileSettings: React.FC = () => {
         await updateProfile(user, { displayName: trimmedName });
       }
 
-      if (newPassword) {
+      if (canManagePassword && newPassword) {
         if (user.email) {
           if (!currentPassword) {
             throw new Error(
@@ -92,17 +97,17 @@ export const StudentProfileSettings: React.FC = () => {
       const existingData = existingSnap.exists() ? existingSnap.data() : {};
       await setDoc(
         doc(db, 'users', user.uid),
-        {
+        stripUndefinedDeep({
           id: existingData.id || user.uid,
           uid: existingData.uid || user.uid,
-          email: existingData.email || user.email || email,
+          email: existingData.email || user.email || email || '',
           role: existingData.role || 'student',
           name: trimmedName,
           displayName: trimmedName,
           examTarget,
           notificationsEnabled: notifications,
           updatedAt: nowIso
-        },
+        }),
         { merge: true }
       );
 
@@ -147,7 +152,7 @@ export const StudentProfileSettings: React.FC = () => {
           <span>Shinobi Account Credentials</span>
         </div>
         <h2 className="font-heading text-2xl sm:text-3xl font-extrabold text-white">
-          Profile & Examination Settings
+          Profile &amp; Examination Settings
         </h2>
         <p className="text-xs text-slate-400 mt-1">
           Manage your personal identity, target syllabus parameters, and account security settings.
@@ -182,10 +187,11 @@ export const StudentProfileSettings: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
+              <label htmlFor="profile-full-name" className="block text-xs font-bold text-slate-300 mb-1">
                 Full Name *
               </label>
               <input
+                id="profile-full-name"
                 type="text"
                 required
                 value={name}
@@ -195,10 +201,11 @@ export const StudentProfileSettings: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
+              <label htmlFor="profile-email" className="block text-xs font-bold text-slate-300 mb-1">
                 Registered Email (Verified)
               </label>
               <input
+                id="profile-email"
                 type="email"
                 disabled
                 value={email}
@@ -207,16 +214,17 @@ export const StudentProfileSettings: React.FC = () => {
             </div>
 
             <div className="sm:col-span-2">
-              <label className="block text-xs font-bold text-slate-300 mb-1">
+              <label htmlFor="profile-exam-target" className="block text-xs font-bold text-slate-300 mb-1">
                 Target Examination Focus
               </label>
               <select
+                id="profile-exam-target"
                 value={examTarget}
                 onChange={(e) => setExamTarget(e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
               >
-                <option value="UPSC CSE & State PSC Prelims">UPSC CSE & State PSC Prelims</option>
-                <option value="SSC CGL & Tier 1/2 Exams">SSC CGL & Central Recruitment Exams</option>
+                <option value="UPSC CSE & State PSC Prelims">UPSC CSE &amp; State PSC Prelims</option>
+                <option value="SSC CGL & Tier 1/2 Exams">SSC CGL &amp; Central Recruitment Exams</option>
                 <option value="Judicial Services Examination">State Judicial Services (Judiciary)</option>
                 <option value="Defense (CDS, NDA, AFCAT)">Defense Services (CDS, NDA, AFCAT)</option>
               </select>
@@ -228,36 +236,50 @@ export const StudentProfileSettings: React.FC = () => {
         <div className="glass-card p-6 sm:p-8 rounded-3xl border border-white/10 space-y-6">
           <h3 className="font-heading font-bold text-lg text-white border-b border-white/5 pb-3 flex items-center gap-2">
             <Key className="w-5 h-5 text-[#FF8C32]" />
-            <span>Security & Authentication</span>
+            <span>Security &amp; Authentication</span>
           </h3>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
-                Current Password
-              </label>
-              <input
-                type="password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Required only if changing password"
-                className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
-              />
-            </div>
+          {canManagePassword ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="profile-current-password" className="block text-xs font-bold text-slate-300 mb-1">
+                  Current Password
+                </label>
+                <input
+                  id="profile-current-password"
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Required only if changing password"
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
+                />
+              </div>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
-                New Shinobi Password
-              </label>
-              <input
-                type="password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
-                className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
-              />
+              <div>
+                <label htmlFor="profile-new-password" className="block text-xs font-bold text-slate-300 mb-1">
+                  New Shinobi Password
+                </label>
+                <input
+                  id="profile-new-password"
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
+                />
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-4 rounded-2xl bg-slate-900/70 border border-white/10 flex items-start gap-3 text-xs text-slate-300 leading-relaxed">
+              <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-white">Google Sign-In Active • गूगल सुरक्षा सक्रिय</p>
+                <p className="text-slate-400 mt-0.5">
+                  आपका खाता Google प्रमाणीकरण से सुरक्षित है। पासवर्ड प्रबंधन आपके Google खाते से नियंत्रित होता है। (Your account uses verified Google Sign-In; password changes are managed directly by Google.)
+                </p>
+              </div>
+            </div>
+          )}
 
           <div className="pt-2 flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs text-slate-300">
@@ -269,7 +291,7 @@ export const StudentProfileSettings: React.FC = () => {
                 className="rounded accent-[#FF8C32] w-4 h-4 cursor-pointer"
               />
               <label htmlFor="notif" className="cursor-pointer">
-                Receive notifications when new Daily & Weekly Tests are published
+                Receive notifications when new Daily &amp; Weekly Tests are published
               </label>
             </div>
           </div>

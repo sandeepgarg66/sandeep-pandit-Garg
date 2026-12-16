@@ -3,6 +3,7 @@
 interface ImportMetaEnv {
   readonly VITE_CONTACT_EMAIL?: string;
   readonly VITE_DISABLE_DEMO_MODE?: string;
+  readonly VITE_ENABLE_EMAIL_PASSWORD_AUTH?: string;
 }
 
 interface ImportMeta {

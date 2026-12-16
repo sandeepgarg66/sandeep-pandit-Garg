@@ -25,7 +25,8 @@ export const StudentDashboardHome: React.FC = () => {
     hasAttempted,
     verifiedRole,
     teacherStatus,
-    teacherRejectionReason
+    teacherRejectionReason,
+    officialExamServerStatus
   } = useQuiz();
 
   const nextUnattemptedTest = tests.find(
@@ -112,11 +113,19 @@ export const StudentDashboardHome: React.FC = () => {
 
           {nextUnattemptedTest && (
             <button
+              type="button"
+              disabled={officialExamServerStatus !== 'ready'}
               onClick={() => startTestInstructions(nextUnattemptedTest)}
-              className="px-5 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 text-slate-950 font-bold text-xs sm:text-sm shadow-md transition flex items-center gap-2 shrink-0 cursor-pointer"
+              className="px-5 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-md transition flex items-center gap-2 shrink-0 cursor-pointer"
             >
               <Zap className="w-4 h-4 fill-slate-950" />
-              <span>Resume Daily Assessment</span>
+              <span>
+                {officialExamServerStatus === 'ready'
+                  ? 'Resume Daily Assessment'
+                  : officialExamServerStatus === 'checking'
+                  ? 'Checking Exam Service…'
+                  : 'Exam Service Offline'}
+              </span>
             </button>
           )}
         </div>

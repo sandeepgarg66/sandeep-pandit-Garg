@@ -28,6 +28,7 @@ import {
 import {
   getSafeTestDisplayMeta,
   resolveAssessmentCatalogState,
+  resolveOfficialExamStartState,
   sortPublishedTestsReadyFirst
 } from '../lib/studentMetrics';
 import { filterEligibleCandidatePublishedTests } from '../lib/testEligibility';
@@ -55,6 +56,8 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
     dataError,
     dataErrorType,
     isCatalogFromCache,
+    officialExamServerStatus,
+    retryExamServerCheck,
     retryLoadData,
     openAuthModal,
     firebaseUser
@@ -220,6 +223,48 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Retry Live Sync</span>
             </button>
+          </div>
+        )}
+
+        {/* Official Examination Server Unavailable Banner (distinct from 0 tests; Practice Hub remains open) */}
+        {officialExamServerStatus === 'unavailable' && catalogState.status !== 'error' && (
+          <div
+            role="status"
+            aria-label="Official Examination Service Status"
+            className="p-4 sm:p-5 rounded-2xl border border-amber-500/35 bg-amber-950/20 text-amber-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5"
+          >
+            <div className="space-y-1 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="font-bold text-white">
+                  आधिकारिक परीक्षा सेवा अस्थायी रूप से अनुपलब्ध है / Official Examination Service Unavailable
+                </span>
+              </div>
+              <p className="text-[11px] text-amber-100/90 leading-relaxed">
+                आधिकारिक परीक्षा शुरू करना और स्कोरिंग अभी अस्थायी रूप से बंद है। आप तब तक अभ्यास केंद्र (Practice Hub) में प्रश्न हल कर सकते हैं और पुराने स्कोरकार्ड देख सकते हैं।
+              </p>
+              <p className="text-[11px] text-amber-200/75">
+                Official test start &amp; grading are temporarily offline. Practice Hub drills and past scorecards remain usable.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void retryExamServerCheck()}
+                className="px-3.5 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>पुनः जांचें / Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('student-practice')}
+                className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold text-xs border border-white/15 transition inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <BookOpen className="w-3.5 h-3.5 text-[#FF8C32]" />
+                <span>Practice Hub</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -630,48 +675,76 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                       Faculty: <span className="text-slate-300 font-semibold">{meta.faculty}</span>
                     </div>
 
-                    {attempted ? (
-                      <div className="flex items-center gap-2 shrink-0">
-                        <div className="text-right">
-                          <span className="text-[10px] text-slate-400 block">Your Score</span>
-                          <span className="text-xs font-mono font-bold text-emerald-400">
-                            {pastAttempt?.obtainedMarks} / {pastAttempt?.maxMarks ?? displayMaxMarks}
-                          </span>
-                        </div>
+                    {(() => {
+                      const startState = resolveOfficialExamStartState({
+                        isDemo,
+                        attempted,
+                        hasQuestions,
+                        serverStatus: officialExamServerStatus
+                      });
+
+                      if (attempted) {
+                        return (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="text-right">
+                              <span className="text-[10px] text-slate-400 block">Your Score</span>
+                              <span className="text-xs font-mono font-bold text-emerald-400">
+                                {pastAttempt?.obtainedMarks} / {pastAttempt?.maxMarks ?? displayMaxMarks}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setActiveSection('student-performance')}
+                              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                              title="Review Attempt Result"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
+                              <span>Scorecard</span>
+                            </button>
+                          </div>
+                        );
+                      }
+
+                      if (!startState.canStart) {
+                        return (
+                          <button
+                            type="button"
+                            disabled
+                            aria-disabled="true"
+                            title={
+                              startState.reason === 'no_questions'
+                                ? 'This assessment is unavailable until questions are added.'
+                                : startState.reason === 'server_checking'
+                                ? 'Checking official examination server availability…'
+                                : 'Official examination service is temporarily offline. Practice Hub remains available.'
+                            }
+                            className="px-4 py-2 rounded-xl bg-slate-800/80 border border-white/10 text-slate-400 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-not-allowed w-full sm:w-auto"
+                          >
+                            <span>{startState.buttonLabel}</span>
+                          </button>
+                        );
+                      }
+
+                      return (
                         <button
                           type="button"
-                          onClick={() => setActiveSection('student-performance')}
-                          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
-                          title="Review Attempt Result"
+                          onClick={() => startTestInstructions(test)}
+                          className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 text-slate-950 font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer w-full sm:w-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
                         >
-                          <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
-                          <span>Scorecard</span>
+                          <Play className="w-3.5 h-3.5 fill-slate-950" />
+                          <span>{startState.buttonLabel}</span>
                         </button>
-                      </div>
-                    ) : !hasQuestions ? (
-                      <button
-                        type="button"
-                        disabled
-                        aria-disabled="true"
-                        title="This assessment is unavailable until questions are added."
-                        className="px-4 py-2 rounded-xl bg-slate-800/80 border border-white/10 text-slate-400 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-not-allowed w-full sm:w-auto"
-                      >
-                        <span>Unavailable</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => startTestInstructions(test)}
-                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 text-slate-950 font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer w-full sm:w-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-slate-950" />
-                        <span>{isDemo ? 'Start Demo' : 'Start Test'}</span>
-                      </button>
-                    )}
+                      );
+                    })()}
                   </div>
                   {!attempted && !hasQuestions && (
                     <div className="text-[11px] text-amber-300/90 text-right">
                       Unavailable until questions are added.
+                    </div>
+                  )}
+                  {!attempted && hasQuestions && !isDemo && officialExamServerStatus === 'unavailable' && (
+                    <div className="text-[11px] text-amber-300/90 text-right">
+                      Official exam server offline • Practice Hub remains active.
                     </div>
                   )}
                 </div>

@@ -1,16 +1,16 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/[...all].ts": {
+    "api/[...all].js": {
       "includeFiles": "firebase-applet-config.json"
     },
-    "api/index.ts": {
+    "api/index.js": {
       "includeFiles": "firebase-applet-config.json"
     }
   },
   "rewrites": [
     {
-      "source": "/((?!api/|assets/).*)",
+      "source": "/((?!api(?:/|$)|assets/).*)",
       "destination": "/index.html"
     }
   ]

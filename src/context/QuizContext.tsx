@@ -56,13 +56,21 @@ import {
   apiReviewTeacherRequest
 } from '../lib/adminRoleApi';
 import { isVerifiedRootOwner, type RoleActionId } from '../lib/roleManagementRules';
+import {
+  buildOnboardingPayloads,
+  PROFILE_SYNC_RETRY_MESSAGE,
+  resolveAccountAccessState
+} from '../lib/authConfig';
 import { hydrateStudentProfileFromSources } from '../lib/studentMetrics';
 import {
+  ExamApiError,
+  type OfficialExamServerStatus,
   initializeExamSession,
   persistExamSession,
   clearExamSession,
   evaluateTestAttempt,
   fetchCandidateSubmissions,
+  fetchOfficialExamServerReadiness,
   sanitizeTestForCandidate,
   startOfficialExamViaApi,
   submitOfficialExamViaApi,
@@ -71,6 +79,7 @@ import {
 import { DEMO_SCORE_NOTICE, isDemoModeEnvironment, isDemoTestRecord } from '../lib/demoMode';
 import {
   type CatalogErrorKind,
+  OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE,
   PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE,
   sanitizeStudentFacingError
 } from '../lib/studentMetrics';
@@ -169,6 +178,8 @@ interface QuizContextType {
   dataError: string | null;
   dataErrorType: CatalogErrorKind;
   isCatalogFromCache: boolean;
+  officialExamServerStatus: OfficialExamServerStatus;
+  retryExamServerCheck: () => Promise<'ready' | 'unavailable'>;
   retryLoadData: () => void;
   actionBanner: ActionBannerState | null;
   showActionBanner: (type: ActionBannerState['type'], message: string) => void;
@@ -306,6 +317,8 @@ interface QuizContextType {
   accountStatus: 'Active' | 'Suspended' | null;
   teacherStatus: 'Approved' | 'Pending' | 'Rejected' | 'Suspended' | null;
   teacherRejectionReason: string | null;
+  profileLoadError: string | null;
+  retryProfileSync: () => Promise<void>;
   isAuthModalOpen: boolean;
   setIsAuthModalOpen: (open: boolean) => void;
   authModalMode: 'login' | 'register';
@@ -452,9 +465,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setActionBanner(null);
   }, []);
 
+  const [officialExamServerStatus, setOfficialExamServerStatus] =
+    useState<OfficialExamServerStatus>('checking');
+  const [adminSdkConfigured, setAdminSdkConfigured] = useState<boolean>(false);
+
+  const retryExamServerCheck = useCallback(async (): Promise<'ready' | 'unavailable'> => {
+    setOfficialExamServerStatus('checking');
+    const readiness = await fetchOfficialExamServerReadiness();
+    setOfficialExamServerStatus(readiness.status);
+    setAdminSdkConfigured(readiness.status === 'ready');
+    return readiness.status;
+  }, []);
+
+  useEffect(() => {
+    void retryExamServerCheck();
+  }, [retryExamServerCheck]);
+
   const retryLoadData = useCallback(() => {
     setReloadCounter(c => c + 1);
-  }, []);
+    void retryExamServerCheck();
+  }, [retryExamServerCheck]);
 
   const [allStudents, setAllStudents] = useState<AdminStudentItem[]>([]);
 
@@ -464,8 +494,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [accountStatus, setAccountStatus] = useState<'Active' | 'Suspended' | null>(null);
   const [teacherStatus, setTeacherStatus] = useState<'Approved' | 'Pending' | 'Rejected' | 'Suspended' | null>(null);
   const [teacherRejectionReason, setTeacherRejectionReason] = useState<string | null>(null);
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
   const [allUsers, setAllUsers] = useState<UserAccount[]>([]);
-  const [adminSdkConfigured, setAdminSdkConfigured] = useState<boolean>(false);
   const [authMetadataMap, setAuthMetadataMap] = useState<Record<string, { lastSignInTime?: string; creationTime?: string }>>({});
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
@@ -668,7 +698,6 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAdminAllAttempts([]);
           setAllUsers([]);
           setAllStudents([]);
-          setAdminSdkConfigured(false);
           setAuthMetadataMap({});
         } else {
           setIsCatalogFromCache(resolvedFromCache && (publishedTests || []).length > 0);
@@ -679,7 +708,6 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAdminAllAttempts([]);
           setAllUsers([]);
           setAllStudents([]);
-          setAdminSdkConfigured(false);
           setAuthMetadataMap({});
         }
       } catch (err) {
@@ -758,6 +786,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setDataError(null);
         setDataErrorType(null);
         setStudentProfile(INITIAL_STUDENT_PROFILE);
+        setProfileLoadError(null);
       }
       setFirebaseUser(user);
 
@@ -766,7 +795,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           const isOwnerEmail = isVerifiedRootOwner(user);
           const nowIso = new Date().toISOString();
 
-          const applyRoleFromDoc = async (uData: Record<string, unknown> | null) => {
+          const applyRoleFromDoc = async (
+            uData: Record<string, unknown> | null,
+            tData: Record<string, unknown> | null = null,
+            userDocLoadFailed = false
+          ) => {
             let hasAdminClaim = false;
             try {
               const tokenResult = await user.getIdTokenResult();
@@ -775,81 +808,39 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               hasAdminClaim = false;
             }
 
-            if (isOwnerEmail) {
-              setVerifiedRole('admin');
-              setCurrentRoleState('admin');
-              setAccountStatus('Active');
-              setTeacherStatus(null);
-              setTeacherRejectionReason(null);
-              setIsRoleSelectionModalOpen(false);
-              return;
-            }
-
-            const docStatus: 'Active' | 'Suspended' =
-              uData?.accountStatus === 'Suspended' ? 'Suspended' : 'Active';
-            setAccountStatus(docStatus);
-
-            const dbRole = uData?.role;
-            const approvalState = uData?.teacherApprovalStatus;
-            const rejectionReasonVal =
-              typeof uData?.rejectionReason === 'string' ? uData.rejectionReason : null;
-            setTeacherRejectionReason(rejectionReasonVal);
-
-            if (dbRole === 'admin' || (hasAdminClaim && !dbRole)) {
-              setVerifiedRole('admin');
-              setCurrentRoleState(prev => (prev === 'student' || prev === 'teacher' ? prev : 'admin'));
-              setTeacherStatus(null);
-              setIsRoleSelectionModalOpen(false);
-            } else if (dbRole === 'teacher') {
-              setVerifiedRole('teacher');
-              setCurrentRoleState(prev => (prev === 'student' ? 'student' : 'teacher'));
-              setIsRoleSelectionModalOpen(false);
+            let resolvedTeacherDoc = tData;
+            if (!userDocLoadFailed && !isOwnerEmail && uData?.role === 'teacher' && resolvedTeacherDoc === null) {
               try {
                 const tchDoc = await getDoc(doc(db, 'teacherProfiles', user.uid));
-                if (tchDoc.exists() && tchDoc.data()?.status) {
-                  setTeacherStatus(tchDoc.data().status);
-                } else if (
-                  approvalState === 'Approved' ||
-                  approvalState === 'Rejected' ||
-                  approvalState === 'Suspended' ||
-                  approvalState === 'Pending'
-                ) {
-                  setTeacherStatus(approvalState);
-                } else {
-                  setTeacherStatus('Pending');
-                }
+                resolvedTeacherDoc = tchDoc.exists() ? (tchDoc.data() as Record<string, unknown>) : null;
               } catch {
-                setTeacherStatus(
-                  approvalState === 'Approved'
-                    ? 'Approved'
-                    : approvalState === 'Suspended'
-                    ? 'Suspended'
-                    : approvalState === 'Rejected'
-                    ? 'Rejected'
-                    : 'Pending'
-                );
+                resolvedTeacherDoc = null;
               }
-            } else if (dbRole === 'student') {
-              setVerifiedRole('student');
-              setCurrentRoleState('student');
-              setIsRoleSelectionModalOpen(false);
-              if (
-                approvalState === 'Pending' ||
-                approvalState === 'Rejected' ||
-                approvalState === 'Suspended' ||
-                approvalState === 'Approved'
-              ) {
-                setTeacherStatus(approvalState);
-              } else {
-                setTeacherStatus(null);
-              }
-            } else {
-              // Missing or unverified role (new Google Sign-In or legacy user without role) -> Prompt Role Selection
-              setVerifiedRole(null);
-              setCurrentRoleState('student');
-              setTeacherStatus(null);
-              setIsRoleSelectionModalOpen(true);
             }
+
+            const resolution = resolveAccountAccessState({
+              isRootOwner: isOwnerEmail,
+              hasAdminClaim,
+              userDoc: uData,
+              teacherProfileDoc: resolvedTeacherDoc,
+              userDocLoadFailed
+            });
+
+            setVerifiedRole(resolution.verifiedRole);
+            setAccountStatus(resolution.accountStatus);
+            setTeacherStatus(resolution.teacherStatus);
+            setTeacherRejectionReason(resolution.teacherRejectionReason);
+            setIsRoleSelectionModalOpen(resolution.needsRoleSelection);
+            setProfileLoadError(resolution.profileError);
+            setCurrentRoleState(prev => {
+              if (resolution.verifiedRole === 'admin') {
+                return prev === 'student' || prev === 'teacher' ? prev : 'admin';
+              }
+              if (resolution.verifiedRole === 'teacher') {
+                return prev === 'student' ? 'student' : 'teacher';
+              }
+              return resolution.preferredPanelRole;
+            });
           };
 
           if (isOwnerEmail) {
@@ -857,12 +848,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               const existingOwnerSnap = await getDoc(doc(db, 'users', user.uid));
               await setDoc(
                 doc(db, 'users', user.uid),
-                {
+                stripUndefinedDeep({
                   uid: user.uid,
                   id: user.uid,
                   name: user.displayName || existingOwnerSnap.data()?.name || 'Sandeep Garg (Owner)',
                   displayName: user.displayName || existingOwnerSnap.data()?.displayName || 'Sandeep Garg (Owner)',
-                  email: user.email,
+                  email: user.email || '',
                   photoURL: user.photoURL || existingOwnerSnap.data()?.photoURL || '',
                   role: 'admin',
                   accountStatus: 'Active',
@@ -872,7 +863,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     ? existingOwnerSnap.data()?.createdAt || nowIso
                     : nowIso,
                   updatedAt: nowIso
-                },
+                }),
                 { merge: true }
               );
             } catch (e) {
@@ -882,26 +873,29 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             try {
               const initialSnap = await getDoc(doc(db, 'users', user.uid));
               if (initialSnap.exists()) {
-                await applyRoleFromDoc(initialSnap.data());
-                // Record lastLoginAt safely for existing user
-                setDoc(
-                  doc(db, 'users', user.uid),
-                  {
-                    uid: user.uid,
-                    id: user.uid,
-                    email: initialSnap.data()?.email || user.email || '',
-                    role: initialSnap.data()?.role || 'student',
-                    lastLoginAt: nowIso
-                  },
-                  { merge: true }
-                ).catch(() => {});
+                const initialData = initialSnap.data() as Record<string, unknown>;
+                await applyRoleFromDoc(initialData, null, false);
+                // Record lastLoginAt safely ONLY when verified role already exists (never overwrite missing role with 'student')
+                const existingRole = initialData?.role;
+                if (existingRole === 'admin' || existingRole === 'teacher' || existingRole === 'student') {
+                  setDoc(
+                    doc(db, 'users', user.uid),
+                    stripUndefinedDeep({
+                      uid: user.uid,
+                      id: user.uid,
+                      email: (typeof initialData?.email === 'string' && initialData.email) || user.email || '',
+                      role: existingRole,
+                      lastLoginAt: nowIso
+                    }),
+                    { merge: true }
+                  ).catch(() => {});
+                }
               } else {
-                await applyRoleFromDoc(null);
+                await applyRoleFromDoc(null, null, false);
               }
             } catch (e) {
               console.warn('User role fetch error:', e);
-              setVerifiedRole(null);
-              setCurrentRoleState('student');
+              await applyRoleFromDoc(null, null, true);
             }
           }
 
@@ -910,12 +904,15 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             doc(db, 'users', user.uid),
             snapshot => {
               if (snapshot.exists()) {
-                applyRoleFromDoc(snapshot.data());
+                applyRoleFromDoc(snapshot.data() as Record<string, unknown>, null, false);
                 user.getIdToken(true).catch(() => {});
+              } else {
+                applyRoleFromDoc(null, null, false);
               }
             },
             err => {
               console.warn('User role listener warning:', err);
+              setProfileLoadError(PROFILE_SYNC_RETRY_MESSAGE);
             }
           );
 
@@ -931,7 +928,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           );
 
           if (isOwnerEmail) {
-            await applyRoleFromDoc({ role: 'admin', accountStatus: 'Active' });
+            await applyRoleFromDoc({ role: 'admin', accountStatus: 'Active' }, null, false);
           }
 
           // Fetch candidate real submissions, profile doc, and bookmarks from Firestore
@@ -976,6 +973,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setAccountStatus(null);
         setTeacherStatus(null);
         setTeacherRejectionReason(null);
+        setProfileLoadError(null);
         setCurrentRoleState('student');
         setTests([]);
         setQuestions([]);
@@ -1001,6 +999,64 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, []);
 
+  const retryProfileSync = useCallback(async () => {
+    const user = auth.currentUser;
+    if (!user) {
+      setProfileLoadError(null);
+      return;
+    }
+    setProfileLoadError(null);
+    setAuthLoading(true);
+    try {
+      const isOwnerEmail = isVerifiedRootOwner(user);
+      let hasAdminClaim = false;
+      try {
+        const tokenResult = await user.getIdTokenResult(true);
+        hasAdminClaim = tokenResult.claims?.admin === true || tokenResult.claims?.role === 'admin';
+      } catch {
+        hasAdminClaim = false;
+      }
+
+      const userSnap = await getDocFromServer(doc(db, 'users', user.uid)).catch(() =>
+        getDoc(doc(db, 'users', user.uid))
+      );
+      const uData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+      let tData: Record<string, unknown> | null = null;
+      if (!isOwnerEmail && uData?.role === 'teacher') {
+        const tSnap = await getDoc(doc(db, 'teacherProfiles', user.uid)).catch(() => null);
+        tData = tSnap && tSnap.exists() ? (tSnap.data() as Record<string, unknown>) : null;
+      }
+
+      const resolution = resolveAccountAccessState({
+        isRootOwner: isOwnerEmail,
+        hasAdminClaim,
+        userDoc: uData,
+        teacherProfileDoc: tData,
+        userDocLoadFailed: false
+      });
+
+      setVerifiedRole(resolution.verifiedRole);
+      setAccountStatus(resolution.accountStatus);
+      setTeacherStatus(resolution.teacherStatus);
+      setTeacherRejectionReason(resolution.teacherRejectionReason);
+      setIsRoleSelectionModalOpen(resolution.needsRoleSelection);
+      setProfileLoadError(resolution.profileError);
+      setCurrentRoleState(prev => {
+        if (resolution.verifiedRole === 'admin') {
+          return prev === 'student' || prev === 'teacher' ? prev : 'admin';
+        }
+        if (resolution.verifiedRole === 'teacher') {
+          return prev === 'student' ? 'student' : 'teacher';
+        }
+        return resolution.preferredPanelRole;
+      });
+    } catch {
+      setProfileLoadError(PROFILE_SYNC_RETRY_MESSAGE);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
   const loginWithGoogle = async () => {
     const user = await signInWithGoogle();
     if (isVerifiedRootOwner(user)) {
@@ -1021,6 +1077,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setAccountStatus(null);
       setTeacherStatus(null);
       setTeacherRejectionReason(null);
+      setProfileLoadError(null);
       setCurrentRoleState('student');
       setTests([]);
       setQuestions([]);
@@ -1110,6 +1167,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
+    if (!isDemo) {
+      const serverReadiness = await retryExamServerCheck();
+      if (serverReadiness !== 'ready') {
+        showActionBanner('warning', OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
+        return;
+      }
+    }
+
     if (!isDemo && !auth.currentUser) {
       showActionBanner(
         'info',
@@ -1178,10 +1243,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setActiveSection('exam');
     } catch (error: unknown) {
       clearExamSession(test.id, uid);
+      if (error instanceof ExamApiError && error.status === 503) {
+        setOfficialExamServerStatus('unavailable');
+        setAdminSdkConfigured(false);
+      }
       const rawMsg = error instanceof Error ? error.message : '';
       const msg = sanitizeStudentFacingError(
         rawMsg,
-        'आधिकारिक परीक्षा अभी उपलब्ध नहीं है। कृपया कुछ समय बाद पुनः प्रयास करें। (Official examination is temporarily unavailable.)'
+        OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE
       );
       showActionBanner('error', msg);
     }
@@ -1206,6 +1275,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         startedAt: session.startedAt,
         remainingSeconds: remainingSecs
       }));
+      return;
+    }
+
+    if (officialExamServerStatus !== 'ready') {
+      showActionBanner('warning', OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
       return;
     }
 
@@ -2751,85 +2825,55 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw new Error('Only Student or Request Teacher Access may be selected during onboarding.');
     }
 
-    const nowIso = new Date().toISOString();
     const isOwner = isVerifiedRootOwner(user);
 
-    // Preserve any existing verified role & createdAt (Part 10 safe protection)
+    // Preserve any existing verified role & createdAt
     const existingSnap = await getDoc(doc(db, 'users', user.uid));
     const existingData = existingSnap.exists() ? existingSnap.data() : null;
     if (existingData?.role === 'admin' || existingData?.role === 'teacher' || existingData?.role === 'student') {
       const preservedRole = existingData.role as UserRole;
       setVerifiedRole(preservedRole);
       setCurrentRoleState(preservedRole);
+      setProfileLoadError(null);
       setIsRoleSelectionModalOpen(false);
       setActiveSection(preservedRole === 'admin' ? 'admin-dashboard' : 'student-dashboard');
       return;
     }
 
-    // PART 1: Selecting Teacher MUST NOT automatically grant the Teacher role!
-    // Assign 'student' role and mark teacherApprovalStatus as 'Pending' until Admin approves.
-    const finalRole: UserRole = isOwner ? 'admin' : 'student';
-    const isTeacherRequest = !isOwner && role === 'teacher';
-    const approvalStatus = isTeacherRequest ? 'Pending' : 'None';
+    const { finalRole, isTeacherRequest, userDoc, studentProfileDoc, teacherProfileDoc } =
+      buildOnboardingPayloads({
+        uid: user.uid,
+        name: user.displayName || existingData?.name || null,
+        email: user.email || '',
+        photoURL: user.photoURL || existingData?.photoURL || '',
+        requestedTrack: role,
+        isRootOwner: isOwner,
+        qualification: details?.qualification,
+        specialization: details?.specialization,
+        existingCreatedAt: typeof existingData?.createdAt === 'string' ? existingData.createdAt : null
+      });
 
-    const userData: UserAccount = stripUndefinedDeep({
-      uid: user.uid,
-      id: user.uid,
-      name: user.displayName || existingData?.name || (isTeacherRequest ? 'Teacher Applicant' : 'Candidate Aspirant'),
-      displayName: user.displayName || existingData?.displayName || (isTeacherRequest ? 'Teacher Applicant' : 'Candidate Aspirant'),
-      email: user.email || '',
-      photoURL: user.photoURL || existingData?.photoURL || '',
-      role: finalRole,
-      requestedRole: isOwner ? undefined : role,
-      accountStatus: 'Active',
-      teacherApprovalStatus: approvalStatus,
-      qualification: isTeacherRequest ? (details?.qualification?.trim() || 'Academic Faculty') : undefined,
-      specialization: isTeacherRequest ? (details?.specialization?.trim() || 'General Studies & CSAT') : undefined,
-      appliedAt: isTeacherRequest ? nowIso : undefined,
-      lastLoginAt: nowIso,
-      createdAt: existingData?.createdAt || nowIso,
-      updatedAt: nowIso
-    });
-
-    // 1. Save to users/{uid} safely merging any pre-existing metadata
-    await setDoc(doc(db, 'users', user.uid), userData, { merge: true });
+    // 1. Save to users/{uid} safely merging any pre-existing metadata (zero undefined keys)
+    await setDoc(doc(db, 'users', user.uid), userDoc, { merge: true });
 
     // 2. Initialize studentProfiles/{uid} ONLY if absent (never overwrite existing server scores!)
     const existingStudentProfileSnap = await getDoc(doc(db, 'studentProfiles', user.uid));
     if (!existingStudentProfileSnap.exists()) {
-      await setDoc(doc(db, 'studentProfiles', user.uid), {
-        uid: user.uid,
-        rankTitle: isTeacherRequest ? 'Teacher Applicant (Student Access)' : 'Academy Aspirant',
-        totalTestsAttempted: 0,
-        totalQuestionsSolved: 0,
-        averageAccuracy: 0,
-        lifetimePoints: 0,
-        currentDailyPoints: 0,
-        currentWeeklyPoints: 0,
-        currentGlobalRank: 0,
-        streakDays: 0
-      });
+      await setDoc(doc(db, 'studentProfiles', user.uid), studentProfileDoc);
     }
 
     // 3. If requesting Teacher access, create teacherProfiles/{uid} with Pending status
-    if (isTeacherRequest) {
-      await setDoc(doc(db, 'teacherProfiles', user.uid), {
-        id: user.uid,
-        name: userData.name,
-        email: userData.email,
-        photoURL: userData.photoURL || '',
-        qualification: details?.qualification?.trim() || 'Academic Faculty',
-        specialization: details?.specialization?.trim() || 'General Studies & CSAT',
-        status: 'Pending',
-        testsCreated: 0,
-        joinedDate: new Date().toLocaleDateString('en-GB')
-      }, { merge: true });
+    if (isTeacherRequest && teacherProfileDoc) {
+      await setDoc(doc(db, 'teacherProfiles', user.uid), teacherProfileDoc, { merge: true });
       setTeacherStatus('Pending');
+    } else {
+      setTeacherStatus(null);
     }
 
     setVerifiedRole(finalRole);
     setCurrentRoleState(finalRole);
     setAccountStatus('Active');
+    setProfileLoadError(null);
     setIsRoleSelectionModalOpen(false);
 
     if (finalRole === 'admin') {
@@ -3102,6 +3146,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         dataError,
         dataErrorType,
         isCatalogFromCache,
+        officialExamServerStatus,
+        retryExamServerCheck,
         retryLoadData,
         actionBanner,
         showActionBanner,
@@ -3196,6 +3242,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         accountStatus,
         teacherStatus,
         teacherRejectionReason,
+        profileLoadError,
+        retryProfileSync,
         isAuthModalOpen,
         setIsAuthModalOpen,
         authModalMode,

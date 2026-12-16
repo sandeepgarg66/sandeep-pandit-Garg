@@ -137,32 +137,41 @@ test('Unknown /api/* routes return JSON 404 instead of HTML', async () => {
   });
 });
 
-test('vercel.json uses native api/[...all].ts catch-all without stripping /api/* sub-paths and includes firebase-applet-config.json', async () => {
+test('vercel.json uses native api/[...all].js catch-all without stripping /api/* sub-paths and includes firebase-applet-config.json', async () => {
   const vercelPath = path.resolve(process.cwd(), 'vercel.json');
   const parsed = JSON.parse(fs.readFileSync(vercelPath, 'utf-8')) as {
     functions?: Record<string, { includeFiles?: string }>;
     rewrites?: Array<{ source: string; destination: string }>;
   };
 
-  assert.equal(parsed.functions?.['api/[...all].ts']?.includeFiles, 'firebase-applet-config.json');
-  assert.equal(parsed.functions?.['api/index.ts']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/[...all].js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/index.js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/[...all].ts'], undefined);
+  assert.equal(parsed.functions?.['api/index.ts'], undefined);
   assert.ok(Array.isArray(parsed.rewrites) && parsed.rewrites.length >= 1);
 
   // Ensure no rewrite rewrites /api/* to static /api (which strips sub-paths on Vercel)
   const apiRewrite = parsed.rewrites.find(r => r.source.includes('/api'));
   assert.equal(apiRewrite, undefined);
 
-  // SPA rewrite matches client routes while excluding /api/* and /assets/*
+  // SPA rewrite matches client routes while excluding /api, /api/*, and /assets/*
   const spaRewrite = parsed.rewrites.find(r => r.destination === '/index.html');
   assert.ok(spaRewrite);
   const spaMatcher = new RegExp(`^${spaRewrite.source}$`);
   assert.equal(spaMatcher.test('/practice'), true);
   assert.equal(spaMatcher.test('/student/performance'), true);
+  assert.equal(spaMatcher.test('/api'), false);
   assert.equal(spaMatcher.test('/api/health'), false);
   assert.equal(spaMatcher.test('/api/exams/test-1/start'), false);
 
-  // Verify api/[...all].ts preserves sub-paths when invoked as Express/serverless handler
-  const { default: catchAllApp } = await import('../api/[...all].ts');
+  const bundlePath = path.resolve(process.cwd(), 'dist-server', 'apiApp.mjs');
+  if (!fs.existsSync(bundlePath)) {
+    const { buildServerBundle } = await import('../scripts/buildServer.mjs');
+    await buildServerBundle();
+  }
+
+  // Verify api/[...all].js preserves sub-paths when invoked as Express/serverless handler
+  const { default: catchAllApp } = await import('../api/[...all].js');
   const server = await new Promise<ReturnType<typeof catchAllApp.listen>>(resolve => {
     const s = catchAllApp.listen(0, '127.0.0.1', () => resolve(s));
   });

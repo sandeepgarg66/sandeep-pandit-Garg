@@ -26,13 +26,22 @@ export interface FirebaseAppletConfig {
 }
 
 export function loadFirebaseConfig(): FirebaseAppletConfig {
-  const cwdPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  const moduleRelativePath = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    '..',
-    'firebase-applet-config.json'
-  );
-  const configPath = fs.existsSync(cwdPath) ? cwdPath : moduleRelativePath;
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    process.env.LAMBDA_TASK_ROOT
+      ? path.resolve(process.env.LAMBDA_TASK_ROOT, 'firebase-applet-config.json')
+      : null,
+    path.resolve(moduleDir, '..', 'firebase-applet-config.json'),
+    path.resolve(moduleDir, '..', '..', 'firebase-applet-config.json'),
+    path.resolve(moduleDir, 'firebase-applet-config.json')
+  ].filter((p): p is string => Boolean(p));
+
+  const configPath = candidates.find(candidate => fs.existsSync(candidate));
+  if (!configPath) {
+    throw new Error('Firebase client configuration file (firebase-applet-config.json) was not found.');
+  }
+
   const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
   return {
     projectId: String(raw.projectId || ''),

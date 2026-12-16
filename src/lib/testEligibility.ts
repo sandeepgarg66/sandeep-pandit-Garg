@@ -348,6 +348,7 @@ export function shouldShowHomepageBanner(params: {
   platformSettings?: Partial<PlatformSettings> | null;
   readyPublishedCount: number;
   hasError?: boolean;
+  officialExamServerReady?: boolean;
 }): boolean {
   if (params.hasError) return false;
   const settings = params.platformSettings;
@@ -355,7 +356,10 @@ export function shouldShowHomepageBanner(params: {
   const text = typeof settings.bannerAnnouncement === 'string' ? settings.bannerAnnouncement.trim() : '';
   if (!text) return false;
 
-  if (LIVE_EXAM_BANNER_CLAIM_REGEX.test(text) && params.readyPublishedCount <= 0) {
+  if (
+    LIVE_EXAM_BANNER_CLAIM_REGEX.test(text) &&
+    (params.readyPublishedCount <= 0 || params.officialExamServerReady === false)
+  ) {
     return false;
   }
 

@@ -453,16 +453,42 @@ test('resolveAssessmentCatalogState cleanly distinguishes loading, error, empty,
   assert.equal(demoWithCachedState.summaryCountLabel, '6 Demo + 2 Cached');
 });
 
-test('formatFriendlyAuthError hides Firebase Console, domain config, and credential details', async () => {
+test('formatFriendlyAuthError hides Firebase Console, domain config, and credential details and respects provider availability', async () => {
   const { formatFriendlyAuthError, PUBLIC_AUTH_UNAVAILABLE_MESSAGE } = await import(
     './studentMetrics.ts'
   );
 
-  const unauthorizedDomain = formatFriendlyAuthError({
-    code: 'auth/unauthorized-domain',
-    message: 'Firebase: Error (auth/unauthorized-domain).'
-  });
-  assert.doesNotMatch(unauthorizedDomain, /firebase|auth\/|console|authorized domains/i);
+  const unauthorizedDomainGoogleOnly = formatFriendlyAuthError(
+    {
+      code: 'auth/unauthorized-domain',
+      message: 'Firebase: Error (auth/unauthorized-domain).'
+    },
+    { emailPasswordEnabled: false }
+  );
+  assert.doesNotMatch(unauthorizedDomainGoogleOnly, /firebase|auth\/|console|authorized domains/i);
+  assert.doesNotMatch(unauthorizedDomainGoogleOnly, /email & password|email\/password|password login|forgot password/i);
+  assert.match(unauthorizedDomainGoogleOnly, /Google/i);
+  assert.match(unauthorizedDomainGoogleOnly, /साइन-इन|पुनः प्रयास/);
+
+  const popupBlockedGoogleOnly = formatFriendlyAuthError(
+    { code: 'auth/popup-blocked' },
+    { emailPasswordEnabled: false }
+  );
+  assert.doesNotMatch(popupBlockedGoogleOnly, /email & password|email\/password|forgot password/i);
+  assert.match(popupBlockedGoogleOnly, /पॉप-अप|Pop-up/);
+
+  const popupBlockedWithEmail = formatFriendlyAuthError(
+    { code: 'auth/popup-blocked' },
+    { emailPasswordEnabled: true }
+  );
+  assert.match(popupBlockedWithEmail, /Email & Password/);
+
+  const operationNotAllowedGoogleOnly = formatFriendlyAuthError(
+    { code: 'auth/operation-not-allowed' },
+    { emailPasswordEnabled: false }
+  );
+  assert.match(operationNotAllowedGoogleOnly, /continue with Google/i);
+  assert.match(operationNotAllowedGoogleOnly, /Google साइन-इन/);
 
   const invalidCreds = formatFriendlyAuthError({ code: 'auth/invalid-credential' });
   assert.doesNotMatch(invalidCreds, /credential|firebase/i);
@@ -556,3 +582,66 @@ test('resolveAssessmentCatalogState distinguishes permission_or_auth vs unavaila
   assert.match(emptyState.bilingualGuidance.titleHi, /कोई सक्रिय परीक्षा उपलब्ध नहीं/);
   assert.match(emptyState.bilingualGuidance.titleEn, /No Active Published Assessments/i);
 });
+
+test('resolveOfficialExamStartState blocks official exam start before entry when server is checking or unavailable while keeping Demo/Scorecard intact', async () => {
+  const { resolveOfficialExamStartState, OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE, sanitizeStudentFacingError } =
+    await import('./studentMetrics.ts');
+
+  assert.deepEqual(
+    resolveOfficialExamStartState({
+      isDemo: false,
+      attempted: false,
+      hasQuestions: true,
+      serverStatus: 'checking'
+    }),
+    { canStart: false, reason: 'server_checking', buttonLabel: 'Checking Service…' }
+  );
+
+  assert.deepEqual(
+    resolveOfficialExamStartState({
+      isDemo: false,
+      attempted: false,
+      hasQuestions: true,
+      serverStatus: 'unavailable'
+    }),
+    { canStart: false, reason: 'server_unavailable', buttonLabel: 'Exam Service Offline' }
+  );
+
+  assert.deepEqual(
+    resolveOfficialExamStartState({
+      isDemo: false,
+      attempted: false,
+      hasQuestions: true,
+      serverStatus: 'ready'
+    }),
+    { canStart: true, reason: 'ready', buttonLabel: 'Start Test' }
+  );
+
+  assert.deepEqual(
+    resolveOfficialExamStartState({
+      isDemo: false,
+      attempted: true,
+      hasQuestions: true,
+      serverStatus: 'unavailable'
+    }),
+    { canStart: false, reason: 'attempted', buttonLabel: 'Scorecard' }
+  );
+
+  assert.deepEqual(
+    resolveOfficialExamStartState({
+      isDemo: true,
+      attempted: false,
+      hasQuestions: true,
+      serverStatus: 'unavailable'
+    }),
+    { canStart: true, reason: 'ready', buttonLabel: 'Start Demo' }
+  );
+
+  const sanitized = sanitizeStudentFacingError(
+    OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE,
+    'fallback'
+  );
+  assert.equal(sanitized, OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
+  assert.doesNotMatch(sanitized, /firebase|firestore|admin|credential|iam/i);
+});
+

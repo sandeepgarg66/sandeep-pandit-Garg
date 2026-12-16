@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldAlert, Clock, CheckCircle2, AlertTriangle, ArrowLeft, Play, Flame } from 'lucide-react';
+import { ShieldAlert, Clock, CheckCircle2, AlertTriangle, ArrowLeft, Play, Flame, RefreshCw, BookOpen } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import {
   calculateTestTotalMarks,
@@ -10,7 +10,15 @@ import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 
 export const TestInstructions: React.FC = () => {
-  const { activeExam, beginExamination, cancelExam, studentProfile } = useQuiz();
+  const {
+    activeExam,
+    beginExamination,
+    cancelExam,
+    studentProfile,
+    officialExamServerStatus,
+    retryExamServerCheck,
+    setActiveSection
+  } = useQuiz();
   const [agreed, setAgreed] = useState(false);
 
   if (!activeExam.test) return null;
@@ -162,6 +170,45 @@ export const TestInstructions: React.FC = () => {
             </span>
           </label>
 
+          {!isDemo && officialExamServerStatus !== 'ready' && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-2xl border border-amber-500/35 bg-amber-950/20 text-xs text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div>
+                <p className="font-bold text-white">
+                  {officialExamServerStatus === 'checking'
+                    ? 'आधिकारिक परीक्षा सर्वर की जांच हो रही है / Checking Official Exam Service…'
+                    : 'आधिकारिक परीक्षा सेवा अस्थायी रूप से अनुपलब्ध है / Official Exam Service Offline'}
+                </p>
+                <p className="text-[11px] text-amber-200/80 mt-0.5">
+                  Official tests require server grading availability. You can retry or open Practice Hub meanwhile.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void retryExamServerCheck()}
+                  className="px-3 py-1.5 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelExam();
+                    setActiveSection('student-practice');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-[#FF8C32]" />
+                  <span>Practice</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
             <button
               onClick={cancelExam}
@@ -172,7 +219,7 @@ export const TestInstructions: React.FC = () => {
 
             <button
               onClick={beginExamination}
-              disabled={!agreed}
+              disabled={!agreed || (!isDemo && officialExamServerStatus !== 'ready')}
               className="w-full sm:w-auto px-8 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-lg shadow-orange-500/20 transition flex items-center justify-center gap-2 cursor-pointer"
             >
               <Play className="w-4 h-4 fill-slate-950" />

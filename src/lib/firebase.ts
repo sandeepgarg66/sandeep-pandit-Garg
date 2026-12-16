@@ -20,6 +20,7 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { formatFriendlyAuthError } from './studentMetrics';
+import { isEmailPasswordAuthEnabled } from './authConfig';
 import { getFirestoreInitSettings } from './firestoreResilience';
 
 // Initialize Firebase App with provisioned credentials (do not replace project)
@@ -112,7 +113,13 @@ export async function testConnection() {
 testConnection();
 
 export function getFriendlyAuthError(err: unknown): string {
-  return formatFriendlyAuthError(err);
+  return formatFriendlyAuthError(err, { emailPasswordEnabled: isEmailPasswordAuthEnabled() });
+}
+
+function createDisabledEmailAuthError() {
+  return Object.assign(new Error('Email/Password sign-in is disabled.'), {
+    code: 'auth/operation-not-allowed'
+  });
 }
 
 // Google Sign-In with popup helper
@@ -138,6 +145,9 @@ export async function logOutUser() {
 
 // Email & Password Registration
 export async function registerWithEmailPassword(email: string, pass: string, displayName: string) {
+  if (!isEmailPasswordAuthEnabled()) {
+    throw createDisabledEmailAuthError();
+  }
   try {
     const userCredential = await createUserWithEmailAndPassword(auth, email, pass);
     if (displayName) {
@@ -152,6 +162,9 @@ export async function registerWithEmailPassword(email: string, pass: string, dis
 
 // Email & Password Sign In
 export async function loginWithEmailPassword(email: string, pass: string) {
+  if (!isEmailPasswordAuthEnabled()) {
+    throw createDisabledEmailAuthError();
+  }
   try {
     const userCredential = await signInWithEmailAndPassword(auth, email, pass);
     return userCredential.user;
@@ -163,6 +176,9 @@ export async function loginWithEmailPassword(email: string, pass: string) {
 
 // Forgot Password Reset Email
 export async function resetUserPassword(email: string) {
+  if (!isEmailPasswordAuthEnabled()) {
+    throw createDisabledEmailAuthError();
+  }
   try {
     await sendPasswordResetEmail(auth, email);
   } catch (error) {

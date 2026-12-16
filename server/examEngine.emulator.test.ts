@@ -434,3 +434,109 @@ test('Full Teacher authoring under real Firestore Rules -> unpublished student b
   }
 });
 
+test('Suspended student is blocked across /start, mid-exam suspension before /submit, and post-submit /review on real Emulator Firestore', async () => {
+  const full50 = makeChunked50QuestionTest('emu-susp-test');
+  const split = splitTestForPrivateAnswerKeys(full50, '2026-01-01T00:00:00.000Z');
+
+  await Promise.all([
+    adminDb.collection('users').doc('student-active').set({
+      uid: 'student-active',
+      id: 'student-active',
+      name: 'Active Candidate',
+      email: 'active@example.com',
+      role: 'student',
+      accountStatus: 'Active',
+      teacherApprovalStatus: 'None'
+    }),
+    adminDb.collection('users').doc('student-suspended').set({
+      uid: 'student-suspended',
+      id: 'student-suspended',
+      name: 'Suspended Candidate',
+      email: 'susp@example.com',
+      role: 'student',
+      accountStatus: 'Suspended',
+      teacherApprovalStatus: 'None'
+    }),
+    adminDb.collection('tests').doc(full50.id).set(split.sanitizedTest),
+    adminDb.collection('testAnswerKeys').doc(full50.id).set(split.answerKeyDoc),
+    ...split.candidateChunks.map(chunk =>
+      adminDb
+        .collection('tests')
+        .doc(full50.id)
+        .collection('candidateChunks')
+        .doc(chunk.chunkId)
+        .set(chunk.doc)
+    )
+  ]);
+
+  const tokens: Record<string, VerifiedCallerToken> = {
+    'tok-active': { uid: 'student-active', email: 'active@example.com', emailVerified: true, name: 'Active', claims: {} },
+    'tok-susp': { uid: 'student-suspended', email: 'susp@example.com', emailVerified: true, name: 'Suspended', claims: {} }
+  };
+
+  const app = createApiApp({
+    verifyIdToken: async tok => {
+      if (!tokens[tok]) throw new Error('Invalid token');
+      return tokens[tok];
+    },
+    createExamStore: () => createAdminExamStoreForDb(adminDb),
+    isAdminSdkConfigured: () => true
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Pre-suspended student cannot /start
+    const deniedStart = await fetch(`${baseUrl}/api/exams/${full50.id}/start`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-susp' }
+    });
+    assert.equal(deniedStart.status, 403);
+
+    // 2. Active student starts exam, then is suspended mid-exam -> /submit fails with 403 and writes nothing
+    const okStart = await fetch(`${baseUrl}/api/exams/${full50.id}/start`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-active' }
+    });
+    assert.equal(okStart.status, 200);
+
+    await adminDb.collection('users').doc('student-active').update({ accountStatus: 'Suspended' });
+
+    const deniedSubmit = await fetch(`${baseUrl}/api/exams/${full50.id}/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-active' },
+      body: JSON.stringify({ answers: { 'q-0': 'A' }, questionStates: { 'q-0': 'answered' } })
+    });
+    assert.equal(deniedSubmit.status, 403);
+
+    const attemptsBeforeReactivate = await adminDb
+      .collection('testAttempts')
+      .where('studentId', '==', 'student-active')
+      .get();
+    assert.equal(attemptsBeforeReactivate.size, 0);
+
+    // 3. Reactivated student can submit (200); if suspended afterward, /review is blocked (403)
+    await adminDb.collection('users').doc('student-active').update({ accountStatus: 'Active' });
+    const okSubmit = await fetch(`${baseUrl}/api/exams/${full50.id}/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-active' },
+      body: JSON.stringify({ answers: { 'q-0': 'A' }, questionStates: { 'q-0': 'answered' } })
+    });
+    assert.equal(okSubmit.status, 200);
+
+    await adminDb.collection('users').doc('student-active').update({ accountStatus: 'Suspended' });
+    const deniedReview = await fetch(`${baseUrl}/api/exams/${full50.id}/review`, {
+      headers: { Authorization: 'Bearer tok-active' }
+    });
+    assert.equal(deniedReview.status, 403);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});
+
+

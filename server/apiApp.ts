@@ -288,7 +288,7 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
   });
 
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (!req.path.startsWith('/api/')) {
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) {
       next(err);
       return;
     }

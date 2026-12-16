@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Info, RefreshCw, X } from 'lucide-react';
 import { QuizProvider, useQuiz } from './context/QuizContext';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
@@ -333,10 +333,40 @@ const GlobalActionBanner: React.FC = () => {
   );
 };
 
+const ProfileSyncBanner: React.FC = () => {
+  const { firebaseUser, profileLoadError, retryProfileSync, authLoading } = useQuiz();
+  if (!firebaseUser || !profileLoadError) return null;
+
+  return (
+    <div
+      role="alert"
+      aria-live="polite"
+      className="fixed bottom-4 left-4 z-[79] max-w-md w-[calc(100%-2rem)] p-4 rounded-2xl border border-amber-500/40 bg-amber-950/95 text-amber-100 shadow-2xl backdrop-blur-md space-y-2.5"
+    >
+      <div className="flex items-start gap-2.5">
+        <AlertCircle className="w-5 h-5 shrink-0 text-amber-400 mt-0.5" />
+        <p className="text-xs leading-relaxed font-medium">{profileLoadError}</p>
+      </div>
+      <div className="pl-7">
+        <button
+          type="button"
+          onClick={() => void retryProfileSync()}
+          disabled={authLoading}
+          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white transition cursor-pointer disabled:opacity-60"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${authLoading ? 'animate-spin' : ''}`} />
+          <span>{authLoading ? 'Retrying...' : 'Retry Profile Sync / पुनः प्रयास करें'}</span>
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export function App() {
   return (
     <QuizProvider>
       <React.Suspense fallback={<div role="status">Loading page…</div>}><MainAppContent /></React.Suspense>
+      <ProfileSyncBanner />
       <GlobalActionBanner />
       <SearchModal />
       <RoleSelectionModal />

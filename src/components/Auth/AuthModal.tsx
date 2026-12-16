@@ -13,7 +13,9 @@ import {
   Flame,
   Eye,
   EyeOff,
-  KeyRound
+  KeyRound,
+  RefreshCw,
+  ShieldCheck
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import {
@@ -25,13 +27,14 @@ import {
   db
 } from '../../lib/firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { stripUndefinedDeep } from '../../lib/questionPersistence';
 import { isVerifiedRootOwner } from '../../lib/roleManagementRules';
+import { buildOnboardingPayloads, isEmailPasswordAuthEnabled } from '../../lib/authConfig';
 
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialMode?: 'login' | 'register';
+  emailPasswordEnabled?: boolean;
 }
 
 type ModalMode = 'login' | 'register' | 'forgot_password';
@@ -39,11 +42,12 @@ type ModalMode = 'login' | 'register' | 'forgot_password';
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
-  initialMode = 'login'
+  initialMode = 'login',
+  emailPasswordEnabled = isEmailPasswordAuthEnabled()
 }) => {
   const { setCurrentRole, setActiveSection, setIsRoleSelectionModalOpen } = useQuiz();
 
-  const [mode, setMode] = useState<ModalMode>(initialMode);
+  const [mode, setMode] = useState<ModalMode>(emailPasswordEnabled ? initialMode : 'login');
   const [accountType, setAccountType] = useState<'student' | 'teacher'>('student');
 
   // Form Fields
@@ -61,10 +65,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
 
-  // Sync modal mode whenever opened or initialMode prop changes
+  // Sync modal mode whenever opened or initialMode / provider availability changes
   useEffect(() => {
     if (isOpen) {
-      setMode(initialMode);
+      setMode(emailPasswordEnabled ? initialMode : 'login');
       setErrorMessage('');
       setSuccessMessage('');
       setPassword('');
@@ -72,7 +76,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setShowPassword(false);
       setShowConfirmPassword(false);
     }
-  }, [isOpen, initialMode]);
+  }, [isOpen, initialMode, emailPasswordEnabled]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -87,13 +91,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   if (!isOpen) return null;
 
+  const activeMode: ModalMode = emailPasswordEnabled ? mode : 'login';
+
   const resetMessages = () => {
     setErrorMessage('');
     setSuccessMessage('');
   };
 
   const switchMode = (newMode: ModalMode) => {
-    setMode(newMode);
+    setMode(emailPasswordEnabled ? newMode : 'login');
     resetMessages();
     setPassword('');
     setConfirmPassword('');
@@ -101,7 +107,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setShowConfirmPassword(false);
   };
 
-  // Part 7 Post-Login Redirection Helper:
+  // Post-Login Redirection Helper:
   // Student -> Student Panel; Teacher -> Student Panel by default (with Teacher Panel via switcher); Admin -> Admin Panel
   const routeAfterVerifiedAuth = (role: 'student' | 'teacher' | 'admin') => {
     if (role === 'admin') {
@@ -120,10 +126,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
+    if (!emailPasswordEnabled) {
+      setErrorMessage(
+        'ईमेल/पासवर्ड साइन-इन अभी बंद है। कृपया Google साइन-इन का उपयोग करें। (Email/Password sign-in is disabled. Please use Continue with Google.)'
+      );
+      return;
+    }
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
-      setErrorMessage('Please enter both your email address and password.');
+      setErrorMessage('कृपया ईमेल पता और पासवर्ड दोनों दर्ज करें। (Please enter both your email address and password.)');
       return;
     }
 
@@ -206,10 +218,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
+    if (!emailPasswordEnabled) {
+      setErrorMessage(
+        'ईमेल/पासवर्ड रीसेट उपलब्ध नहीं है। कृपया Google खाते से साइन-इन करें। (Password reset is unavailable while Email/Password sign-in is disabled.)'
+      );
+      return;
+    }
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail) {
-      setErrorMessage('Please enter the email address registered with your account.');
+      setErrorMessage('कृपया अपना पंजीकृत ईमेल पता दर्ज करें। (Please enter the email address registered with your account.)');
       return;
     }
 
@@ -228,88 +246,57 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
+    if (!emailPasswordEnabled) {
+      setErrorMessage(
+        'नए खाते केवल Google साइन-इन से बनते हैं। कृपया Continue with Google पर क्लिक करें। (Please use Continue with Google to sign in or create your account.)'
+      );
+      return;
+    }
 
     const trimmedName = fullName.trim();
     const trimmedEmail = email.trim();
 
     if (trimmedName.length < 2) {
-      setErrorMessage('Please enter your full name (at least 2 characters).');
+      setErrorMessage('कृपया कम से कम 2 अक्षरों का पूरा नाम दर्ज करें। (Please enter your full name, at least 2 characters.)');
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setErrorMessage('Please enter a valid email address.');
+      setErrorMessage('कृपया सही ईमेल पता दर्ज करें। (Please enter a valid email address.)');
       return;
     }
     if (password.length < 6) {
-      setErrorMessage('Password must be at least 6 characters long.');
+      setErrorMessage('पासवर्ड कम से कम 6 अक्षरों का होना चाहिए। (Password must be at least 6 characters long.)');
       return;
     }
     if (password !== confirmPassword) {
-      setErrorMessage('Passwords do not match. Please re-enter both password fields.');
+      setErrorMessage('दोनों पासवर्ड मेल नहीं खाते। कृपया पुनः जांचें। (Passwords do not match.)');
       return;
     }
     if (accountType !== 'student' && accountType !== 'teacher') {
-      setErrorMessage('Invalid account type selected.');
+      setErrorMessage('कृपया मान्य खाता प्रकार चुनें। (Invalid account type selected.)');
       return;
     }
 
     setIsLoading(true);
     try {
       const user = await registerWithEmailPassword(trimmedEmail, password, trimmedName);
-      const nowIso = new Date().toISOString();
-      const isTeacherRequest = accountType === 'teacher';
-
-      // Save verified user record in Firestore `users` collection.
-      // IMPORTANT: Selecting Teacher NEVER grants the 'teacher' role automatically.
-      // Only 'student' role is granted until Admin reviews and approves the request.
-      await setDoc(
-        doc(db, 'users', user.uid),
-        stripUndefinedDeep({
+      const { isTeacherRequest, userDoc, studentProfileDoc, teacherProfileDoc } =
+        buildOnboardingPayloads({
           uid: user.uid,
-          id: user.uid,
-          name: trimmedName,
-          displayName: trimmedName,
-          email: trimmedEmail,
-          role: 'student',
-          requestedRole: isTeacherRequest ? 'teacher' : 'student',
-          photoURL: user.photoURL || '',
-          accountStatus: 'Active',
-          teacherApprovalStatus: isTeacherRequest ? 'Pending' : 'None',
-          qualification: isTeacherRequest ? (qualification.trim() || 'Academic Faculty') : undefined,
-          specialization: isTeacherRequest ? (specialization.trim() || 'Indian Polity & Governance') : undefined,
-          appliedAt: isTeacherRequest ? nowIso : undefined,
-          lastLoginAt: nowIso,
-          createdAt: nowIso,
-          updatedAt: nowIso
-        })
-      );
-
-      // Initialize studentProfiles so Student Panel works immediately
-      await setDoc(doc(db, 'studentProfiles', user.uid), {
-        uid: user.uid,
-        rankTitle: isTeacherRequest ? 'Teacher Applicant (Student Access)' : 'Academy Aspirant',
-        totalTestsAttempted: 0,
-        totalQuestionsSolved: 0,
-        averageAccuracy: 0,
-        lifetimePoints: 0,
-        currentDailyPoints: 0,
-        currentWeeklyPoints: 0,
-        currentGlobalRank: 0,
-        streakDays: 0
-      });
-
-      if (isTeacherRequest) {
-        await setDoc(doc(db, 'teacherProfiles', user.uid), {
-          id: user.uid,
           name: trimmedName,
           email: trimmedEmail,
           photoURL: user.photoURL || '',
-          qualification: qualification.trim() || 'Academic Faculty',
-          specialization: specialization.trim() || 'Indian Polity & Governance',
-          status: 'Pending',
-          testsCreated: 0,
-          joinedDate: new Date().toLocaleDateString('en-GB')
+          requestedTrack: accountType,
+          isRootOwner: isVerifiedRootOwner(user),
+          qualification: qualification.trim() || undefined,
+          specialization: specialization.trim() || undefined
         });
+
+      await setDoc(doc(db, 'users', user.uid), userDoc);
+      await setDoc(doc(db, 'studentProfiles', user.uid), studentProfileDoc);
+
+      if (isTeacherRequest && teacherProfileDoc) {
+        await setDoc(doc(db, 'teacherProfiles', user.uid), teacherProfileDoc);
       }
 
       setSuccessMessage(
@@ -357,9 +344,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 Sanskar-X-NarutoQuiz
               </h2>
               <span className="text-[10px] text-slate-400 font-mono">
-                {mode === 'login'
+                {!emailPasswordEnabled
+                  ? 'Verified Google Sign-In Portal'
+                  : activeMode === 'login'
                   ? 'Secure Portal Sign In'
-                  : mode === 'forgot_password'
+                  : activeMode === 'forgot_password'
                   ? 'Account Recovery'
                   : 'Create New Account'}
               </span>
@@ -370,7 +359,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close authentication modal"
-            className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-white/5 transition cursor-pointer"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-white/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -378,30 +367,59 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         {/* Alert Messages */}
         {errorMessage && (
-          <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs flex items-start gap-2.5 leading-relaxed">
-            <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
-            <span>{errorMessage}</span>
+          <div
+            role="alert"
+            aria-live="assertive"
+            className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs space-y-2.5 leading-relaxed"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+              <span>{errorMessage}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pl-6">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!emailPasswordEnabled) {
+                    void handleGoogleAuth();
+                  } else {
+                    resetMessages();
+                  }
+                }}
+                disabled={isLoading}
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-white font-semibold text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{!emailPasswordEnabled ? 'Retry Google Sign-In / पुनः प्रयास करें' : 'Dismiss & Retry / पुनः प्रयास करें'}</span>
+              </button>
+            </div>
           </div>
         )}
 
         {successMessage && (
-          <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs flex items-start gap-2.5 leading-relaxed">
+          <div
+            role="status"
+            aria-live="polite"
+            className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs flex items-start gap-2.5 leading-relaxed"
+          >
             <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
             <span>{successMessage}</span>
           </div>
         )}
 
         {/* ========================================================= */}
-        {/* VIEW 1: CLEAN LOGIN MODAL (No registration fields) */}
+        {/* VIEW 1: SIGN IN (Google-only by default, Email optional)  */}
         {/* ========================================================= */}
-        {mode === 'login' && (
+        {activeMode === 'login' && (
           <div className="space-y-4">
-            <div className="text-center space-y-1">
+            <div className="text-center space-y-1.5">
               <h3 className="font-heading font-extrabold text-xl text-white">
-                Welcome Back
+                {emailPasswordEnabled ? 'Welcome Back' : 'Sign In with Google'}
               </h3>
-              <p className="text-xs text-slate-400">
-                Sign in to access your verified dashboard, OMR tests, and performance analytics.
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {emailPasswordEnabled
+                  ? 'Sign in to access your verified dashboard, OMR tests, and performance analytics.'
+                  : 'अपने Student या Teacher डैशबोर्ड और आधिकारिक परीक्षाओं के लिए सुरक्षित Google खाते से साइन-इन करें। (Sign in with Google to access Student or Teacher panels, OMR tests, and analytics.)'}
               </p>
             </div>
 
@@ -410,9 +428,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="button"
               onClick={handleGoogleAuth}
               disabled={isLoading}
-              className="w-full py-2.5 px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-xs flex items-center justify-center gap-2.5 transition cursor-pointer disabled:opacity-60"
+              className="w-full min-h-[44px] py-3 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-2.5 shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 transition cursor-pointer disabled:opacity-60"
             >
-              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   fill="#EA4335"
                   d="M12 5c1.6 0 3 .6 4.1 1.6l3.1-3.1C17.3 1.7 14.8 1 12 1 7.5 1 3.7 3.6 1.9 7.3l3.7 2.9C6.5 7.3 9 5 12 5z"
@@ -430,104 +448,120 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   d="M12 23c3.2 0 6-1.1 8-3l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3 0-5.5-2.3-6.4-5.2L1.9 16c1.8 3.7 5.6 7 10.1 7z"
                 />
               </svg>
-              <span>Continue with Google</span>
+              <span>{isLoading ? 'Signing In... / प्रतीक्षा करें...' : 'Continue with Google'}</span>
             </button>
 
-            <div className="flex items-center gap-3">
-              <div className="flex-1 h-px bg-white/10" />
-              <span className="text-[10px] text-slate-500 uppercase tracking-widest font-mono">
-                Or with email
-              </span>
-              <div className="flex-1 h-px bg-white/10" />
-            </div>
-
-            <form onSubmit={handleLoginSubmit} className="space-y-3.5 text-xs">
-              <div>
-                <label htmlFor="auth-login-email" className="block text-slate-300 font-semibold mb-1">
-                  Email Address
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="auth-login-email"
-                    type="email"
-                    required
-                    placeholder="aspirant@leafvillage.edu"
-                    value={email}
-                    onChange={e => setEmail(e.target.value)}
-                    className="w-full pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
-                  />
+            {!emailPasswordEnabled && (
+              <div className="p-3.5 rounded-2xl bg-slate-900/80 border border-white/10 text-[11px] text-slate-300 space-y-1.5 leading-relaxed">
+                <div className="flex items-center gap-1.5 font-bold text-[#FF8C32]">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>New &amp; Existing Users • एक क्लिक लॉगिन</span>
                 </div>
+                <p>
+                  नए उपयोगकर्ता पहली बार Google साइन-इन करने के बाद अपना रोल चुन सकते हैं: <strong>Student (विद्यार्थी)</strong> तुरंत सक्रिय होता है, और <strong>Request Teacher Access</strong> से एडमिन अनुमोदन के लिए आवेदन जमा होता है।
+                </p>
               </div>
+            )}
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label htmlFor="auth-login-password" className="block text-slate-300 font-semibold">
-                    Password
-                  </label>
+            {emailPasswordEnabled && (
+              <>
+                <div className="flex items-center gap-3">
+                  <div className="flex-1 h-px bg-white/10" />
+                  <span className="text-[10px] text-slate-500 uppercase tracking-widest font-mono">
+                    Or with email
+                  </span>
+                  <div className="flex-1 h-px bg-white/10" />
+                </div>
+
+                <form onSubmit={handleLoginSubmit} className="space-y-3.5 text-xs">
+                  <div>
+                    <label htmlFor="auth-login-email" className="block text-slate-300 font-semibold mb-1">
+                      Email Address
+                    </label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="auth-login-email"
+                        type="email"
+                        required
+                        placeholder="aspirant@leafvillage.edu"
+                        value={email}
+                        onChange={e => setEmail(e.target.value)}
+                        className="w-full min-h-[44px] pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="auth-login-password" className="block text-slate-300 font-semibold">
+                        Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => switchMode('forgot_password')}
+                        className="text-[11px] text-[#FF8C32] hover:underline font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] rounded px-1"
+                      >
+                        Forgot Password?
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="auth-login-password"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        placeholder="••••••••"
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                        className="w-full min-h-[44px] pl-9 pr-10 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(prev => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isLoading}
+                    className="w-full min-h-[44px] py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 text-slate-950 font-bold text-xs shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  >
+                    <span>{isLoading ? 'Signing In...' : 'Sign In'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
+
+                <div className="pt-2 border-t border-white/10 text-center text-xs text-slate-400">
+                  New to Sanskar-X-NarutoQuiz?{' '}
                   <button
                     type="button"
-                    onClick={() => switchMode('forgot_password')}
-                    className="text-[11px] text-[#FF8C32] hover:underline font-semibold cursor-pointer"
+                    onClick={() => switchMode('register')}
+                    className="text-[#FF8C32] hover:underline font-bold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] rounded px-1"
                   >
-                    Forgot Password?
+                    Create an Account
                   </button>
                 </div>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="auth-login-password"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    placeholder="••••••••"
-                    value={password}
-                    onChange={e => setPassword(e.target.value)}
-                    className="w-full pl-9 pr-10 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(prev => !prev)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isLoading}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 text-slate-950 font-bold text-xs shadow-lg transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
-              >
-                <span>{isLoading ? 'Signing In...' : 'Sign In'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </form>
-
-            <div className="pt-2 border-t border-white/10 text-center text-xs text-slate-400">
-              New to Sanskar-X-NarutoQuiz?{' '}
-              <button
-                type="button"
-                onClick={() => switchMode('register')}
-                className="text-[#FF8C32] hover:underline font-bold cursor-pointer"
-              >
-                Create an Account
-              </button>
-            </div>
+              </>
+            )}
           </div>
         )}
 
         {/* ========================================================= */}
-        {/* VIEW 2: FORGOT PASSWORD */}
+        {/* VIEW 2: FORGOT PASSWORD (Only when Email/Password active) */}
         {/* ========================================================= */}
-        {mode === 'forgot_password' && (
+        {activeMode === 'forgot_password' && emailPasswordEnabled && (
           <div className="space-y-4">
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5 transition cursor-pointer"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer"
                 aria-label="Back to login"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -556,7 +590,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     placeholder="you@example.com"
                     value={email}
                     onChange={e => setEmail(e.target.value)}
-                    className="w-full pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                    className="w-full min-h-[44px] pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
                   />
                 </div>
               </div>
@@ -564,7 +598,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <button
                 type="submit"
                 disabled={isLoading}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 text-slate-950 font-bold text-xs shadow-lg transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+                className="w-full min-h-[44px] py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 text-slate-950 font-bold text-xs shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
               >
                 <KeyRound className="w-4 h-4" />
                 <span>{isLoading ? 'Sending Reset Link...' : 'Send Password Reset Email'}</span>
@@ -576,7 +610,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className="text-[#FF8C32] hover:underline font-bold cursor-pointer"
+                className="text-[#FF8C32] hover:underline font-bold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] rounded px-1"
               >
                 Back to Sign In
               </button>
@@ -585,9 +619,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         )}
 
         {/* ========================================================= */}
-        {/* VIEW 3: REGISTRATION FORM (Student & Teacher ONLY) */}
+        {/* VIEW 3: REGISTRATION FORM (Only when Email/Password active) */}
         {/* ========================================================= */}
-        {mode === 'register' && (
+        {activeMode === 'register' && emailPasswordEnabled && (
           <div className="space-y-4">
             <div className="text-center space-y-1">
               <h3 className="font-heading font-extrabold text-xl text-white">
@@ -603,7 +637,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="button"
               onClick={handleGoogleAuth}
               disabled={isLoading}
-              className="w-full py-2.5 px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-xs flex items-center justify-center gap-2.5 transition cursor-pointer disabled:opacity-60"
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-xs flex items-center justify-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer disabled:opacity-60"
             >
               <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
                 <path
@@ -637,14 +671,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <form onSubmit={handleRegisterSubmit} className="space-y-3 text-xs">
               {/* Account Type Selector (ONLY Student and Teacher — NEVER Admin) */}
               <div>
-                <label className="block text-slate-300 font-semibold mb-1.5">
+                <span className="block text-slate-300 font-semibold mb-1.5">
                   Account Type *
-                </label>
+                </span>
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
+                    aria-pressed={accountType === 'student'}
                     onClick={() => setAccountType('student')}
-                    className={`p-3 rounded-xl border text-left transition cursor-pointer flex items-center gap-2.5 ${
+                    className={`min-h-[44px] p-3 rounded-xl border text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer flex items-center gap-2.5 ${
                       accountType === 'student'
                         ? 'bg-[#FF8C32]/15 border-[#FF8C32] text-white shadow'
                         : 'bg-slate-900/80 border-white/10 text-slate-300 hover:border-white/25'
@@ -657,14 +692,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     />
                     <div>
                       <div className="font-bold text-xs">Student</div>
-                      <div className="text-[10px] text-slate-400">Practice & Mock Tests</div>
+                      <div className="text-[10px] text-slate-400">Practice &amp; Mock Tests</div>
                     </div>
                   </button>
 
                   <button
                     type="button"
+                    aria-pressed={accountType === 'teacher'}
                     onClick={() => setAccountType('teacher')}
-                    className={`p-3 rounded-xl border text-left transition cursor-pointer flex items-center gap-2.5 ${
+                    className={`min-h-[44px] p-3 rounded-xl border text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400 transition cursor-pointer flex items-center gap-2.5 ${
                       accountType === 'teacher'
                         ? 'bg-purple-500/15 border-purple-400 text-white shadow'
                         : 'bg-slate-900/80 border-white/10 text-slate-300 hover:border-white/25'
@@ -696,7 +732,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     placeholder="e.g. Ramesh Kumar"
                     value={fullName}
                     onChange={e => setFullName(e.target.value)}
-                    className="w-full pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                    className="w-full min-h-[44px] pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
                   />
                 </div>
               </div>
@@ -714,7 +750,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     placeholder="you@example.com"
                     value={email}
                     onChange={e => setEmail(e.target.value)}
-                    className="w-full pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                    className="w-full min-h-[44px] pl-9 pr-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
                   />
                 </div>
               </div>
@@ -734,13 +770,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       placeholder="Min. 6 chars"
                       value={password}
                       onChange={e => setPassword(e.target.value)}
-                      className="w-full pl-9 pr-9 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                      className="w-full min-h-[44px] pl-9 pr-9 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword(prev => !prev)}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white cursor-pointer"
                     >
                       {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
@@ -761,13 +797,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       placeholder="Repeat password"
                       value={confirmPassword}
                       onChange={e => setConfirmPassword(e.target.value)}
-                      className="w-full pl-9 pr-9 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+                      className="w-full min-h-[44px] pl-9 pr-9 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowConfirmPassword(prev => !prev)}
                       aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white cursor-pointer"
                     >
                       {showConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                     </button>
@@ -779,27 +815,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div className="space-y-3 pt-1">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-slate-300 font-semibold mb-1">
-                        Qualification
+                      <label htmlFor="auth-register-qualification" className="block text-slate-300 font-semibold mb-1">
+                        Qualification (Optional)
                       </label>
                       <input
+                        id="auth-register-qualification"
                         type="text"
                         placeholder="e.g. M.Sc, B.Ed, UPSC Mentor"
                         value={qualification}
                         onChange={e => setQualification(e.target.value)}
-                        className="w-full px-3.5 py-2 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-purple-400"
+                        className="w-full min-h-[44px] px-3.5 py-2 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-purple-400"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-300 font-semibold mb-1">
-                        Subject Domain
+                      <label htmlFor="auth-register-specialization" className="block text-slate-300 font-semibold mb-1">
+                        Subject Domain (Optional)
                       </label>
                       <input
+                        id="auth-register-specialization"
                         type="text"
                         placeholder="e.g. Indian Polity"
                         value={specialization}
                         onChange={e => setSpecialization(e.target.value)}
-                        className="w-full px-3.5 py-2 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-purple-400"
+                        className="w-full min-h-[44px] px-3.5 py-2 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-purple-400"
                       />
                     </div>
                   </div>
@@ -812,7 +850,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <button
                 type="submit"
                 disabled={isLoading}
-                className={`w-full py-2.5 rounded-xl font-bold text-xs shadow-lg transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60 ${
+                className={`w-full min-h-[44px] py-2.5 rounded-xl font-bold text-xs shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60 ${
                   accountType === 'teacher'
                     ? 'bg-purple-600 hover:bg-purple-500 text-white'
                     : 'bg-gradient-to-r from-[#EA580C] to-[#FF8C32] text-slate-950 hover:opacity-95'
@@ -834,7 +872,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <button
                 type="button"
                 onClick={() => switchMode('login')}
-                className="text-[#FF8C32] hover:underline font-bold cursor-pointer"
+                className="text-[#FF8C32] hover:underline font-bold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] rounded px-1"
               >
                 Sign In
               </button>
@@ -845,3 +883,4 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     </div>
   );
 };
+

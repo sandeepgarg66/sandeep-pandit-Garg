@@ -11,6 +11,7 @@ import {
   LogOut
 } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
+import { isEmailPasswordAuthEnabled } from '../lib/authConfig';
 
 export const Navbar: React.FC = () => {
   const {
@@ -82,6 +83,7 @@ export const Navbar: React.FC = () => {
   const userInitial = userDisplayName.charAt(0).toUpperCase();
 
   return (
+    <>
     <header className="sticky top-0 z-40 bg-[#0B0F19]/90 backdrop-blur-md border-b border-white/10 text-slate-100">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 w-full">
         <div className="flex items-center justify-between h-14 sm:h-16 gap-2 sm:gap-4">
@@ -294,6 +296,7 @@ export const Navbar: React.FC = () => {
           </div>
         </div>
       </div>
+    </header>
 
       {/* Mobile Slide-Out Drawer & Backdrop */}
       {mobileMenuOpen && (
@@ -367,10 +370,10 @@ export const Navbar: React.FC = () => {
                     setMobileMenuOpen(false);
                     openAuthModal('login');
                   }}
-                  className="w-full py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shadow cursor-pointer"
+                  className="w-full min-h-[44px] py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-pointer"
                 >
                   <LogIn className="w-4 h-4" />
-                  <span>Login / Create Account</span>
+                  <span>{isEmailPasswordAuthEnabled() ? 'Login / Create Account' : 'Login with Google'}</span>
                 </button>
               )}
             </div>
@@ -505,6 +508,6 @@ export const Navbar: React.FC = () => {
           </div>
         </div>
       )}
-    </header>
+    </>
   );
 };

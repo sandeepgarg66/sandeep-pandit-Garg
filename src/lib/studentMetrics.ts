@@ -3,6 +3,7 @@ import type {
   TestAttempt,
   UserAccount
 } from '../types/quiz';
+import { isEmailPasswordAuthEnabled } from './authConfig';
 
 export interface StudentRosterItem {
   id: string;
@@ -460,7 +461,44 @@ export const PUBLIC_PRACTICE_UNAVAILABLE_MESSAGE =
 export const PUBLIC_RECORDS_UNAVAILABLE_MESSAGE =
   'Your records are temporarily unavailable. Please try again later or contact the site owner.';
 export const PUBLIC_AUTH_UNAVAILABLE_MESSAGE =
-  'Sign-in is temporarily unavailable. Please try again later or contact the site owner.';
+  'साइन-इन सेवा अभी अस्थायी रूप से अनुपलब्ध है। कृपया कुछ समय बाद पुनः प्रयास करें। (Sign-in is temporarily unavailable. Please try again later or contact the site owner.)';
+export const OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE =
+  'आधिकारिक परीक्षा सेवा अभी अस्थायी रूप से अनुपलब्ध है। कृपया कुछ समय बाद पुनः प्रयास करें या अभ्यास केंद्र (Practice Hub) का उपयोग करें। (Official examination service is temporarily unavailable right now. Please retry shortly or use Practice Hub.)';
+
+export type OfficialExamStartBlockReason =
+  | 'ready'
+  | 'attempted'
+  | 'no_questions'
+  | 'server_checking'
+  | 'server_unavailable';
+
+export function resolveOfficialExamStartState(params: {
+  isDemo: boolean;
+  attempted: boolean;
+  hasQuestions: boolean;
+  serverStatus: 'checking' | 'ready' | 'unavailable';
+}): {
+  canStart: boolean;
+  reason: OfficialExamStartBlockReason;
+  buttonLabel: string;
+} {
+  if (params.attempted) {
+    return { canStart: false, reason: 'attempted', buttonLabel: 'Scorecard' };
+  }
+  if (!params.hasQuestions) {
+    return { canStart: false, reason: 'no_questions', buttonLabel: 'Unavailable' };
+  }
+  if (params.isDemo) {
+    return { canStart: true, reason: 'ready', buttonLabel: 'Start Demo' };
+  }
+  if (params.serverStatus === 'checking') {
+    return { canStart: false, reason: 'server_checking', buttonLabel: 'Checking Service…' };
+  }
+  if (params.serverStatus === 'unavailable') {
+    return { canStart: false, reason: 'server_unavailable', buttonLabel: 'Exam Service Offline' };
+  }
+  return { canStart: true, reason: 'ready', buttonLabel: 'Start Test' };
+}
 
 const TECHNICAL_ERROR_PATTERN =
   /firebase|firestore|admin\s*sdk|server-side|credential|service.?account|application.?default|google_application|cloud\s*run|metadata\s*server|econnrefused|api\s*key|\bapi\b|auth\/|permission-denied|unauthenticated|\benv\b|database|rpc|quota|authorized\s*domains|firebase\s*console|configuration|internal\s+server\s+error|डेटाबेस|अनुमति/i;
@@ -644,44 +682,62 @@ export function resolveAssessmentCatalogState(params: {
 }
 
 /**
- * Formats auth errors into safe, nontechnical student-facing guidance without
- * exposing Firebase project, console, API key, or credential details.
+ * Formats auth errors into safe, nontechnical student-facing bilingual guidance
+ * without exposing Firebase project, console, API key, or disabled-provider options.
  */
-export function formatFriendlyAuthError(err: unknown): string {
+export function formatFriendlyAuthError(
+  err: unknown,
+  options?: { emailPasswordEnabled?: boolean }
+): string {
   const obj = typeof err === 'object' && err !== null ? (err as { code?: unknown; message?: unknown }) : {};
   const code = typeof obj.code === 'string' ? obj.code : '';
   const message = typeof obj.message === 'string' ? obj.message : '';
+  const emailPasswordEnabled = options?.emailPasswordEnabled ?? isEmailPasswordAuthEnabled();
 
   if (code === 'auth/unauthorized-domain' || message.includes('auth/unauthorized-domain')) {
-    return 'Google Sign-In is currently unavailable on this site. Please sign in or register with Email & Password, or contact the site owner.';
+    return emailPasswordEnabled
+      ? 'इस वेबसाइट पते पर Google साइन-इन अभी उपलब्ध नहीं है। कृपया Email व पासवर्ड से साइन इन करें या साइट स्वामी से संपर्क करें। (Google Sign-In is currently unavailable on this site. Please sign in with Email & Password, or contact the site owner.)'
+      : 'इस वेबसाइट पते पर Google साइन-इन अभी अनुमति प्राप्त नहीं है। कृपया आधिकारिक साइट लिंक से खोलें या साइट स्वामी से संपर्क करें। (Google Sign-In is not currently enabled on this site address. Please open the official site URL or contact the site owner.)';
   }
-  if (code === 'auth/popup-closed-by-user') {
-    return 'Google sign-in popup was closed before completing authentication.';
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'साइन-इन पूरा होने से पहले Google पॉप-अप बंद हो गया। जारी रखने के लिए पुनः प्रयास करें। (Google sign-in popup was closed before completion. Please try again.)';
   }
   if (code === 'auth/popup-blocked') {
-    return 'Sign-in popup was blocked by your browser. Please allow popups for this site or sign in with Email & Password.';
+    return emailPasswordEnabled
+      ? 'आपके ब्राउज़र ने साइन-इन पॉप-अप ब्लॉक कर दिया है। कृपया पॉप-अप अनुमति चालू करें या Email व पासवर्ड से साइन इन करें। (Sign-in popup was blocked by your browser. Please allow popups for this site or sign in with Email & Password.)'
+      : 'आपके ब्राउज़र ने Google साइन-इन पॉप-अप ब्लॉक कर दिया है। कृपया ब्राउज़र में पॉप-अप अनुमति (Allow Pop-ups) चालू करें और पुनः प्रयास करें। (Sign-in popup was blocked by your browser. Please allow popups for this site and retry Google Sign-In.)';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return emailPasswordEnabled
+      ? 'यह साइन-इन विकल्प अभी सक्रिय नहीं है। कृपया Google या किसी अन्य सक्रिय विकल्प से साइन इन करें। (This sign-in method is currently disabled. Please use an active sign-in option.)'
+      : 'यह साइन-इन विकल्प अभी सक्रिय नहीं है। कृपया जारी रखने के लिए केवल Google साइन-इन का उपयोग करें। (This sign-in method is disabled. Please continue with Google Sign-In.)';
   }
   if (code === 'auth/email-already-in-use') {
-    return 'An account with this email address already exists. Please sign in instead.';
+    return 'इस ईमेल पते से खाता पहले से मौजूद है। कृपया साइन इन करें। (An account with this email address already exists. Please sign in instead.)';
   }
   if (
     code === 'auth/invalid-credential' ||
     code === 'auth/wrong-password' ||
     code === 'auth/user-not-found'
   ) {
-    return 'Invalid email address or password. Please check your details and try again.';
+    return 'ईमेल पता या पासवर्ड गलत है। कृपया विवरण जांचकर पुनः प्रयास करें। (Invalid email address or password. Please check your details and try again.)';
   }
   if (code === 'auth/weak-password') {
-    return 'Password is too weak. Please enter at least 6 characters.';
+    return 'पासवर्ड बहुत कमजोर है। कृपया कम से कम 6 अक्षरों का पासवर्ड दर्ज करें। (Password is too weak. Please enter at least 6 characters.)';
   }
   if (code === 'auth/invalid-email') {
-    return 'Please enter a valid email address.';
+    return 'कृपया एक मान्य ईमेल पता दर्ज करें। (Please enter a valid email address.)';
   }
   if (code === 'auth/too-many-requests') {
-    return 'Too many failed sign-in attempts. Please wait a few minutes or use Forgot Password.';
+    return emailPasswordEnabled
+      ? 'बहुत अधिक असफल प्रयास हुए हैं। कृपया कुछ मिनट प्रतीक्षा करें या पासवर्ड रीसेट का उपयोग करें। (Too many failed sign-in attempts. Please wait a few minutes or use password reset.)'
+      : 'बहुत अधिक साइन-इन प्रयास हुए हैं। कृपया कुछ मिनट प्रतीक्षा करें और फिर से Google साइन-इन का प्रयास करें। (Too many failed sign-in attempts. Please wait a few minutes and try Google Sign-In again.)';
+  }
+  if (code === 'auth/user-disabled') {
+    return 'यह खाता निष्क्रिय कर दिया गया है। सहायता के लिए साइट स्वामी से संपर्क करें। (This account has been disabled. Please contact the site owner.)';
   }
   if (code === 'auth/network-request-failed') {
-    return 'Network error occurred. Please check your internet connection and try again.';
+    return 'नेटवर्क त्रुटि हुई। कृपया अपना इंटरनेट कनेक्शन जांचें और पुनः प्रयास करें। (Network error occurred. Please check your internet connection and try again.)';
   }
   return PUBLIC_AUTH_UNAVAILABLE_MESSAGE;
 }

@@ -13,7 +13,7 @@ import {
   Home
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
-import { Question } from '../../types/quiz';
+import type { Question, QuestionOptionKey, SanitizedExamQuestion } from '../../types/quiz';
 import {
   DEFAULT_QUESTION_MARKS,
   resolveQuestionMarks,
@@ -21,6 +21,14 @@ import {
 } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
+
+function hasRevealedQuestionKey(
+  q: Question | SanitizedExamQuestion
+): q is Question {
+  if (!('correctAnswer' in q)) return false;
+  const candidate = (q as { correctAnswer?: unknown }).correctAnswer;
+  return candidate === 'A' || candidate === 'B' || candidate === 'C' || candidate === 'D';
+}
 
 export const TestResultScreen: React.FC = () => {
   const { activeExam, cancelExam, setActiveSection, toggleBookmark, isBookmarked } = useQuiz();
@@ -34,9 +42,8 @@ export const TestResultScreen: React.FC = () => {
   const durationMin = Math.floor(result.timeTakenSeconds / 60);
   const durationSec = result.timeTakenSeconds % 60;
   const totalCorrectMarks = roundMarks(
-    test.questions.reduce((acc, rawQ) => {
-      const q = rawQ as Question;
-      if (q.correctAnswer && result.answers[q.id] === q.correctAnswer) {
+    test.questions.reduce((acc, q) => {
+      if (hasRevealedQuestionKey(q) && result.answers[q.id] === q.correctAnswer) {
         return acc + resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS);
       }
       return acc;
@@ -172,11 +179,12 @@ export const TestResultScreen: React.FC = () => {
           </div>
 
           <div className="space-y-4">
-            {test.questions.map((rawQ, idx) => {
-              const q = rawQ as Question;
+            {test.questions.map((q, idx) => {
               const qMarks = resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS);
               const studentAnswer = result.answers[q.id];
-              const isCorrect = Boolean(q.correctAnswer && studentAnswer === q.correctAnswer);
+              const revealedKey: QuestionOptionKey | null = hasRevealedQuestionKey(q) ? q.correctAnswer : null;
+              const explanationText = hasRevealedQuestionKey(q) ? q.explanation : undefined;
+              const isCorrect = Boolean(revealedKey && studentAnswer === revealedKey);
               const isOptionE = studentAnswer === 'E';
               const isUnanswered = !studentAnswer || isOptionE;
 
@@ -246,7 +254,7 @@ export const TestResultScreen: React.FC = () => {
                     {(['A', 'B', 'C', 'D'] as const).map((key) => {
                       const optText = q.options[key];
                       const isCandidatePick = studentAnswer === key;
-                      const isRightKey = key === q.correctAnswer;
+                      const isRightKey = revealedKey !== null && key === revealedKey;
 
                       let rowClass = 'bg-white/5 border-white/5 text-slate-300';
                       if (isRightKey) {
@@ -287,7 +295,7 @@ export const TestResultScreen: React.FC = () => {
                       Authoritative Explanation:
                     </span>
                     <p className="text-slate-300 leading-relaxed">
-                      {q.explanation || 'Explanation unavailable.'}
+                      {explanationText || 'Explanation unavailable.'}
                     </p>
                   </div>
                 </div>

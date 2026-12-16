@@ -4,12 +4,21 @@ import { useQuiz } from '../context/QuizContext';
 import { filterEligibleCandidatePublishedTests, shouldShowHomepageBanner } from '../lib/testEligibility';
 
 export const Hero: React.FC = () => {
-  const { setActiveSection, setSelectedTestCategory, tests, platformSettings, dataLoading, dataError } = useQuiz();
+  const {
+    setActiveSection,
+    setSelectedTestCategory,
+    tests,
+    platformSettings,
+    dataLoading,
+    dataError,
+    officialExamServerStatus
+  } = useQuiz();
   const readyPublishedCount = filterEligibleCandidatePublishedTests(tests).length;
   const showHomepageBanner = shouldShowHomepageBanner({
     platformSettings,
     readyPublishedCount,
-    hasError: Boolean(dataError)
+    hasError: Boolean(dataError),
+    officialExamServerReady: officialExamServerStatus === 'ready'
   });
 
   return (

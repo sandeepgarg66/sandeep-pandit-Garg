@@ -35,6 +35,22 @@ const ATTEMPTS_COLLECTION = 'testAttempts';
 
 export type { SanitizedExamQuestion };
 
+export type OfficialExamServerStatus = 'checking' | 'ready' | 'unavailable';
+
+export interface OfficialExamReadinessResult {
+  status: 'ready' | 'unavailable';
+  checkedAtMs: number;
+}
+
+export class ExamApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ExamApiError';
+    this.status = status;
+  }
+}
+
 export interface ActiveExamSession {
   testId: string;
   studentId: string;
@@ -381,6 +397,35 @@ async function getVerifiedCallerIdToken(): Promise<string> {
   return currentUser.getIdToken();
 }
 
+export async function fetchOfficialExamServerReadiness(
+  timeoutMs: number = 4000
+): Promise<OfficialExamReadinessResult> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  try {
+    const response = await fetch('/api/health', {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller?.signal
+    });
+    if (!response.ok) {
+      return { status: 'unavailable', checkedAtMs: Date.now() };
+    }
+    const data = (await response.json().catch(() => null)) as {
+      ok?: unknown;
+      adminSdkConfigured?: unknown;
+    } | null;
+    return {
+      status: data?.ok === true && data?.adminSdkConfigured === true ? 'ready' : 'unavailable',
+      checkedAtMs: Date.now()
+    };
+  } catch {
+    return { status: 'unavailable', checkedAtMs: Date.now() };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Starts or resumes an official examination session via authenticated backend route.
  * Returns sanitized questions WITHOUT answer keys or explanations, plus server deadline.
@@ -399,7 +444,8 @@ export async function startOfficialExamViaApi(testId: string): Promise<{
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data?.test || !data?.session) {
-    throw new Error(
+    throw new ExamApiError(
+      response.status,
       sanitizeStudentFacingError(
         data?.error,
         PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE
@@ -447,7 +493,8 @@ export async function submitOfficialExamViaApi(
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data?.attempt || !data?.reviewTest) {
-    throw new Error(
+    throw new ExamApiError(
+      response.status,
       sanitizeStudentFacingError(
         data?.error,
         'Unable to submit official assessment right now. Please retry shortly.'

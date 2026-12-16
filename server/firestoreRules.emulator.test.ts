@@ -1010,3 +1010,167 @@ test('Client onboarding rules: student self-onboarding, pending teacher request,
   await assertFails(writeDraft('applicant-after-suspend'));
 });
 
+test('Phase 3 buildOnboardingPayloads produces zero undefined fields and passes real Firestore Rules for Student and Teacher tracks, plus Suspended & cross-teacher ownership enforcement', async () => {
+  const { buildOnboardingPayloads } = await import('../src/lib/authConfig.ts');
+
+  const stuDb = testEnv.authenticatedContext('onb-stu-1', { email: 'onbstu@example.com' }).firestore();
+  const tchApplicantDb = testEnv
+    .authenticatedContext('onb-tch-1', { email: 'onbtch@example.com' })
+    .firestore();
+  const teacher1Db = testEnv.authenticatedContext('teacher-1', { email: 't1@example.com' }).firestore();
+  const teacher2Db = testEnv.authenticatedContext('teacher-2', { email: 't2@example.com' }).firestore();
+
+  // 1. Student onboarding with undefined optional fields -> zero undefined keys & rules allow
+  const stuPayloads = buildOnboardingPayloads({
+    uid: 'onb-stu-1',
+    name: 'Onboard Student',
+    email: 'onbstu@example.com',
+    photoURL: null,
+    requestedTrack: 'student',
+    qualification: undefined,
+    specialization: undefined,
+    nowIso: '2026-04-01T00:00:00.000Z'
+  });
+  assert.equal('qualification' in stuPayloads.userDoc, false);
+  assert.equal('specialization' in stuPayloads.userDoc, false);
+  assert.equal(stuPayloads.teacherProfileDoc, null);
+
+  await assertSucceeds(setDoc(doc(stuDb, 'users', 'onb-stu-1'), stuPayloads.userDoc));
+  await assertSucceeds(setDoc(doc(stuDb, 'studentProfiles', 'onb-stu-1'), stuPayloads.studentProfileDoc));
+
+  // 2. Teacher onboarding with omitted optional qualification/specialization -> defaults safely, zero undefined
+  const tchPayloads = buildOnboardingPayloads({
+    uid: 'onb-tch-1',
+    name: 'Onboard Teacher Applicant',
+    email: 'onbtch@example.com',
+    requestedTrack: 'teacher',
+    qualification: undefined,
+    specialization: undefined,
+    nowIso: '2026-04-01T00:00:00.000Z'
+  });
+  assert.equal(tchPayloads.userDoc.role, 'student');
+  assert.equal(tchPayloads.userDoc.teacherApprovalStatus, 'Pending');
+  assert.equal(tchPayloads.userDoc.qualification, 'Academic Faculty');
+  assert.ok(tchPayloads.teacherProfileDoc);
+  assert.equal(tchPayloads.teacherProfileDoc?.qualification, 'Academic Faculty');
+  assert.equal(
+    Object.values(tchPayloads.teacherProfileDoc || {}).some(v => v === undefined),
+    false
+  );
+
+  await assertSucceeds(setDoc(doc(tchApplicantDb, 'users', 'onb-tch-1'), tchPayloads.userDoc));
+  await assertSucceeds(
+    setDoc(doc(tchApplicantDb, 'studentProfiles', 'onb-tch-1'), tchPayloads.studentProfileDoc)
+  );
+  await assertSucceeds(
+    setDoc(doc(tchApplicantDb, 'teacherProfiles', 'onb-tch-1'), tchPayloads.teacherProfileDoc!)
+  );
+
+  // 3. Seed approved teacher-1, approved teacher-2, suspended student, and teacher-1 owned assets
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await Promise.all([
+      setDoc(doc(db, 'users', 'teacher-1'), {
+        uid: 'teacher-1',
+        id: 'teacher-1',
+        email: 't1@example.com',
+        role: 'teacher',
+        accountStatus: 'Active',
+        teacherApprovalStatus: 'Approved'
+      }),
+      setDoc(doc(db, 'teacherProfiles', 'teacher-1'), {
+        id: 'teacher-1',
+        name: 'Teacher One',
+        email: 't1@example.com',
+        status: 'Approved'
+      }),
+      setDoc(doc(db, 'users', 'teacher-2'), {
+        uid: 'teacher-2',
+        id: 'teacher-2',
+        email: 't2@example.com',
+        role: 'teacher',
+        accountStatus: 'Active',
+        teacherApprovalStatus: 'Approved'
+      }),
+      setDoc(doc(db, 'teacherProfiles', 'teacher-2'), {
+        id: 'teacher-2',
+        name: 'Teacher Two',
+        email: 't2@example.com',
+        status: 'Approved'
+      }),
+      setDoc(doc(db, 'questions', 'q-owned-1'), {
+        id: 'q-owned-1',
+        statement: 'Teacher 1 private bank question?',
+        options: { A: '1', B: '2', C: '3', D: '4' },
+        correctAnswer: 'A',
+        subject: 'History',
+        marks: 2,
+        createdBy: 'teacher-1'
+      }),
+      setDoc(doc(db, 'tests', 't1-private-draft'), makeInlineTestDoc('t1-private-draft', 'teacher-1', 2, { status: 'Draft' })),
+      setDoc(doc(db, 'testAnswerKeys', 't1-private-draft'), makeAnswerKeyDoc('t1-private-draft', 'teacher-1', 2)),
+      setDoc(doc(db, 'leaderboardEntries', 'onb-stu-1'), {
+        id: 'onb-stu-1',
+        studentId: 'onb-stu-1',
+        name: 'Onboard Student',
+        lifetimePoints: 100,
+        dailyPoints: 50,
+        weeklyPoints: 100,
+        testsAttempted: 1,
+        updatedAt: '2026-04-01T00:00:00.000Z'
+      })
+    ]);
+  });
+
+  // Cross-teacher ownership isolation: teacher-1 reads own, teacher-2 denied
+  await assertSucceeds(getDoc(doc(teacher1Db, 'questions', 'q-owned-1')));
+  await assertSucceeds(getDoc(doc(teacher1Db, 'testAnswerKeys', 't1-private-draft')));
+  await assertFails(getDoc(doc(teacher2Db, 'questions', 'q-owned-1')));
+  await assertFails(getDoc(doc(teacher2Db, 'tests', 't1-private-draft')));
+  await assertFails(getDoc(doc(teacher2Db, 'testAnswerKeys', 't1-private-draft')));
+  await assertFails(deleteDoc(doc(teacher2Db, 'questions', 'q-owned-1')));
+
+  // 4. Suspend onb-stu-1 and teacher-1 -> rules immediately block mutations/protected teacher reads
+  await testEnv.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await updateDoc(doc(db, 'users', 'onb-stu-1'), { accountStatus: 'Suspended' });
+    await updateDoc(doc(db, 'users', 'teacher-1'), { accountStatus: 'Suspended' });
+  });
+
+  await assertFails(
+    setDoc(doc(stuDb, 'bookmarks', 'bm-susp-1'), {
+      id: 'bm-susp-1',
+      userId: 'onb-stu-1',
+      questionId: 'q-0'
+    })
+  );
+  await assertFails(
+    updateDoc(doc(stuDb, 'studentProfiles', 'onb-stu-1'), {
+      rankTitle: 'Tampered',
+      lifetimePoints: 0,
+      totalTestsAttempted: 0
+    })
+  );
+  await assertFails(
+    updateDoc(doc(stuDb, 'leaderboardEntries', 'onb-stu-1'), {
+      name: 'Suspended Edit',
+      updatedAt: '2026-04-01T01:00:00.000Z'
+    })
+  );
+  await assertFails(
+    setDoc(doc(stuDb, 'auditLogs', 'log-susp-1'), {
+      id: 'log-susp-1',
+      actor: 'Student',
+      action: 'Self log',
+      target: 'onb-stu-1',
+      status: 'Success'
+    })
+  );
+
+  // Suspended approved teacher loses private bank/key reads & authoring
+  await assertFails(getDoc(doc(teacher1Db, 'questions', 'q-owned-1')));
+  await assertFails(getDoc(doc(teacher1Db, 'testAnswerKeys', 't1-private-draft')));
+  await assertFails(deleteDoc(doc(teacher1Db, 'tests', 't1-private-draft')));
+});
+
+

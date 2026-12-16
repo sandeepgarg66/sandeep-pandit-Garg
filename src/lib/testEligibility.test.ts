@@ -264,4 +264,18 @@ test('shouldShowHomepageBanner suppresses misleading LIVE banner when zero live 
     }),
     true
   );
+
+  assert.equal(
+    shouldShowHomepageBanner({
+      platformSettings: {
+        isBannerActive: true,
+        bannerAnnouncement: 'Grand All-India Mock Test Series is LIVE — Attempt Now!'
+      },
+      readyPublishedCount: 3,
+      hasError: false,
+      officialExamServerReady: false
+    }),
+    false
+  );
 });
+

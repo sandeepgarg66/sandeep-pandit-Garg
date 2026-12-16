@@ -200,3 +200,39 @@ test('calculateAndPersistTestResult fails closed so client code cannot grade or 
   );
 });
 
+test('fetchOfficialExamServerReadiness reflects /api/health adminSdkConfigured and fails closed on non-200 or network errors', async () => {
+  const { fetchOfficialExamServerReadiness } = await import('./examService.ts');
+  const origFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true, adminSdkConfigured: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })) as typeof fetch;
+    const readyRes = await fetchOfficialExamServerReadiness(1000);
+    assert.equal(readyRes.status, 'ready');
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true, adminSdkConfigured: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })) as typeof fetch;
+    const notConfiguredRes = await fetchOfficialExamServerReadiness(1000);
+    assert.equal(notConfiguredRes.status, 'unavailable');
+
+    globalThis.fetch = (async () => new Response('Service Unavailable', { status: 503 })) as typeof fetch;
+    const errorStatusRes = await fetchOfficialExamServerReadiness(1000);
+    assert.equal(errorStatusRes.status, 'unavailable');
+
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+    const networkFailRes = await fetchOfficialExamServerReadiness(1000);
+    assert.equal(networkFailRes.status, 'unavailable');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+
