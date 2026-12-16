@@ -29,13 +29,24 @@ test('resolveSectionFromPath returns not-found for unknown URLs instead of silen
   assert.equal(resolveSectionFromPath('/random/404/path'), 'not-found');
 });
 
-test('vercel.json configures SPA rewrite to index.html while preserving native /api/* catch-all and /assets/*', () => {
+test('vercel.json configures SPA rewrite to index.html while preserving explicit /api depth handlers and /assets/*', () => {
   const vercelPath = path.resolve(process.cwd(), 'vercel.json');
   const parsed = JSON.parse(fs.readFileSync(vercelPath, 'utf-8'));
 
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/index.js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[first].js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[first]/[second].js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[first]/[second]/[third].js')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].js')), false);
   assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].ts')), false);
-  assert.equal(parsed.functions?.['api/[...all].js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/index.ts')), false);
+  assert.equal(parsed.functions?.['api/index.js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/[first].js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/[first]/[second].js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(
+    parsed.functions?.['api/[first]/[second]/[third].js']?.includeFiles,
+    'firebase-applet-config.json'
+  );
 
   assert.ok(Array.isArray(parsed.rewrites) && parsed.rewrites.length >= 1);
   const pathStrippingApiRewrite = parsed.rewrites.find(
@@ -67,9 +78,6 @@ test('vercel.json configures SPA rewrite to index.html while preserving native /
   assert.equal(matcher.test('/api/admin/users/auth-metadata'), false);
   assert.equal(matcher.test('/assets/index-abc123.js'), false);
   assert.equal(matcher.test('/assets/logo.png'), false);
-
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/index.js')), true);
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/index.ts')), false);
 });
 
 test('TestResultScreen narrows SanitizedExamQuestion cleanly without unsafe Question casts', () => {

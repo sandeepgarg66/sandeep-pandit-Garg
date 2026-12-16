@@ -16,7 +16,7 @@ export async function buildServerBundle() {
     outfile: outFile,
     bundle: true,
     platform: 'node',
-    target: 'node20',
+    target: 'node22',
     format: 'esm',
     packages: 'external',
     sourcemap: false,

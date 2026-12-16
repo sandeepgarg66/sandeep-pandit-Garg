@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { initializeApp, applicationDefault, cert, deleteApp, getApps, type App } from 'firebase-admin/app';
-import { getAuth, type Auth } from 'firebase-admin/auth';
+import type { Auth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import type {
   AdminAuditLog,
@@ -106,11 +106,32 @@ export function isTrustedGoogleServerRuntime(
 
 let adminApp: App | null = null;
 let adminAuth: Auth | null = null;
+let adminAuthPromise: Promise<Auth> | null = null;
 let adminDb: Firestore | null = null;
 let adminInitAttempted = false;
 let credentialSource: AdminCredentialSource = 'none';
 let adcVerifiedCache: { verified: boolean; checkedAtMs: number } | null = null;
 let adcProbeInFlight: Promise<boolean> | null = null;
+
+export async function loadAdminAuthModule(): Promise<typeof import('firebase-admin/auth')> {
+  return import('firebase-admin/auth');
+}
+
+async function getLazyAdminAuth(app: App): Promise<Auth> {
+  if (adminAuth) return adminAuth;
+  if (!adminAuthPromise) {
+    adminAuthPromise = loadAdminAuthModule()
+      .then(({ getAuth }) => {
+        adminAuth = getAuth(app);
+        return adminAuth;
+      })
+      .catch(err => {
+        adminAuthPromise = null;
+        throw err;
+      });
+  }
+  return adminAuthPromise;
+}
 
 export function _resetAdminSdkStateForTests(): void {
   adminInitAttempted = false;
@@ -118,6 +139,7 @@ export function _resetAdminSdkStateForTests(): void {
   adcVerifiedCache = null;
   adcProbeInFlight = null;
   adminAuth = null;
+  adminAuthPromise = null;
   adminDb = null;
   const appToDelete = adminApp;
   adminApp = null;
@@ -148,12 +170,11 @@ export function isPermissionOrAuthProbeFailure(err: unknown): boolean {
 
 function tryInitAdminSdk(): {
   app: App | null;
-  auth: Auth | null;
   db: Firestore | null;
   source: AdminCredentialSource;
 } {
   if (adminInitAttempted) {
-    return { app: adminApp, auth: adminAuth, db: adminDb, source: credentialSource };
+    return { app: adminApp, db: adminDb, source: credentialSource };
   }
   adminInitAttempted = true;
 
@@ -177,10 +198,9 @@ function tryInitAdminSdk(): {
           MANAGED_ADMIN_APP_NAME
         );
 
-      adminAuth = getAuth(adminApp);
       adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
       credentialSource = 'service_account';
-      return { app: adminApp, auth: adminAuth, db: adminDb, source: credentialSource };
+      return { app: adminApp, db: adminDb, source: credentialSource };
     } catch (err) {
       console.warn(
         'FIREBASE_SERVICE_ACCOUNT_JSON present but could not initialize Admin SDK:',
@@ -188,9 +208,10 @@ function tryInitAdminSdk(): {
       );
       adminApp = null;
       adminAuth = null;
+      adminAuthPromise = null;
       adminDb = null;
       credentialSource = 'none';
-      return { app: null, auth: null, db: null, source: 'none' };
+      return { app: null, db: null, source: 'none' };
     }
   }
 
@@ -207,10 +228,9 @@ function tryInitAdminSdk(): {
           MANAGED_ADMIN_APP_NAME
         );
 
-      adminAuth = getAuth(adminApp);
       adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
       credentialSource = 'adc';
-      return { app: adminApp, auth: adminAuth, db: adminDb, source: credentialSource };
+      return { app: adminApp, db: adminDb, source: credentialSource };
     } catch (err) {
       console.warn(
         'Trusted Google server runtime detected, but ADC Admin SDK initialization failed:',
@@ -218,14 +238,15 @@ function tryInitAdminSdk(): {
       );
       adminApp = null;
       adminAuth = null;
+      adminAuthPromise = null;
       adminDb = null;
       credentialSource = 'none';
-      return { app: null, auth: null, db: null, source: 'none' };
+      return { app: null, db: null, source: 'none' };
     }
   }
 
   credentialSource = 'none';
-  return { app: null, auth: null, db: null, source: 'none' };
+  return { app: null, db: null, source: 'none' };
 }
 
 export async function probeManagedFirestoreAccess(db: Firestore): Promise<boolean> {
@@ -251,8 +272,8 @@ export async function verifyAdminSdkReadiness(options?: {
   forceRefresh?: boolean;
   probeDb?: (db: Firestore) => Promise<boolean>;
 }): Promise<boolean> {
-  const { auth, db, source } = tryInitAdminSdk();
-  if (!auth || !db || source === 'none') {
+  const { app, db, source } = tryInitAdminSdk();
+  if (!app || !db || source === 'none') {
     return false;
   }
 
@@ -305,8 +326,8 @@ export function getAdminCredentialSource(): AdminCredentialSource {
 }
 
 export function isAdminSdkConfigured(): boolean {
-  const { auth, db, source } = tryInitAdminSdk();
-  if (!auth || !db || source === 'none') return false;
+  const { app, db, source } = tryInitAdminSdk();
+  if (!app || !db || source === 'none') return false;
   if (source === 'service_account') return true;
   // In managed ADC mode, only report ready after a genuine cached check succeeded.
   return Boolean(
@@ -355,8 +376,9 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
   }
 
   // Prefer Admin SDK verifyIdToken(token, true) when service-account or verified Auth Admin is active
-  const { auth, source } = tryInitAdminSdk();
-  if (auth && source === 'service_account') {
+  const { app, source } = tryInitAdminSdk();
+  if (app && source === 'service_account') {
+    const auth = await getLazyAdminAuth(app);
     const decoded = await auth.verifyIdToken(idToken, true);
     return {
       uid: decoded.uid,
@@ -366,8 +388,9 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
       claims: decoded as unknown as Record<string, unknown>
     };
   }
-  if (auth && source === 'adc' && isAdminSdkConfigured()) {
+  if (app && source === 'adc' && isAdminSdkConfigured()) {
     try {
+      const auth = await getLazyAdminAuth(app);
       const decoded = await auth.verifyIdToken(idToken, true);
       return {
         uid: decoded.uid,
@@ -460,11 +483,11 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
 class AdminSdkRoleStore implements RoleStoreAdapter {
   readonly mode = 'admin_sdk' as const;
   readonly customClaimsSupported = true;
-  private auth: Auth;
+  private app: App;
   private db: Firestore;
 
-  constructor(auth: Auth, db: Firestore) {
-    this.auth = auth;
+  constructor(app: App, db: Firestore) {
+    this.app = app;
     this.db = db;
   }
 
@@ -487,9 +510,10 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
 
   async setCustomClaims(uid: string, claims: Record<string, unknown>, revokeTokens = false): Promise<boolean> {
     try {
-      await this.auth.setCustomUserClaims(uid, claims);
+      const auth = await getLazyAdminAuth(this.app);
+      await auth.setCustomUserClaims(uid, claims);
       if (revokeTokens) {
-        await this.auth.revokeRefreshTokens(uid);
+        await auth.revokeRefreshTokens(uid);
       }
       return true;
     } catch (err) {
@@ -552,7 +576,8 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
     );
     await batch.commit();
     try {
-      await this.auth.deleteUser(uid);
+      const auth = await getLazyAdminAuth(this.app);
+      await auth.deleteUser(uid);
     } catch (err) {
       console.warn('Auth user delete notice (user may already be removed):', err);
     }
@@ -563,8 +588,9 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
     const metadataMap: Record<string, { lastSignInTime?: string; creationTime?: string }> = {};
     let pageToken: string | undefined;
     try {
+      const auth = await getLazyAdminAuth(this.app);
       do {
-        const result = await this.auth.listUsers(1000, pageToken);
+        const result = await auth.listUsers(1000, pageToken);
         for (const u of result.users) {
           metadataMap[u.uid] = {
             lastSignInTime: u.metadata.lastSignInTime,
@@ -846,18 +872,18 @@ class VerifiedTokenFirestoreRestStore implements RoleStoreAdapter {
 }
 
 export function createRoleStoreForCaller(callerIdToken: string): RoleStoreAdapter {
-  const { auth, db } = tryInitAdminSdk();
-  if (auth && db && isAdminSdkConfigured()) {
-    return new AdminSdkRoleStore(auth, db);
+  const { app, db } = tryInitAdminSdk();
+  if (app && db && isAdminSdkConfigured()) {
+    return new AdminSdkRoleStore(app, db);
   }
   return new VerifiedTokenFirestoreRestStore(callerIdToken, loadFirebaseConfig());
 }
 
 export async function createVerifiedRoleStoreForCaller(callerIdToken: string): Promise<RoleStoreAdapter> {
   const ready = await verifyAdminSdkReadiness();
-  const { auth, db } = tryInitAdminSdk();
-  if (ready && auth && db) {
-    return new AdminSdkRoleStore(auth, db);
+  const { app, db } = tryInitAdminSdk();
+  if (ready && app && db) {
+    return new AdminSdkRoleStore(app, db);
   }
   return new VerifiedTokenFirestoreRestStore(callerIdToken, loadFirebaseConfig());
 }
@@ -975,8 +1001,8 @@ export function createAdminExamStoreForDb(db: Firestore): ExamStoreAdapter {
 }
 
 export function createAdminExamStore(): ExamStoreAdapter | null {
-  const { auth, db } = tryInitAdminSdk();
-  if (auth && db && isAdminSdkConfigured()) {
+  const { app, db } = tryInitAdminSdk();
+  if (app && db && isAdminSdkConfigured()) {
     return createAdminExamStoreForDb(db);
   }
   return null;
@@ -984,8 +1010,8 @@ export function createAdminExamStore(): ExamStoreAdapter | null {
 
 export async function createVerifiedAdminExamStore(): Promise<ExamStoreAdapter | null> {
   const ready = await verifyAdminSdkReadiness();
-  const { auth, db } = tryInitAdminSdk();
-  if (ready && auth && db) {
+  const { app, db } = tryInitAdminSdk();
+  if (ready && app && db) {
     return createAdminExamStoreForDb(db);
   }
   return null;

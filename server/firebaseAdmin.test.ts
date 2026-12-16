@@ -11,6 +11,7 @@ import {
   isPermissionOrAuthProbeFailure,
   isTrustedGoogleServerRuntime,
   isVercelRuntime,
+  loadAdminAuthModule,
   loadFirebaseConfig,
   verifyAdminSdkReadiness
 } from './firebaseAdmin.ts';
@@ -195,3 +196,10 @@ test('isPermissionOrAuthProbeFailure detects gRPC/Auth IAM denial errors without
   assert.equal(isPermissionOrAuthProbeFailure({ code: 'auth/id-token-expired', message: 'expired' }), false);
   assert.equal(isPermissionOrAuthProbeFailure({ code: 'auth/argument-error', message: 'bad token' }), false);
 });
+
+test('loadAdminAuthModule dynamically resolves real firebase-admin/auth without private credentials or data', async () => {
+  const authMod = await loadAdminAuthModule();
+  assert.equal(typeof authMod.getAuth, 'function');
+  assert.equal(typeof authMod.BaseAuth, 'function');
+});
+

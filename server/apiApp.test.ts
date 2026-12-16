@@ -137,24 +137,28 @@ test('Unknown /api/* routes return JSON 404 instead of HTML', async () => {
   });
 });
 
-test('vercel.json uses native api/[...all].js catch-all without stripping /api/* sub-paths and includes firebase-applet-config.json', async () => {
+test('vercel.json uses explicit per-depth API handlers without catch-all overlap and includes firebase-applet-config.json', async () => {
   const vercelPath = path.resolve(process.cwd(), 'vercel.json');
   const parsed = JSON.parse(fs.readFileSync(vercelPath, 'utf-8')) as {
     functions?: Record<string, { includeFiles?: string }>;
     rewrites?: Array<{ source: string; destination: string }>;
   };
 
-  assert.equal(parsed.functions?.['api/[...all].js']?.includeFiles, 'firebase-applet-config.json');
   assert.equal(parsed.functions?.['api/index.js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/[first].js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/[first]/[second].js']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(
+    parsed.functions?.['api/[first]/[second]/[third].js']?.includeFiles,
+    'firebase-applet-config.json'
+  );
+  assert.equal(parsed.functions?.['api/[...all].js'], undefined);
   assert.equal(parsed.functions?.['api/[...all].ts'], undefined);
   assert.equal(parsed.functions?.['api/index.ts'], undefined);
   assert.ok(Array.isArray(parsed.rewrites) && parsed.rewrites.length >= 1);
 
-  // Ensure no rewrite rewrites /api/* to static /api (which strips sub-paths on Vercel)
   const apiRewrite = parsed.rewrites.find(r => r.source.includes('/api'));
   assert.equal(apiRewrite, undefined);
 
-  // SPA rewrite matches client routes while excluding /api, /api/*, and /assets/*
   const spaRewrite = parsed.rewrites.find(r => r.destination === '/index.html');
   assert.ok(spaRewrite);
   const spaMatcher = new RegExp(`^${spaRewrite.source}$`);
@@ -163,6 +167,7 @@ test('vercel.json uses native api/[...all].js catch-all without stripping /api/*
   assert.equal(spaMatcher.test('/api'), false);
   assert.equal(spaMatcher.test('/api/health'), false);
   assert.equal(spaMatcher.test('/api/exams/test-1/start'), false);
+  assert.equal(spaMatcher.test('/api/admin/users/change-role'), false);
 
   const bundlePath = path.resolve(process.cwd(), 'dist-server', 'apiApp.mjs');
   if (!fs.existsSync(bundlePath)) {
@@ -170,33 +175,64 @@ test('vercel.json uses native api/[...all].js catch-all without stripping /api/*
     await buildServerBundle();
   }
 
-  // Verify api/[...all].js preserves sub-paths when invoked as Express/serverless handler
-  const { default: catchAllApp } = await import('../api/[...all].js');
-  const server = await new Promise<ReturnType<typeof catchAllApp.listen>>(resolve => {
-    const s = catchAllApp.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  try {
-    const addr = server.address() as AddressInfo;
-    const base = `http://127.0.0.1:${addr.port}`;
-    const healthRes = await fetch(`${base}/api/health`);
-    assert.equal(healthRes.status, 200);
-    const examStartRes = await fetch(`${base}/api/exams/test-200/start`, { method: 'POST' });
-    assert.equal(examStartRes.status, 401);
-    const examSubmitRes = await fetch(`${base}/api/exams/test-200/submit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({})
+  const { default: depth1App } = await import('../api/[first].js');
+  const { default: depth2App } = await import('../api/[first]/[second].js');
+  const { default: depth3App } = await import('../api/[first]/[second]/[third].js');
+
+  for (const [label, handler, run] of [
+    [
+      'api/[first].js',
+      depth1App,
+      async (base: string) => {
+        const healthRes = await fetch(`${base}/api/health`);
+        assert.equal(healthRes.status, 200);
+        const contactBadRes = await fetch(`${base}/api/contact`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        assert.equal(contactBadRes.status, 400);
+      }
+    ],
+    [
+      'api/[first]/[second].js',
+      depth2App,
+      async (base: string) => {
+        const aiRes = await fetch(`${base}/api/ai/generate-questions`, { method: 'POST' });
+        assert.equal(aiRes.status, 401);
+        const parseRes = await fetch(`${base}/api/questions/parse-file`, { method: 'POST' });
+        assert.equal(parseRes.status, 401);
+      }
+    ],
+    [
+      'api/[first]/[second]/[third].js',
+      depth3App,
+      async (base: string) => {
+        const examStartRes = await fetch(`${base}/api/exams/test-200/start`, { method: 'POST' });
+        assert.equal(examStartRes.status, 401);
+        const examSubmitRes = await fetch(`${base}/api/exams/test-200/submit`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        assert.equal(examSubmitRes.status, 401);
+        const examReviewRes = await fetch(`${base}/api/exams/test-200/review`);
+        assert.equal(examReviewRes.status, 401);
+        const adminMetaRes = await fetch(`${base}/api/admin/users/auth-metadata`);
+        assert.equal(adminMetaRes.status, 401);
+      }
+    ]
+  ] as const) {
+    const server = await new Promise<ReturnType<typeof handler.listen>>(resolve => {
+      const s = handler.listen(0, '127.0.0.1', () => resolve(s));
     });
-    assert.equal(examSubmitRes.status, 401);
-    const examReviewRes = await fetch(`${base}/api/exams/test-200/review`);
-    assert.equal(examReviewRes.status, 401);
-    const contactBadRes = await fetch(`${base}/api/contact`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({})
-    });
-    assert.equal(contactBadRes.status, 400);
-  } finally {
-    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    try {
+      const addr = server.address() as AddressInfo;
+      await run(`http://127.0.0.1:${addr.port}`);
+    } catch (err) {
+      throw new Error(`${label} failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    }
   }
 });
