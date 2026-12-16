@@ -1,14 +1,51 @@
-import React from 'react';
-import { History, Trophy, Award, Target, Calendar, CheckCircle2, ArrowUpRight } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { History, Trophy, Award } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import type { ImmutableAttemptScorecard } from '../../types/quiz';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
+import {
+  buildImmutableAttemptScorecard,
+  computePrivatePracticeScope,
+  resolveOwnerCompletedAttempts
+} from '../../lib/privatePracticeState';
+import { ImmutableScorecardModal } from './ImmutableScorecardModal';
 
 export const StudentPreviousRank: React.FC = () => {
-  const { completedAttempts, tests, setActiveSection, studentProfile } = useQuiz();
+  const {
+    completedAttempts,
+    tests,
+    setActiveSection,
+    firebaseUser,
+    verifiedRole,
+    accountStatus,
+    teacherStatus
+  } = useQuiz();
+  const [activeScorecard, setActiveScorecard] = useState<{
+    card: ImmutableAttemptScorecard;
+    topicHint?: string;
+  } | null>(null);
 
-  const myAttempts = studentProfile.uid
-    ? completedAttempts.filter((a) => a.studentId === studentProfile.uid)
-    : completedAttempts;
+  const privateScope = useMemo(
+    () =>
+      computePrivatePracticeScope({
+        isAuthenticated: Boolean(firebaseUser?.uid),
+        uid: firebaseUser?.uid ?? null,
+        verifiedRole,
+        accountStatus,
+        teacherStatus
+      }),
+    [firebaseUser?.uid, verifiedRole, accountStatus, teacherStatus]
+  );
+
+  const myAttempts = useMemo(
+    () =>
+      resolveOwnerCompletedAttempts({
+        canAccessPrivateRecords: privateScope.canAccessPrivateRecords,
+        ownerUid: privateScope.ownerKey,
+        completedAttempts
+      }),
+    [privateScope.canAccessPrivateRecords, privateScope.ownerKey, completedAttempts]
+  );
 
   const realAttemptsList = myAttempts.map((att) => {
     const hasRank = typeof att.rank === 'number' && att.rank > 0;
@@ -17,13 +54,22 @@ export const StudentPreviousRank: React.FC = () => {
       hasRank && hasParticipants
         ? `${Math.min(99.9, Math.max(0, Math.round((1 - (att.rank! - 1) / att.totalParticipants!) * 1000) / 10))}th Percentile`
         : 'Pending';
+    const matchedTopic = tests.find((t) => t.id === att.testId)?.topic;
+    const scorecard = buildImmutableAttemptScorecard(
+      att,
+      privateScope.ownerKey,
+      accountStatus === 'Suspended'
+    );
 
     return {
+      attemptId: att.id,
       testName: getStudentFacingTestTitle({
         title: att.testTitle,
         subject: att.subject,
-        topic: tests.find((t) => t.id === att.testId)?.topic
+        topic: matchedTopic
       }),
+      topicHint: matchedTopic,
+      scorecard,
       rank: hasRank ? att.rank! : null,
       totalParticipants: hasParticipants ? att.totalParticipants! : null,
       obtainedMarks: att.obtainedMarks,
@@ -99,23 +145,38 @@ export const StudentPreviousRank: React.FC = () => {
               </div>
 
               {/* Rank Callout */}
-              <div className="flex items-center gap-3 bg-slate-900/90 px-4 py-2 rounded-xl border border-white/10 shrink-0">
-                <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                  <Trophy className="w-5 h-5" />
-                </div>
-                <div>
-                  <span className="text-[10px] text-slate-400 uppercase font-semibold block">Secured Rank</span>
-                  <div className="font-mono text-base font-extrabold text-white">
-                    {item.rank !== null ? (
-                      <>
-                        Rank <span className="text-[#FF8C32]">#{item.rank}</span>
-                        {item.totalParticipants !== null ? ` / ${item.totalParticipants}` : ''}
-                      </>
-                    ) : (
-                      <span className="text-slate-300">— (Pending)</span>
-                    )}
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <div className="flex items-center gap-3 bg-slate-900/90 px-4 py-2 rounded-xl border border-white/10">
+                  <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                    <Trophy className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-400 uppercase font-semibold block">Secured Rank</span>
+                    <div className="font-mono text-base font-extrabold text-white">
+                      {item.rank !== null ? (
+                        <>
+                          Rank <span className="text-[#FF8C32]">#{item.rank}</span>
+                          {item.totalParticipants !== null ? ` / ${item.totalParticipants}` : ''}
+                        </>
+                      ) : (
+                        <span className="text-slate-300">— (Pending)</span>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {item.scorecard && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveScorecard({ card: item.scorecard!, topicHint: item.topicHint })
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Award className="w-4 h-4" />
+                    <span>Scorecard</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -150,6 +211,16 @@ export const StudentPreviousRank: React.FC = () => {
         ))}
       </div>
       )}
+
+      <ImmutableScorecardModal
+        scorecard={
+          activeScorecard && privateScope.ownerKey === activeScorecard.card.studentId
+            ? activeScorecard.card
+            : null
+        }
+        topicHint={activeScorecard?.topicHint}
+        onClose={() => setActiveScorecard(null)}
+      />
     </div>
   );
 };

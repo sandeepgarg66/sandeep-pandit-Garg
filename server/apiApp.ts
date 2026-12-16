@@ -21,6 +21,7 @@ import { executeParseQuestionFile } from './documentImportService.ts';
 import { executeSubmitContactMessage } from './contactService.ts';
 import {
   executeGetSubmittedExamReview,
+  executeGetSubmittedScorecard,
   executeStartOfficialExam,
   executeSubmitOfficialExam,
   type ExamStoreAdapter
@@ -258,6 +259,21 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
       const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
       const examStore = await createExamStoreFn();
       const result = await executeGetSubmittedExamReview({
+        callerToken,
+        examStore,
+        testId: String(req.params.testId || '')
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/exams/:testId/scorecard', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const examStore = await createExamStoreFn();
+      const result = await executeGetSubmittedScorecard({
         callerToken,
         examStore,
         testId: String(req.params.testId || '')

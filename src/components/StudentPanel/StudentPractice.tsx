@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { BookOpen, Layers, Zap, FileText, AlertCircle, Bookmark, CheckCircle2, XCircle, ChevronRight, AlertTriangle, RefreshCw, Shuffle } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { Question, Test } from '../../types/quiz';
@@ -10,10 +10,20 @@ import {
   sanitizeStudentFacingError
 } from '../../lib/studentMetrics';
 import { filterEligibleCandidatePublishedTests } from '../../lib/testEligibility';
-
-function hasAuthoritativeAnswerKey(q: Partial<Question>): q is Question {
-  return q.correctAnswer === 'A' || q.correctAnswer === 'B' || q.correctAnswer === 'C' || q.correctAnswer === 'D';
-}
+import {
+  commitReviewCacheUpdates,
+  computePrivatePracticeScope,
+  createEmptyReviewCache,
+  hasPracticeAuthoritativeAnswerKey,
+  OwnerScopedReviewCache,
+  pruneReviewCacheForOwner,
+  reconcileActivePracticeSelection,
+  resolveOwnerCompletedAttempts,
+  resolveSafeExplanationDisplay,
+  resolveVisibleBookmarks,
+  resolveVisibleReviewedTests,
+  shouldCommitAsyncReviewResult
+} from '../../lib/privatePracticeState';
 
 export const StudentPractice: React.FC = () => {
   const {
@@ -28,8 +38,13 @@ export const StudentPractice: React.FC = () => {
     dataLoading,
     dataError,
     dataErrorType,
-    retryLoadData
+    retryLoadData,
+    firebaseUser,
+    verifiedRole,
+    accountStatus,
+    teacherStatus
   } = useQuiz();
+
   const [selectedPracticeMode, setSelectedPracticeMode] = useState<string>('Subject-wise Practice');
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [selectedTopic, setSelectedTopic] = useState<string>('All');
@@ -37,92 +52,169 @@ export const StudentPractice: React.FC = () => {
   const [activePracticeQuestion, setActivePracticeQuestion] = useState<Question | null>(null);
   const [selectedPracticeAnswer, setSelectedPracticeAnswer] = useState<string | null>(null);
   const [showExplanation, setShowExplanation] = useState<boolean>(false);
-  const [reviewedTestsById, setReviewedTestsById] = useState<Record<string, Test>>({});
+  const [reviewCache, setReviewCache] = useState<OwnerScopedReviewCache>(() =>
+    createEmptyReviewCache(null)
+  );
 
+  const privateScope = useMemo(
+    () =>
+      computePrivatePracticeScope({
+        isAuthenticated: Boolean(firebaseUser?.uid),
+        uid: firebaseUser?.uid ?? null,
+        verifiedRole,
+        accountStatus,
+        teacherStatus
+      }),
+    [firebaseUser?.uid, verifiedRole, accountStatus, teacherStatus]
+  );
+
+  const myCompletedAttempts = useMemo(
+    () =>
+      resolveOwnerCompletedAttempts({
+        canAccessPrivateRecords: privateScope.canAccessPrivateRecords,
+        ownerUid: privateScope.ownerKey,
+        completedAttempts
+      }),
+    [privateScope.canAccessPrivateRecords, privateScope.ownerKey, completedAttempts]
+  );
+
+  const allowedAttemptTestIds = useMemo(
+    () => new Set(myCompletedAttempts.map(a => a.testId).filter(Boolean)),
+    [myCompletedAttempts]
+  );
+
+  const reviewFetchEpochRef = useRef<number>(0);
+  const latestScopeOwnerRef = useRef<string | null>(privateScope.ownerKey);
+  const latestAllowedIdsRef = useRef<ReadonlySet<string>>(allowedAttemptTestIds);
+  latestScopeOwnerRef.current = privateScope.ownerKey;
+  latestAllowedIdsRef.current = allowedAttemptTestIds;
+
+  // Synchronously resolve cached reviewed tests at render time to guarantee ZERO 1-frame leak
+  const visibleReviewedTestsById = useMemo(
+    () =>
+      resolveVisibleReviewedTests({
+        cache: reviewCache,
+        expectedOwnerKey: privateScope.ownerKey,
+        allowedTestIds: allowedAttemptTestIds
+      }),
+    [reviewCache, privateScope.ownerKey, allowedAttemptTestIds]
+  );
+
+  // Prune stale cache entries whenever owner/role/suspension/attempt list shrinks,
+  // and fetch only missing reviews for the verified current owner.
   useEffect(() => {
-    let active = true;
-    const attemptTestIds = Array.from(new Set(completedAttempts.map(a => a.testId).filter(Boolean)));
-    const missingIds = attemptTestIds.filter(id => !reviewedTestsById[id]);
+    reviewFetchEpochRef.current += 1;
+    const requestEpoch = reviewFetchEpochRef.current;
+    const requestOwnerKey = privateScope.ownerKey;
+    const attemptIds = Array.from(allowedAttemptTestIds);
+    const allowedSet = new Set(attemptIds);
+
+    setReviewCache(prev => pruneReviewCacheForOwner(prev, requestOwnerKey, allowedSet));
+
+    if (!requestOwnerKey || attemptIds.length === 0) {
+      return;
+    }
+
+    const currentVisible =
+      reviewCache.ownerKey === requestOwnerKey ? reviewCache.testsById : {};
+    const missingIds = attemptIds.filter(id => !currentVisible[id]);
     if (missingIds.length === 0) return;
 
+    let active = true;
     Promise.allSettled(missingIds.map(id => fetchOfficialExamReviewViaApi(id))).then(results => {
       if (!active) return;
       const updates: Record<string, Test> = {};
       results.forEach((res, idx) => {
-        if (res.status === 'fulfilled' && res.value?.test) {
-          updates[missingIds[idx]] = res.value.test;
+        const testId = missingIds[idx];
+        if (
+          res.status === 'fulfilled' &&
+          res.value?.test &&
+          shouldCommitAsyncReviewResult({
+            requestEpoch,
+            activeEpoch: reviewFetchEpochRef.current,
+            requestOwnerKey,
+            activeOwnerKey: latestScopeOwnerRef.current,
+            testId,
+            currentAllowedTestIds: latestAllowedIdsRef.current
+          })
+        ) {
+          updates[testId] = res.value.test;
         }
       });
       if (Object.keys(updates).length > 0) {
-        setReviewedTestsById(prev => ({ ...prev, ...updates }));
+        setReviewCache(prev =>
+          commitReviewCacheUpdates({
+            cache: prev,
+            expectedOwnerKey: latestScopeOwnerRef.current,
+            allowedTestIds: latestAllowedIdsRef.current,
+            updates
+          })
+        );
       }
     });
 
     return () => {
       active = false;
     };
-  }, [completedAttempts]);
-
-  useEffect(() => {
-    if (!activePracticeQuestion) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setActivePracticeQuestion(null);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePracticeQuestion]);
+  }, [privateScope.ownerKey, allowedAttemptTestIds]);
 
   const publishedTests = useMemo(
     () => filterEligibleCandidatePublishedTests(tests),
     [tests]
   );
 
+  const visibleEducatorQuestions = useMemo(
+    () => (privateScope.canAccessEducatorBank ? questions : []),
+    [privateScope.canAccessEducatorBank, questions]
+  );
+
   // Practice pool NEVER exposes unattempted official answer keys:
-  // sources are educator question bank, completed-attempt server reviews, bookmarks with keys, or preview Demo tests.
+  // sources are authorized educator question bank, verified owner completed-attempt reviews, or preview Demo tests.
   const practicePool = useMemo(() => {
     const map = new Map<string, Question>();
-    questions.forEach(q => {
-      if (hasAuthoritativeAnswerKey(q)) map.set(q.id, q);
+    visibleEducatorQuestions.forEach(q => {
+      if (hasPracticeAuthoritativeAnswerKey(q)) map.set(q.id, q);
     });
-    Object.values(reviewedTestsById).forEach(t => {
+    Object.values(visibleReviewedTestsById).forEach(t => {
       t.questions.forEach(q => {
-        if (!map.has(q.id) && hasAuthoritativeAnswerKey(q)) map.set(q.id, q);
+        if (!map.has(q.id) && hasPracticeAuthoritativeAnswerKey(q)) map.set(q.id, q);
       });
     });
     publishedTests.forEach(t => {
       t.questions.forEach(q => {
-        if (!map.has(q.id) && hasAuthoritativeAnswerKey(q)) map.set(q.id, q);
+        if (!map.has(q.id) && hasPracticeAuthoritativeAnswerKey(q)) map.set(q.id, q);
       });
     });
     if (isDemoMode) {
       demoTests.forEach(t => {
         t.questions.forEach(q => {
-          if (!map.has(q.id) && hasAuthoritativeAnswerKey(q)) map.set(q.id, q);
+          if (!map.has(q.id) && hasPracticeAuthoritativeAnswerKey(q)) map.set(q.id, q);
         });
       });
     }
     return Array.from(map.values()).filter(q => isStudentFacingQuestionTextUsable(q.statement));
-  }, [questions, reviewedTestsById, publishedTests, isDemoMode, demoTests]);
+  }, [visibleEducatorQuestions, visibleReviewedTestsById, publishedTests, isDemoMode, demoTests]);
 
   const pyqQuestions = useMemo(() => {
     const map = new Map<string, Question>();
-    [...Object.values(reviewedTestsById), ...publishedTests, ...(isDemoMode ? demoTests : [])]
+    [...Object.values(visibleReviewedTestsById), ...publishedTests, ...(isDemoMode ? demoTests : [])]
       .filter(t => t.category === 'PYQ Test')
       .forEach(t =>
         t.questions.forEach(q => {
-          if (hasAuthoritativeAnswerKey(q)) map.set(q.id, q);
+          if (hasPracticeAuthoritativeAnswerKey(q)) map.set(q.id, q);
         })
       );
     return Array.from(map.values()).filter(q => isStudentFacingQuestionTextUsable(q.statement));
-  }, [reviewedTestsById, publishedTests, isDemoMode, demoTests]);
+  }, [visibleReviewedTestsById, publishedTests, isDemoMode, demoTests]);
 
   const wrongQuestions = useMemo(() => {
+    if (!privateScope.canAccessPrivateRecords) return [];
     const wrongIds = new Set<string>();
-    completedAttempts.forEach(attempt => {
-      const test = reviewedTestsById[attempt.testId] || tests.find(t => t.id === attempt.testId);
+    myCompletedAttempts.forEach(attempt => {
+      const test = visibleReviewedTestsById[attempt.testId] || publishedTests.find(t => t.id === attempt.testId);
       if (!test) return;
       test.questions.forEach(q => {
-        if (!hasAuthoritativeAnswerKey(q)) return;
+        if (!hasPracticeAuthoritativeAnswerKey(q)) return;
         const chosen = attempt.answers[q.id];
         if (chosen && chosen !== 'E' && chosen !== q.correctAnswer) {
           wrongIds.add(q.id);
@@ -130,7 +222,17 @@ export const StudentPractice: React.FC = () => {
       });
     });
     return practicePool.filter(q => wrongIds.has(q.id));
-  }, [completedAttempts, reviewedTestsById, tests, practicePool]);
+  }, [privateScope.canAccessPrivateRecords, myCompletedAttempts, visibleReviewedTestsById, publishedTests, practicePool]);
+
+  const { practiceableBookmarks, withheldKeyBookmarksCount } = useMemo(
+    () =>
+      resolveVisibleBookmarks({
+        canAccessPrivateRecords: privateScope.canAccessPrivateRecords,
+        ownerUid: privateScope.ownerKey,
+        bookmarks
+      }),
+    [privateScope.canAccessPrivateRecords, privateScope.ownerKey, bookmarks]
+  );
 
   const practiceSubjects = useMemo(() => {
     const s = new Set<string>();
@@ -185,15 +287,16 @@ export const StudentPractice: React.FC = () => {
       title: 'Bookmarked Questions',
       desc: 'Review questions you flagged for last-minute conceptual revision.',
       icon: Bookmark,
-      count: `${bookmarks.filter(b => isStudentFacingQuestionTextUsable(b.question.statement)).length} Saved`
+      count: `${practiceableBookmarks.length} Saved`
     }
   ];
 
+  const effectiveSelectedSubject = practiceSubjects.includes(selectedSubject) ? selectedSubject : 'All';
+  const effectiveSelectedTopic = practiceTopics.includes(selectedTopic) ? selectedTopic : 'All';
+
   const displayedPracticeQuestions = useMemo(() => {
     if (selectedPracticeMode === 'Bookmarked Questions') {
-      return bookmarks
-        .map(b => b.question)
-        .filter(q => isStudentFacingQuestionTextUsable(q.statement) && hasAuthoritativeAnswerKey(q));
+      return practiceableBookmarks.map(b => b.question);
     }
     if (selectedPracticeMode === 'Wrong Questions Revision') {
       return wrongQuestions;
@@ -202,14 +305,14 @@ export const StudentPractice: React.FC = () => {
       return pyqQuestions;
     }
     if (selectedPracticeMode === 'Subject-wise Practice') {
-      return selectedSubject === 'All'
+      return effectiveSelectedSubject === 'All'
         ? practicePool
-        : practicePool.filter(q => q.subject?.trim() === selectedSubject);
+        : practicePool.filter(q => q.subject?.trim() === effectiveSelectedSubject);
     }
     if (selectedPracticeMode === 'Topic-wise Practice') {
-      return selectedTopic === 'All'
+      return effectiveSelectedTopic === 'All'
         ? practicePool
-        : practicePool.filter(q => q.topic?.trim() === selectedTopic);
+        : practicePool.filter(q => q.topic?.trim() === effectiveSelectedTopic);
     }
     if (selectedPracticeMode === 'Random Questions Drill') {
       const copy = [...practicePool];
@@ -222,7 +325,76 @@ export const StudentPractice: React.FC = () => {
       return copy;
     }
     return practicePool;
-  }, [selectedPracticeMode, bookmarks, wrongQuestions, pyqQuestions, practicePool, selectedSubject, selectedTopic, shuffleSeed]);
+  }, [
+    selectedPracticeMode,
+    practiceableBookmarks,
+    wrongQuestions,
+    pyqQuestions,
+    practicePool,
+    effectiveSelectedSubject,
+    effectiveSelectedTopic,
+    shuffleSeed
+  ]);
+
+  const selectionReconciliation = useMemo(
+    () =>
+      reconcileActivePracticeSelection({
+        activeQuestion: activePracticeQuestion,
+        visibleQuestions: displayedPracticeQuestions,
+        selectedSubject,
+        availableSubjects: practiceSubjects,
+        selectedTopic,
+        availableTopics: practiceTopics
+      }),
+    [
+      activePracticeQuestion,
+      displayedPracticeQuestions,
+      selectedSubject,
+      practiceSubjects,
+      selectedTopic,
+      practiceTopics
+    ]
+  );
+
+  const visibleActivePracticeQuestion = selectionReconciliation.visibleActiveQuestion;
+
+  useEffect(() => {
+    if (selectionReconciliation.activeSelectionInvalidated) {
+      setActivePracticeQuestion(null);
+      setSelectedPracticeAnswer(null);
+      setShowExplanation(false);
+    }
+    if (selectionReconciliation.safeSelectedSubject !== selectedSubject) {
+      setSelectedSubject(selectionReconciliation.safeSelectedSubject);
+    }
+    if (selectionReconciliation.safeSelectedTopic !== selectedTopic) {
+      setSelectedTopic(selectionReconciliation.safeSelectedTopic);
+    }
+  }, [selectionReconciliation, selectedSubject, selectedTopic]);
+
+  useEffect(() => {
+    setActivePracticeQuestion(null);
+    setSelectedPracticeAnswer(null);
+    setShowExplanation(false);
+  }, [privateScope.ownerKey]);
+
+  useEffect(() => {
+    if (!visibleActivePracticeQuestion) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActivePracticeQuestion(null);
+        setSelectedPracticeAnswer(null);
+        setShowExplanation(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visibleActivePracticeQuestion]);
+
+  const activeExplanationDisplay = useMemo(
+    () => resolveSafeExplanationDisplay(visibleActivePracticeQuestion),
+    [visibleActivePracticeQuestion]
+  );
 
   const handleStartDrill = (q: Question) => {
     setActivePracticeQuestion(q);
@@ -258,6 +430,9 @@ export const StudentPractice: React.FC = () => {
               type="button"
               onClick={() => {
                 setSelectedPracticeMode(mode.title);
+                setActivePracticeQuestion(null);
+                setSelectedPracticeAnswer(null);
+                setShowExplanation(false);
                 if (mode.title === 'Random Questions Drill') {
                   setShuffleSeed(s => s + 1);
                 }
@@ -310,7 +485,7 @@ export const StudentPractice: React.FC = () => {
                   type="button"
                   onClick={() => setSelectedSubject(sub)}
                   className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    selectedSubject === sub
+                    effectiveSelectedSubject === sub
                       ? 'bg-[#FF8C32] text-slate-950 font-bold'
                       : 'bg-white/5 text-slate-300 hover:bg-white/10'
                   }`}
@@ -329,7 +504,7 @@ export const StudentPractice: React.FC = () => {
                   type="button"
                   onClick={() => setSelectedTopic(top)}
                   className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    selectedTopic === top
+                    effectiveSelectedTopic === top
                       ? 'bg-[#FF8C32] text-slate-950 font-bold'
                       : 'bg-white/5 text-slate-300 hover:bg-white/10'
                   }`}
@@ -351,6 +526,12 @@ export const StudentPractice: React.FC = () => {
             </button>
           )}
         </div>
+
+        {selectedPracticeMode === 'Bookmarked Questions' && withheldKeyBookmarksCount > 0 && (
+          <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+            {withheldKeyBookmarksCount} saved exam bookmark{withheldKeyBookmarksCount === 1 ? ' is' : 's are'} hidden from instant practice until answer keys are released in your Bookmarks vault.
+          </div>
+        )}
 
         {dataLoading && displayedPracticeQuestions.length === 0 ? (
           <div className="space-y-3">
@@ -455,30 +636,38 @@ export const StudentPractice: React.FC = () => {
       </div>
 
       {/* Interactive Practice Question Modal */}
-      {activePracticeQuestion && (
+      {visibleActivePracticeQuestion && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Practice question drill"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0B0F19]/80 backdrop-blur-md"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setActivePracticeQuestion(null);
+            if (e.target === e.currentTarget) {
+              setActivePracticeQuestion(null);
+              setSelectedPracticeAnswer(null);
+              setShowExplanation(false);
+            }
           }}
         >
           <div className="w-full max-w-2xl bg-slate-900 border border-white/10 rounded-2xl p-6 sm:p-8 space-y-6 shadow-2xl animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-bold text-[#FF8C32]">{activePracticeQuestion.subject}</span>
+                <span className="font-bold text-[#FF8C32]">{visibleActivePracticeQuestion.subject}</span>
                 <span className="text-slate-500">•</span>
-                <span className="text-slate-400">{activePracticeQuestion.topic}</span>
+                <span className="text-slate-400">{visibleActivePracticeQuestion.topic}</span>
                 <span className="text-slate-500">•</span>
                 <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold">
-                  {formatMarksBadge(activePracticeQuestion.marks)}
+                  {formatMarksBadge(visibleActivePracticeQuestion.marks)}
                 </span>
               </div>
               <button
                 type="button"
-                onClick={() => setActivePracticeQuestion(null)}
+                onClick={() => {
+                  setActivePracticeQuestion(null);
+                  setSelectedPracticeAnswer(null);
+                  setShowExplanation(false);
+                }}
                 className="text-slate-400 hover:text-white text-xs font-semibold cursor-pointer rounded px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
               >
                 Close Drill ✕
@@ -487,11 +676,11 @@ export const StudentPractice: React.FC = () => {
 
             <div className="space-y-2">
               <h4 className="font-heading text-base sm:text-lg font-bold text-white">
-                {activePracticeQuestion.statement}
+                {visibleActivePracticeQuestion.statement}
               </h4>
-              {activePracticeQuestion.statementHindi && (
+              {visibleActivePracticeQuestion.statementHindi && (
                 <p className="text-xs text-slate-400 italic">
-                  {activePracticeQuestion.statementHindi}
+                  {visibleActivePracticeQuestion.statementHindi}
                 </p>
               )}
             </div>
@@ -499,9 +688,9 @@ export const StudentPractice: React.FC = () => {
             {/* 4 Factual Options (A–D) for Practice */}
             <div className="space-y-2.5">
               {(['A', 'B', 'C', 'D'] as const).map((optKey) => {
-                const optText = activePracticeQuestion.options[optKey];
+                const optText = visibleActivePracticeQuestion.options[optKey];
                 const isSelected = selectedPracticeAnswer === optKey;
-                const isCorrect = optKey === activePracticeQuestion.correctAnswer;
+                const isCorrect = optKey === visibleActivePracticeQuestion.correctAnswer;
                 const showValidation = showExplanation;
 
                 let optClass = 'border-white/10 bg-white/5 hover:border-white/20 text-slate-200';
@@ -518,6 +707,7 @@ export const StudentPractice: React.FC = () => {
                 return (
                   <button
                     key={optKey}
+                    type="button"
                     onClick={() => {
                       if (!showExplanation) {
                         setSelectedPracticeAnswer(optKey);
@@ -541,6 +731,7 @@ export const StudentPractice: React.FC = () => {
             {/* Action Bar */}
             <div className="pt-2 flex items-center justify-between">
               <button
+                type="button"
                 onClick={() => setShowExplanation(true)}
                 disabled={!selectedPracticeAnswer}
                 className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition cursor-pointer"
@@ -549,11 +740,12 @@ export const StudentPractice: React.FC = () => {
               </button>
 
               <button
-                onClick={() => toggleBookmark(activePracticeQuestion)}
-                className="text-xs text-slate-400 hover:text-[#FF8C32] flex items-center gap-1 font-semibold"
+                type="button"
+                onClick={() => toggleBookmark(visibleActivePracticeQuestion)}
+                className="text-xs text-slate-400 hover:text-[#FF8C32] flex items-center gap-1 font-semibold cursor-pointer"
               >
                 <Bookmark className="w-4 h-4" />
-                <span>{isBookmarked(activePracticeQuestion.id) ? 'Saved' : 'Bookmark'}</span>
+                <span>{isBookmarked(visibleActivePracticeQuestion.id) ? 'Saved' : 'Bookmark'}</span>
               </button>
             </div>
 
@@ -562,10 +754,16 @@ export const StudentPractice: React.FC = () => {
               <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 text-xs space-y-1.5 animate-in fade-in duration-200">
                 <div className="flex items-center gap-1 text-emerald-400 font-bold uppercase tracking-wider text-[11px]">
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Answer Explanation:</span>
+                  <span>
+                    Answer Explanation
+                    {activeExplanationDisplay.correctOption
+                      ? ` (Correct: Option ${activeExplanationDisplay.correctOption})`
+                      : ''}
+                    :
+                  </span>
                 </div>
                 <p className="text-slate-300 leading-relaxed">
-                  {activePracticeQuestion.explanation}
+                  {activeExplanationDisplay.explanationText}
                 </p>
               </div>
             )}

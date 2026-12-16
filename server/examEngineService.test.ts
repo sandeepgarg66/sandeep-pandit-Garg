@@ -18,6 +18,7 @@ import {
 } from '../src/lib/testAnswerKeys.ts';
 import {
   executeGetSubmittedExamReview,
+  executeGetSubmittedScorecard,
   executeStartOfficialExam,
   executeSubmitOfficialExam,
   type ExamSessionDoc,
@@ -1003,5 +1004,164 @@ test('Official exam start and submit fail closed on 0-question, legacy unmigrate
   assert.ok(state.tests[zeroQuestionTest.id]);
   assert.ok(state.tests[legacyUnmigratedTest.id]);
 });
+
+test('Owner can retrieve immutable score-only scorecard after exam ends or is unpublished/archived without loosening review rules or exposing keys', async () => {
+  const pastEndedTest = makeFullTest({
+    id: 'test-ended-scorecard',
+    endDate: '2020-01-01T00:00:00.000Z'
+  });
+  const archivedTest = makeFullTest({
+    id: 'test-archived-scorecard',
+    status: 'Draft'
+  });
+  const { sanitizedTest: endedSanitized, answerKeyDoc: endedKeys } = splitTestForPrivateAnswerKeys(pastEndedTest);
+  const { sanitizedTest: archivedSanitized, answerKeyDoc: archivedKeys } = splitTestForPrivateAnswerKeys(archivedTest);
+
+  const attemptIdEnded = buildDeterministicAttemptIdPure(pastEndedTest.id, studentToken.uid);
+  const attemptIdArchived = buildDeterministicAttemptIdPure(archivedTest.id, studentToken.uid);
+
+  const endedAttempt: TestAttempt = {
+    id: attemptIdEnded,
+    testId: pastEndedTest.id,
+    testTitle: pastEndedTest.title,
+    category: pastEndedTest.category,
+    subject: pastEndedTest.subject,
+    studentId: studentToken.uid,
+    studentName: 'Student A',
+    answers: { q1: 'B', q2: 'A', q3: 'C' },
+    questionStates: { q1: 'answered', q2: 'answered', q3: 'answered' },
+    correctCount: 3,
+    wrongCount: 0,
+    unansweredCount: 0,
+    obtainedMarks: 7,
+    maxMarks: 7,
+    accuracy: 100,
+    timeTakenSeconds: 180,
+    startedAt: '2019-12-31T10:00:00.000Z',
+    submittedAt: '2019-12-31T10:03:00.000Z',
+    rank: 2,
+    totalParticipants: 40
+  };
+
+  const archivedAttempt: TestAttempt = {
+    ...endedAttempt,
+    id: attemptIdArchived,
+    testId: archivedTest.id,
+    testTitle: archivedTest.title,
+    obtainedMarks: 5,
+    correctCount: 2,
+    wrongCount: 1,
+    accuracy: 66.7
+  };
+
+  const { adapter, state } = makeInMemoryExamStore({
+    tests: {
+      [pastEndedTest.id]: endedSanitized,
+      [archivedTest.id]: archivedSanitized
+    },
+    answerKeys: {
+      [pastEndedTest.id]: endedKeys,
+      [archivedTest.id]: archivedKeys
+    },
+    attempts: {
+      [attemptIdEnded]: endedAttempt,
+      [attemptIdArchived]: archivedAttempt
+    },
+    users: {
+      [studentToken.uid]: {
+        uid: studentToken.uid,
+        name: 'Student A',
+        email: studentToken.email || '',
+        role: 'student',
+        accountStatus: 'Active'
+      } as UserAccount,
+      [otherStudentToken.uid]: {
+        uid: otherStudentToken.uid,
+        name: 'Student B',
+        email: otherStudentToken.email || '',
+        role: 'student',
+        accountStatus: 'Active'
+      } as UserAccount
+    }
+  });
+
+  // 1. Owner retrieves score-only immutable scorecard for ended test
+  const endedCardRes = await executeGetSubmittedScorecard({
+    callerToken: studentToken,
+    examStore: adapter,
+    testId: pastEndedTest.id
+  });
+  assert.equal(endedCardRes.scorecard.scoreOnly, true);
+  assert.equal(endedCardRes.scorecard.obtainedMarks, 7);
+  assert.equal(endedCardRes.scorecard.maxMarks, 7);
+  assert.equal(endedCardRes.scorecard.rank, 2);
+  assert.equal(endedCardRes.scorecard.totalParticipants, 40);
+  assert.equal('answers' in endedCardRes.scorecard, false);
+  assert.equal('questionStates' in endedCardRes.scorecard, false);
+  assert.equal('test' in endedCardRes, false);
+
+  // 2. Owner retrieves score-only immutable scorecard for unpublished/archived test
+  const archivedCardRes = await executeGetSubmittedScorecard({
+    callerToken: studentToken,
+    examStore: adapter,
+    testId: archivedTest.id
+  });
+  assert.equal(archivedCardRes.scorecard.scoreOnly, true);
+  assert.equal(archivedCardRes.scorecard.obtainedMarks, 5);
+  assert.equal(archivedCardRes.scorecard.accuracy, 66.7);
+
+  // 3. Review release rules are NOT loosened: /review still rejects ended (403) and unpublished (422)
+  await assert.rejects(
+    () =>
+      executeGetSubmittedExamReview({
+        callerToken: studentToken,
+        examStore: adapter,
+        testId: pastEndedTest.id
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
+  );
+  await assert.rejects(
+    () =>
+      executeGetSubmittedExamReview({
+        callerToken: studentToken,
+        examStore: adapter,
+        testId: archivedTest.id
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 422
+  );
+
+  // 4. Other user and missing attempt get 403
+  await assert.rejects(
+    () =>
+      executeGetSubmittedScorecard({
+        callerToken: otherStudentToken,
+        examStore: adapter,
+        testId: pastEndedTest.id
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
+  );
+  await assert.rejects(
+    () =>
+      executeGetSubmittedScorecard({
+        callerToken: studentToken,
+        examStore: adapter,
+        testId: 'non-existent-test'
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
+  );
+
+  // 5. Suspended owner gets 403
+  state.users[studentToken.uid].accountStatus = 'Suspended';
+  await assert.rejects(
+    () =>
+      executeGetSubmittedScorecard({
+        callerToken: studentToken,
+        examStore: adapter,
+        testId: pastEndedTest.id
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
+  );
+});
+
 
 

@@ -440,6 +440,7 @@ export async function fetchRealBookmarks(uid: string): Promise<BookmarkedQuestio
   snap.forEach(d => {
     const data = d.data();
     bookmarks.push({
+      userId: typeof data.userId === 'string' && data.userId ? data.userId : uid,
       questionId: data.questionId,
       question: data.question,
       savedDate: data.savedDate || 'Recent',

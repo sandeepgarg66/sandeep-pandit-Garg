@@ -198,7 +198,31 @@ export interface LeaderboardEntry {
   change: 'up' | 'down' | 'same';
 }
 
+export interface ImmutableAttemptScorecard {
+  attemptId: string;
+  testId: string;
+  testTitle: string;
+  category: TestCategory;
+  subject: string;
+  studentId: string;
+  studentName: string;
+  correctCount: number;
+  wrongCount: number;
+  unansweredCount: number;
+  obtainedMarks: number;
+  maxMarks: number;
+  accuracy: number;
+  timeTakenSeconds: number;
+  startedAt: string;
+  submittedAt: string;
+  rank?: number;
+  totalParticipants?: number;
+  isDemo?: boolean;
+  scoreOnly: true;
+}
+
 export interface BookmarkedQuestion {
+  userId?: string;
   questionId: string;
   question: Question;
   savedDate: string;

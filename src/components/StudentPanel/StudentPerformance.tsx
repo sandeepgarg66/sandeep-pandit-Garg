@@ -1,18 +1,58 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import { TrendingUp, CheckCircle, XCircle, AlertCircle, Clock, Target, Award, ArrowUpRight, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import type { ImmutableAttemptScorecard } from '../../types/quiz';
 import {
   getStudentFacingTestTitle,
   PUBLIC_RECORDS_UNAVAILABLE_MESSAGE,
   sanitizeStudentFacingError
 } from '../../lib/studentMetrics';
+import {
+  buildImmutableAttemptScorecard,
+  computePrivatePracticeScope,
+  resolveOwnerCompletedAttempts
+} from '../../lib/privatePracticeState';
+import { ImmutableScorecardModal } from './ImmutableScorecardModal';
 
 export const StudentPerformance: React.FC = () => {
-  const { studentProfile, completedAttempts, tests, dataLoading, dataError, retryLoadData } = useQuiz();
+  const {
+    studentProfile,
+    completedAttempts,
+    tests,
+    dataLoading,
+    dataError,
+    retryLoadData,
+    firebaseUser,
+    verifiedRole,
+    accountStatus,
+    teacherStatus
+  } = useQuiz();
+  const [activeScorecard, setActiveScorecard] = useState<{
+    card: ImmutableAttemptScorecard;
+    topicHint?: string;
+  } | null>(null);
 
-  const myAttempts = studentProfile.uid
-    ? completedAttempts.filter((a) => a.studentId === studentProfile.uid)
-    : completedAttempts;
+  const privateScope = useMemo(
+    () =>
+      computePrivatePracticeScope({
+        isAuthenticated: Boolean(firebaseUser?.uid),
+        uid: firebaseUser?.uid ?? null,
+        verifiedRole,
+        accountStatus,
+        teacherStatus
+      }),
+    [firebaseUser?.uid, verifiedRole, accountStatus, teacherStatus]
+  );
+
+  const myAttempts = useMemo(
+    () =>
+      resolveOwnerCompletedAttempts({
+        canAccessPrivateRecords: privateScope.canAccessPrivateRecords,
+        ownerUid: privateScope.ownerKey,
+        completedAttempts
+      }),
+    [privateScope.canAccessPrivateRecords, privateScope.ownerKey, completedAttempts]
+  );
 
   const totalCorrect = myAttempts.reduce((acc, a) => acc + a.correctCount, 0);
   const totalWrong = myAttempts.reduce((acc, a) => acc + a.wrongCount, 0);
@@ -188,41 +228,72 @@ export const StudentPerformance: React.FC = () => {
                     <th className="px-5 py-3.5 text-center">Accuracy</th>
                     <th className="px-5 py-3.5 text-center">Correct / Wrong</th>
                     <th className="px-5 py-3.5 text-right">Submitted At</th>
+                    <th className="px-5 py-3.5 text-right">Scorecard</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5 font-medium">
-                  {myAttempts.map((att) => (
-                    <tr key={att.id} className="hover:bg-white/5 transition">
-                      <td className="px-5 py-3.5 font-bold text-white">
-                        {getStudentFacingTestTitle({
-                          title: att.testTitle,
-                          subject: att.subject,
-                          topic: tests.find((t) => t.id === att.testId)?.topic
-                        })}
-                      </td>
-                      <td className="px-5 py-3.5 text-slate-400">
-                        {att.subject}
-                      </td>
-                      <td className="px-5 py-3.5 text-center font-mono font-extrabold text-[#FF8C32]">
-                        {att.obtainedMarks} / {att.maxMarks}
-                      </td>
-                      <td className="px-5 py-3.5 text-center font-mono font-bold text-emerald-400">
-                        {att.accuracy}%
-                      </td>
-                      <td className="px-5 py-3.5 text-center font-mono text-xs">
-                        <span className="text-emerald-400 font-bold">{att.correctCount}</span> / <span className="text-rose-400 font-bold">{att.wrongCount}</span>
-                      </td>
-                      <td className="px-5 py-3.5 text-right font-mono text-slate-400 text-xs">
-                        {new Date(att.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </td>
-                    </tr>
-                  ))}
+                  {myAttempts.map((att) => {
+                    const card = buildImmutableAttemptScorecard(
+                      att,
+                      privateScope.ownerKey,
+                      accountStatus === 'Suspended'
+                    );
+                    const matchedTopic = tests.find((t) => t.id === att.testId)?.topic;
+                    return (
+                      <tr key={att.id} className="hover:bg-white/5 transition">
+                        <td className="px-5 py-3.5 font-bold text-white">
+                          {getStudentFacingTestTitle({
+                            title: att.testTitle,
+                            subject: att.subject,
+                            topic: matchedTopic
+                          })}
+                        </td>
+                        <td className="px-5 py-3.5 text-slate-400">
+                          {att.subject}
+                        </td>
+                        <td className="px-5 py-3.5 text-center font-mono font-extrabold text-[#FF8C32]">
+                          {att.obtainedMarks} / {att.maxMarks}
+                        </td>
+                        <td className="px-5 py-3.5 text-center font-mono font-bold text-emerald-400">
+                          {att.accuracy}%
+                        </td>
+                        <td className="px-5 py-3.5 text-center font-mono text-xs">
+                          <span className="text-emerald-400 font-bold">{att.correctCount}</span> / <span className="text-rose-400 font-bold">{att.wrongCount}</span>
+                        </td>
+                        <td className="px-5 py-3.5 text-right font-mono text-slate-400 text-xs">
+                          {new Date(att.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </td>
+                        <td className="px-5 py-3.5 text-right">
+                          {card && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveScorecard({ card, topicHint: matchedTopic })}
+                              className="px-3 py-1.5 rounded-lg bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center gap-1 cursor-pointer transition"
+                            >
+                              <Award className="w-3.5 h-3.5" />
+                              <span>Scorecard</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
         </div>
       </div>
+
+      <ImmutableScorecardModal
+        scorecard={
+          activeScorecard && privateScope.ownerKey === activeScorecard.card.studentId
+            ? activeScorecard.card
+            : null
+        }
+        topicHint={activeScorecard?.topicHint}
+        onClose={() => setActiveScorecard(null)}
+      />
     </div>
   );
 };

@@ -16,6 +16,7 @@ import {
   SanitizedExamQuestion,
   ActiveExamTest,
   ExamSessionMetadata,
+  ImmutableAttemptScorecard,
   PlatformSettings
 } from '../types/quiz';
 import {
@@ -535,6 +536,32 @@ export async function fetchOfficialExamReviewViaApi(testId: string): Promise<{
     attempt: data.attempt as TestAttempt,
     test: data.test as Test
   };
+}
+
+/**
+ * Retrieves strictly score-only immutable scorecard for an assessment already submitted by the caller.
+ */
+export async function fetchOfficialAttemptScorecardViaApi(
+  testId: string
+): Promise<ImmutableAttemptScorecard> {
+  const token = await getVerifiedCallerIdToken();
+  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/scorecard`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`
+    }
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.scorecard) {
+    throw new ExamApiError(
+      response.status,
+      sanitizeStudentFacingError(
+        data?.error,
+        'Scorecard is temporarily unavailable. Please try again later.'
+      )
+    );
+  }
+  return data.scorecard as ImmutableAttemptScorecard;
 }
 
 /**

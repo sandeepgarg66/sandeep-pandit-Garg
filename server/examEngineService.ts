@@ -1,6 +1,7 @@
 import type {
   ActiveExamTest,
   ExamSessionMetadata,
+  ImmutableAttemptScorecard,
   LeaderboardEntryDoc,
   PlatformSettings,
   QuestionState,
@@ -19,6 +20,7 @@ import {
   validateCompletePrivateAnswerKeys
 } from '../src/lib/testAnswerKeys.ts';
 import { evaluateCandidateTestEligibility } from '../src/lib/testEligibility.ts';
+import { buildImmutableAttemptScorecard } from '../src/lib/privatePracticeState.ts';
 import type { VerifiedCallerToken } from './firebaseAdmin.ts';
 import { RoleServiceHttpError } from './roleService.ts';
 
@@ -586,6 +588,51 @@ export async function executeGetSubmittedExamReview(params: {
       success: true,
       attempt,
       test: hydrated
+    };
+  });
+}
+
+/**
+ * Returns ONLY the attempt owner's immutable score-only scorecard from saved `testAttempts` fields.
+ * Never loosens review release rules, exposes answer keys/questions, allows new attempts,
+ * or reopens access to ended, unpublished, or archived test content.
+ */
+export async function executeGetSubmittedScorecard(params: {
+  callerToken: VerifiedCallerToken;
+  examStore: ExamStoreAdapter | null | undefined;
+  testId: string;
+}): Promise<{
+  success: true;
+  scorecard: ImmutableAttemptScorecard;
+}> {
+  const store = requireAdminExamStore(params.examStore);
+  const testId = assertValidTestId(params.testId);
+  const uid = params.callerToken.uid;
+  const attemptId = buildDeterministicAttemptIdPure(testId, uid);
+
+  return store.runTransaction(async tx => {
+    const [userDoc, existingAttemptById, existingAttemptQuery] = await Promise.all([
+      tx.getUser(uid),
+      tx.getAttemptById(attemptId),
+      tx.findExistingAttemptForStudent(testId, uid)
+    ]);
+
+    if (userDoc?.accountStatus === 'Suspended') {
+      throw new RoleServiceHttpError(403, 'Account is suspended.');
+    }
+
+    const attempt = existingAttemptById || existingAttemptQuery;
+    const scorecard = buildImmutableAttemptScorecard(attempt, uid, false);
+    if (!scorecard) {
+      throw new RoleServiceHttpError(
+        403,
+        'No submitted scorecard was found for your account or access is denied.'
+      );
+    }
+
+    return {
+      success: true,
+      scorecard
     };
   });
 }

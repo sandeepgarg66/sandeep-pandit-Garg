@@ -456,6 +456,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
   const lastAuthUidRef = useRef<string | null>(null);
+  const authEpochRef = useRef<number>(0);
 
   const showActionBanner = useCallback((type: ActionBannerState['type'], message: string) => {
     setActionBanner({ type, message });
@@ -518,11 +519,27 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         uid: firebaseUser?.uid
       });
 
-      // Fail closed immediately on role downgrade / unverified session so private or
-      // unpublished records from a prior role never linger in memory while loading.
+      // Fail closed immediately on role downgrade, role loss, suspension, or unverified session
+      // so private or unpublished records from a prior user/role never linger in memory.
       if (!educatorAccessAllowed) {
         setQuestions([]);
         setTests(prev => sanitizeRetainedPublicTests(prev));
+        setTeachers([]);
+        setAuditLogs([]);
+        setAdminAllAttempts([]);
+        setAllUsers([]);
+        setAllStudents([]);
+        setAuthMetadataMap({});
+      }
+      if (!firebaseUser?.uid || verifiedRole === null || accountStatus === 'Suspended') {
+        setCompletedAttempts([]);
+        setBookmarks([]);
+        setNotifications([]);
+        setStudentProfile(INITIAL_STUDENT_PROFILE);
+        if (accountStatus === 'Suspended') {
+          activeExamTestRef.current = null;
+          setActiveExam(createIdleActiveExamState());
+        }
       }
 
       setDataLoading(true);
@@ -761,8 +778,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const unsubscribeAuth = onAuthStateChanged(auth, async user => {
       cleanupDocListeners();
+      authEpochRef.current += 1;
+      const callEpoch = authEpochRef.current;
       setAuthLoading(true);
       const nextUid = user?.uid || null;
+      const isCurrentSessionValid = () =>
+        authEpochRef.current === callEpoch && lastAuthUidRef.current === nextUid;
+
       if (lastAuthUidRef.current !== nextUid) {
         lastAuthUidRef.current = nextUid;
         activeExamTestRef.current = null;
@@ -807,6 +829,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             } catch {
               hasAdminClaim = false;
             }
+            if (!isCurrentSessionValid()) return;
 
             let resolvedTeacherDoc = tData;
             if (!userDocLoadFailed && !isOwnerEmail && uData?.role === 'teacher' && resolvedTeacherDoc === null) {
@@ -817,6 +840,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                 resolvedTeacherDoc = null;
               }
             }
+            if (!isCurrentSessionValid()) return;
 
             const resolution = resolveAccountAccessState({
               isRootOwner: isOwnerEmail,
@@ -832,6 +856,24 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             setTeacherRejectionReason(resolution.teacherRejectionReason);
             setIsRoleSelectionModalOpen(resolution.needsRoleSelection);
             setProfileLoadError(resolution.profileError);
+
+            if (resolution.accountStatus === 'Suspended' || resolution.verifiedRole === null) {
+              setCompletedAttempts([]);
+              setBookmarks([]);
+              setQuestions([]);
+              setTeachers([]);
+              setAuditLogs([]);
+              setAdminAllAttempts([]);
+              setAllUsers([]);
+              setAllStudents([]);
+              setNotifications([]);
+              setStudentProfile(INITIAL_STUDENT_PROFILE);
+              if (resolution.accountStatus === 'Suspended') {
+                activeExamTestRef.current = null;
+                setActiveExam(createIdleActiveExamState());
+              }
+            }
+
             setCurrentRoleState(prev => {
               if (resolution.verifiedRole === 'admin') {
                 return prev === 'student' || prev === 'teacher' ? prev : 'admin';
@@ -846,6 +888,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           if (isOwnerEmail) {
             try {
               const existingOwnerSnap = await getDoc(doc(db, 'users', user.uid));
+              if (!isCurrentSessionValid()) return;
               await setDoc(
                 doc(db, 'users', user.uid),
                 stripUndefinedDeep({
@@ -872,9 +915,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           } else {
             try {
               const initialSnap = await getDoc(doc(db, 'users', user.uid));
+              if (!isCurrentSessionValid()) return;
               if (initialSnap.exists()) {
                 const initialData = initialSnap.data() as Record<string, unknown>;
                 await applyRoleFromDoc(initialData, null, false);
+                if (!isCurrentSessionValid()) return;
                 // Record lastLoginAt safely ONLY when verified role already exists (never overwrite missing role with 'student')
                 const existingRole = initialData?.role;
                 if (existingRole === 'admin' || existingRole === 'teacher' || existingRole === 'student') {
@@ -894,15 +939,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                 await applyRoleFromDoc(null, null, false);
               }
             } catch (e) {
+              if (!isCurrentSessionValid()) return;
               console.warn('User role fetch error:', e);
               await applyRoleFromDoc(null, null, true);
             }
           }
+          if (!isCurrentSessionValid()) return;
 
           // Live onSnapshot listener on users/{uid} to enforce role/status revocations immediately
           unsubscribeUserDoc = onSnapshot(
             doc(db, 'users', user.uid),
             snapshot => {
+              if (!isCurrentSessionValid()) return;
               if (snapshot.exists()) {
                 applyRoleFromDoc(snapshot.data() as Record<string, unknown>, null, false);
                 user.getIdToken(true).catch(() => {});
@@ -911,6 +959,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               }
             },
             err => {
+              if (!isCurrentSessionValid()) return;
               console.warn('User role listener warning:', err);
               setProfileLoadError(PROFILE_SYNC_RETRY_MESSAGE);
             }
@@ -920,6 +969,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           unsubscribeTeacherDoc = onSnapshot(
             doc(db, 'teacherProfiles', user.uid),
             snapshot => {
+              if (!isCurrentSessionValid()) return;
               if (snapshot.exists() && snapshot.data()?.status) {
                 setTeacherStatus(snapshot.data().status);
               }
@@ -929,14 +979,19 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
           if (isOwnerEmail) {
             await applyRoleFromDoc({ role: 'admin', accountStatus: 'Active' }, null, false);
+            if (!isCurrentSessionValid()) return;
           }
 
           // Fetch candidate real submissions, profile doc, and bookmarks from Firestore
           let userAttempts: TestAttempt[] = [];
           try {
             userAttempts = await fetchCandidateSubmissions(user.uid);
-            setCompletedAttempts(userAttempts || []);
+            if (!isCurrentSessionValid()) return;
+            setCompletedAttempts(
+              (userAttempts || []).filter(a => a && a.studentId === user.uid)
+            );
           } catch (e) {
+            if (!isCurrentSessionValid()) return;
             console.warn('Submissions fetch error:', e);
             setCompletedAttempts([]);
           }
@@ -951,19 +1006,25 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               return null;
             })
           ]);
-          setBookmarks(userBookmarks || []);
+          if (!isCurrentSessionValid()) return;
+
+          setBookmarks(
+            (userBookmarks || []).filter(b => !b.userId || b.userId === user.uid)
+          );
 
           const standing = latestRankMapRef.current[user.uid] || null;
           setStudentProfile(
             hydrateStudentProfileFromSources({
               user,
               profileDoc,
-              userAttempts: userAttempts || [],
+              userAttempts: (userAttempts || []).filter(a => a && a.studentId === user.uid),
               standing
             })
           );
         } finally {
-          setAuthLoading(false);
+          if (authEpochRef.current === callEpoch) {
+            setAuthLoading(false);
+          }
         }
       } else {
         lastAuthUidRef.current = null;
@@ -1005,6 +1066,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setProfileLoadError(null);
       return;
     }
+    const targetUid = user.uid;
+    const startEpoch = authEpochRef.current;
+    const isStillCurrent = () =>
+      authEpochRef.current === startEpoch && lastAuthUidRef.current === targetUid;
+
     setProfileLoadError(null);
     setAuthLoading(true);
     try {
@@ -1016,16 +1082,19 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } catch {
         hasAdminClaim = false;
       }
+      if (!isStillCurrent()) return;
 
       const userSnap = await getDocFromServer(doc(db, 'users', user.uid)).catch(() =>
         getDoc(doc(db, 'users', user.uid))
       );
+      if (!isStillCurrent()) return;
       const uData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
       let tData: Record<string, unknown> | null = null;
       if (!isOwnerEmail && uData?.role === 'teacher') {
         const tSnap = await getDoc(doc(db, 'teacherProfiles', user.uid)).catch(() => null);
         tData = tSnap && tSnap.exists() ? (tSnap.data() as Record<string, unknown>) : null;
       }
+      if (!isStillCurrent()) return;
 
       const resolution = resolveAccountAccessState({
         isRootOwner: isOwnerEmail,
@@ -1041,6 +1110,24 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setTeacherRejectionReason(resolution.teacherRejectionReason);
       setIsRoleSelectionModalOpen(resolution.needsRoleSelection);
       setProfileLoadError(resolution.profileError);
+
+      if (resolution.accountStatus === 'Suspended' || resolution.verifiedRole === null) {
+        setCompletedAttempts([]);
+        setBookmarks([]);
+        setQuestions([]);
+        setTeachers([]);
+        setAuditLogs([]);
+        setAdminAllAttempts([]);
+        setAllUsers([]);
+        setAllStudents([]);
+        setNotifications([]);
+        setStudentProfile(INITIAL_STUDENT_PROFILE);
+        if (resolution.accountStatus === 'Suspended') {
+          activeExamTestRef.current = null;
+          setActiveExam(createIdleActiveExamState());
+        }
+      }
+
       setCurrentRoleState(prev => {
         if (resolution.verifiedRole === 'admin') {
           return prev === 'student' || prev === 'teacher' ? prev : 'admin';
@@ -1051,9 +1138,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return resolution.preferredPanelRole;
       });
     } catch {
-      setProfileLoadError(PROFILE_SYNC_RETRY_MESSAGE);
+      if (isStillCurrent()) {
+        setProfileLoadError(PROFILE_SYNC_RETRY_MESSAGE);
+      }
     } finally {
-      setAuthLoading(false);
+      if (authEpochRef.current === startEpoch) {
+        setAuthLoading(false);
+      }
     }
   }, []);
 
@@ -1068,6 +1159,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const logout = async () => {
     try {
+      authEpochRef.current += 1;
       await logOutUser();
       lastAuthUidRef.current = null;
       activeExamTestRef.current = null;
@@ -1623,6 +1715,28 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
     const uid = auth.currentUser?.uid;
+    if (!uid) {
+      showActionBanner(
+        'info',
+        'बुकमार्क सहेजने के लिए कृपया साइन इन करें। (Please sign in to save bookmarks.)'
+      );
+      openAuthModal('login');
+      return;
+    }
+    if (accountStatus === 'Suspended') {
+      showActionBanner(
+        'error',
+        'निलंबित खाते में बुकमार्क उपलब्ध नहीं हैं। (Bookmarks are disabled while your account is suspended.)'
+      );
+      return;
+    }
+    if (verifiedRole === null) {
+      showActionBanner(
+        'info',
+        'बुकमार्क उपयोग करने के लिए कृपया अपनी प्रोफ़ाइल पूर्ण करें। (Please complete your account profile setup before saving bookmarks.)'
+      );
+      return;
+    }
     const isDuringActiveOfficialExam =
       Boolean(activeExam.test && !isDemoTestRecord(activeExam.test)) &&
       (activeExam.status === 'in_progress' || activeExam.status === 'instructions');
@@ -1639,7 +1753,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         (question as Question);
     }
 
-    const existingEntry = bookmarks.find(b => b.questionId === question.id);
+    const existingEntry = bookmarks.find(
+      b => b.questionId === question.id && (!b.userId || b.userId === uid)
+    );
     const savedDate = new Date().toLocaleDateString('en-GB', {
       day: '2-digit',
       month: 'short',
@@ -1648,51 +1764,52 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     if (existingEntry) {
       setBookmarks(prev => prev.filter(b => b.questionId !== question.id));
-      if (uid) {
-        const bookmarkDocId = `${uid}_${question.id}`;
-        deleteDoc(doc(db, 'bookmarks', bookmarkDocId)).catch(err => {
-          console.error('Bookmark delete error:', err);
-          setBookmarks(prev =>
-            prev.some(b => b.questionId === existingEntry.questionId) ? prev : [existingEntry, ...prev]
-          );
-          showActionBanner(
-            'error',
-            'बुकमार्क हटाने में त्रुटि हुई। (Failed to remove bookmark in Firestore.)'
-          );
-        });
-      }
+      const bookmarkDocId = `${uid}_${question.id}`;
+      deleteDoc(doc(db, 'bookmarks', bookmarkDocId)).catch(err => {
+        console.error('Bookmark delete error:', err);
+        if (lastAuthUidRef.current !== uid) return;
+        setBookmarks(prev =>
+          prev.some(b => b.questionId === existingEntry.questionId) ? prev : [existingEntry, ...prev]
+        );
+        showActionBanner(
+          'error',
+          'बुकमार्क हटाने में त्रुटि हुई। (Failed to remove bookmark in Firestore.)'
+        );
+      });
     } else {
       const newEntry: BookmarkedQuestion = {
+        userId: uid,
         questionId: resolvedFullQuestion.id,
         question: resolvedFullQuestion,
         savedDate
       };
       setBookmarks(prev => [newEntry, ...prev]);
-      if (uid) {
-        const bookmarkDocId = `${uid}_${resolvedFullQuestion.id}`;
-        setDoc(
-          doc(db, 'bookmarks', bookmarkDocId),
-          stripUndefinedDeep({
-            id: bookmarkDocId,
-            userId: uid,
-            questionId: resolvedFullQuestion.id,
-            question: resolvedFullQuestion,
-            savedDate
-          })
-        ).catch(err => {
-          console.error('Bookmark save error:', err);
-          setBookmarks(prev => prev.filter(b => b.questionId !== resolvedFullQuestion.id));
-          showActionBanner(
-            'error',
-            'बुकमार्क सहेजने में त्रुटि हुई। (Failed to persist bookmark in Firestore.)'
-          );
-        });
-      }
+      const bookmarkDocId = `${uid}_${resolvedFullQuestion.id}`;
+      setDoc(
+        doc(db, 'bookmarks', bookmarkDocId),
+        stripUndefinedDeep({
+          id: bookmarkDocId,
+          userId: uid,
+          questionId: resolvedFullQuestion.id,
+          question: resolvedFullQuestion,
+          savedDate
+        })
+      ).catch(err => {
+        console.error('Bookmark save error:', err);
+        if (lastAuthUidRef.current !== uid) return;
+        setBookmarks(prev => prev.filter(b => b.questionId !== resolvedFullQuestion.id));
+        showActionBanner(
+          'error',
+          'बुकमार्क सहेजने में त्रुटि हुई। (Failed to persist bookmark in Firestore.)'
+        );
+      });
     }
   };
 
   const isBookmarked = (questionId: string) => {
-    return bookmarks.some(b => b.questionId === questionId);
+    const uid = firebaseUser?.uid;
+    if (!uid || verifiedRole === null || accountStatus === 'Suspended') return false;
+    return bookmarks.some(b => b.questionId === questionId && (!b.userId || b.userId === uid));
   };
 
   // Helper for dynamic actor identification

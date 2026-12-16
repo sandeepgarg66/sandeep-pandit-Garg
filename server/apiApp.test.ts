@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildDeterministicAttemptIdPure } from '../src/lib/testAnswerKeys.ts';
 import { createApiApp } from './apiApp.ts';
 
 async function withTestServer(fn: (baseUrl: string) => Promise<void>) {
@@ -104,7 +105,8 @@ test('Authenticated educator and admin API routes fail closed with 401 when toke
       { method: 'POST', path: '/api/admin/users/delete-account' },
       { method: 'POST', path: '/api/exams/test-1/start' },
       { method: 'POST', path: '/api/exams/test-1/submit' },
-      { method: 'GET', path: '/api/exams/test-1/review' }
+      { method: 'GET', path: '/api/exams/test-1/review' },
+      { method: 'GET', path: '/api/exams/test-1/scorecard' }
     ];
 
     for (const ep of protectedEndpoints) {
@@ -218,6 +220,8 @@ test('vercel.json uses explicit per-depth API handlers without catch-all overlap
         assert.equal(examSubmitRes.status, 401);
         const examReviewRes = await fetch(`${base}/api/exams/test-200/review`);
         assert.equal(examReviewRes.status, 401);
+        const examScorecardRes = await fetch(`${base}/api/exams/test-200/scorecard`);
+        assert.equal(examScorecardRes.status, 401);
         const adminMetaRes = await fetch(`${base}/api/admin/users/auth-metadata`);
         assert.equal(adminMetaRes.status, 401);
       }
@@ -234,5 +238,93 @@ test('vercel.json uses explicit per-depth API handlers without catch-all overlap
     } finally {
       await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
     }
+  }
+});
+
+test('GET /api/exams/:testId/scorecard enforces ownership and suspension via HTTP API', async () => {
+  const examId = 'ended-exam-1';
+  let ownerSuspended = false;
+  const app = createApiApp({
+    verifyIdToken: async idToken => {
+      if (idToken === 'owner-token') return { uid: 'owner-1', email: 'owner@example.com' } as never;
+      if (idToken === 'other-token') return { uid: 'other-2', email: 'other@example.com' } as never;
+      throw new Error('bad token');
+    },
+    createRoleStore: () => ({} as never),
+    isAdminSdkConfigured: async () => true,
+    createExamStore: () => ({
+      mode: 'admin_sdk',
+      runTransaction: async fn =>
+        fn({
+          getUser: async uid =>
+            uid === 'owner-1' && ownerSuspended
+              ? ({ uid, accountStatus: 'Suspended', role: 'student' } as never)
+              : ({ uid, accountStatus: 'Active', role: 'student' } as never),
+          getTest: async () => null,
+          getTestAnswerKeys: async () => null,
+          getAttemptById: async attemptId =>
+            attemptId === buildDeterministicAttemptIdPure(examId, 'owner-1')
+              ? ({
+                  id: attemptId,
+                  testId: examId,
+                  testTitle: 'Archived Exam',
+                  category: 'Mock Test',
+                  subject: 'Polity',
+                  studentId: 'owner-1',
+                  studentName: 'Owner',
+                  answers: { q1: 'A' },
+                  questionStates: { q1: 'answered' },
+                  correctCount: 1,
+                  wrongCount: 0,
+                  unansweredCount: 0,
+                  obtainedMarks: 2,
+                  maxMarks: 2,
+                  accuracy: 100,
+                  timeTakenSeconds: 45,
+                  startedAt: '2025-01-01T10:00:00.000Z',
+                  submittedAt: '2025-01-01T10:00:45.000Z'
+                } as never)
+              : null,
+          findExistingAttemptForStudent: async () => null,
+          getExamSession: async () => null,
+          getPlatformSettings: async () => null,
+          getStudentProfileRaw: async () => null,
+          getLeaderboardEntryRaw: async () => null,
+          setExamSession: () => {},
+          createAttempt: () => {},
+          setStudentProfile: () => {},
+          setLeaderboardEntry: () => {}
+        })
+    })
+  });
+
+  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const ownerRes = await fetch(`${base}/api/exams/${examId}/scorecard`, {
+      headers: { Authorization: 'Bearer owner-token' }
+    });
+    assert.equal(ownerRes.status, 200);
+    const ownerBody = (await ownerRes.json()) as { scorecard?: Record<string, unknown> };
+    assert.equal(ownerBody.scorecard?.scoreOnly, true);
+    assert.equal(ownerBody.scorecard?.obtainedMarks, 2);
+    assert.equal(ownerBody.scorecard?.answers, undefined);
+
+    const otherRes = await fetch(`${base}/api/exams/${examId}/scorecard`, {
+      headers: { Authorization: 'Bearer other-token' }
+    });
+    assert.equal(otherRes.status, 403);
+
+    ownerSuspended = true;
+    const suspendedRes = await fetch(`${base}/api/exams/${examId}/scorecard`, {
+      headers: { Authorization: 'Bearer owner-token' }
+    });
+    assert.equal(suspendedRes.status, 403);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
   }
 });
