@@ -1,4 +1,4 @@
-import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz';
+import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz.ts';
 
 export const ROOT_OWNER_EMAIL = 'sandeepgarg6375494692@gmail.com';
 
@@ -205,6 +205,12 @@ export function getAvailableRoleActionsForUser(user: UserAccount): RoleActionDef
 
 export function isRootOwnerEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === ROOT_OWNER_EMAIL;
+}
+
+export function isVerifiedRootOwner(
+  user?: { email?: string | null; emailVerified?: boolean | null } | null
+): boolean {
+  return Boolean(user && isRootOwnerEmail(user.email) && user.emailVerified === true);
 }
 
 export function countActiveAdmins(users: UserAccount[]): number {

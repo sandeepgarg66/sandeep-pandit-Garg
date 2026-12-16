@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { ShieldAlert, Clock, CheckCircle2, AlertTriangle, ArrowLeft, Play, Flame } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import {
+  calculateTestTotalMarks,
+  DEFAULT_QUESTION_MARKS,
+  summarizeTestMarkingScheme
+} from '../../lib/questionMarks';
+import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
+import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 
 export const TestInstructions: React.FC = () => {
   const { activeExam, beginExamination, cancelExam, studentProfile } = useQuiz();
@@ -8,18 +15,40 @@ export const TestInstructions: React.FC = () => {
 
   if (!activeExam.test) return null;
   const test = activeExam.test;
+  const isDemo = isDemoTestRecord(test);
+  const totalMaxMarks = calculateTestTotalMarks(test.questions, test.maxMarks);
+  const markingScheme = summarizeTestMarkingScheme(
+    test.questions,
+    test.marksPerCorrect || DEFAULT_QUESTION_MARKS
+  );
+  const positiveMarkLabel = markingScheme.isUniform
+    ? `+${markingScheme.minMark}`
+    : `+${markingScheme.minMark} to +${markingScheme.maxMark}`;
 
   return (
     <div className="w-full max-w-4xl mx-auto py-6 sm:py-8 px-3 sm:px-6 overflow-x-hidden">
       <div className="glass-panel p-4 sm:p-10 rounded-2xl sm:rounded-3xl border border-white/10 space-y-6 sm:space-y-8 shadow-2xl">
+        {isDemo && (
+          <div className="rounded-2xl border border-amber-400/40 bg-amber-500/15 px-4 py-3 text-xs font-semibold text-amber-200 flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{DEMO_SCORE_NOTICE}</span>
+          </div>
+        )}
+
         {/* Header Ribbon */}
         <div className="flex items-start sm:items-center justify-between border-b border-white/10 pb-5 gap-3">
           <div className="space-y-1 min-w-0">
-            <span className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-[#FF8C32] bg-[#FF8C32]/10 px-2 sm:px-2.5 py-0.5 rounded">
-              Official Examination Briefing
+            <span
+              className={`text-[10px] sm:text-[11px] font-bold uppercase tracking-wider px-2 sm:px-2.5 py-0.5 rounded ${
+                isDemo
+                  ? 'text-amber-300 bg-amber-500/20 border border-amber-400/30'
+                  : 'text-[#FF8C32] bg-[#FF8C32]/10'
+              }`}
+            >
+              {isDemo ? 'DEMO Examination Briefing' : 'Official Examination Briefing'}
             </span>
             <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white truncate">
-              {test.title}
+              {getStudentFacingTestTitle(test)}
             </h2>
             <p className="text-xs text-slate-400">
               Subject: <strong className="text-slate-200">{test.subject}</strong> • Topic: <strong className="text-slate-200">{test.topic}</strong>
@@ -40,7 +69,7 @@ export const TestInstructions: React.FC = () => {
           <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Total Questions</span>
             <span className="font-mono text-base font-extrabold text-white">
-              {test.questions.length} Questions
+              {test.questions.length} {test.questions.length === 1 ? 'Question' : 'Questions'}
             </span>
           </div>
 
@@ -54,14 +83,14 @@ export const TestInstructions: React.FC = () => {
           <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Maximum Marks</span>
             <span className="font-mono text-base font-extrabold text-emerald-400">
-              {test.maxMarks} Marks
+              {totalMaxMarks} Marks
             </span>
           </div>
 
           <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Marking Scheme</span>
             <span className="font-mono text-xs font-bold text-slate-200 block">
-              +{test.marksPerCorrect} / {test.negativeMarkingEnabled ? `-${test.negativeMarks}` : '0'}
+              {positiveMarkLabel} / {test.negativeMarkingEnabled ? `-${test.negativeMarks}` : '0'}
             </span>
           </div>
         </div>
@@ -83,9 +112,15 @@ export const TestInstructions: React.FC = () => {
 
             <div className="flex items-start gap-2 text-slate-200">
               <span className="font-bold text-[#FF8C32] shrink-0 font-mono">2.</span>
-              <span>
-                <strong>ONE ATTEMPT ENFORCEMENT:</strong> A candidate can attempt this published assessment only <strong>ONCE</strong>. Once submitted or when the countdown reaches zero, answers become permanent and cannot be modified.
-              </span>
+              {isDemo ? (
+                <span>
+                  <strong>PREVIEW DEMO MODE:</strong> This assessment runs locally in preview only ({DEMO_SCORE_NOTICE}). You can retry demo tests freely without affecting any Firestore record, student profile, or leaderboard.
+                </span>
+              ) : (
+                <span>
+                  <strong>ONE ATTEMPT ENFORCEMENT:</strong> A candidate can attempt this published assessment only <strong>ONCE</strong>. Once submitted or when the countdown reaches zero, answers become permanent and cannot be modified.
+                </span>
+              )}
             </div>
 
             <div className="flex items-start gap-2 text-slate-200">
@@ -114,7 +149,16 @@ export const TestInstructions: React.FC = () => {
               className="mt-0.5 rounded accent-[#FF8C32] w-4 h-4 cursor-pointer"
             />
             <span>
-              I, <strong>{studentProfile.name}</strong>, have read and understood all the above examination instructions, including the <strong>Option E No-Response rule</strong> and <strong>One Attempt Policy</strong>. I declare that I will attempt this test with integrity.
+              I, <strong>{studentProfile.name}</strong>, have read and understood all the above examination instructions, including the <strong>Option E No-Response rule</strong>{' '}
+              {isDemo ? (
+                <>
+                  and understand that <strong>{DEMO_SCORE_NOTICE}</strong>.
+                </>
+              ) : (
+                <>
+                  and <strong>One Attempt Policy</strong>. I declare that I will attempt this test with integrity.
+                </>
+              )}
             </span>
           </label>
 
@@ -132,7 +176,7 @@ export const TestInstructions: React.FC = () => {
               className="w-full sm:w-auto px-8 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-lg shadow-orange-500/20 transition flex items-center justify-center gap-2 cursor-pointer"
             >
               <Play className="w-4 h-4 fill-slate-950" />
-              <span>Start Examination</span>
+              <span>{isDemo ? 'Start Demo Examination' : 'Start Examination'}</span>
             </button>
           </div>
         </div>

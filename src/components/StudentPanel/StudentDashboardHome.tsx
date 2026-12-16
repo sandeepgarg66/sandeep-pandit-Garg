@@ -14,6 +14,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { isEligibleCandidatePublishedTest } from '../../lib/testEligibility';
 
 export const StudentDashboardHome: React.FC = () => {
   const {
@@ -27,7 +28,9 @@ export const StudentDashboardHome: React.FC = () => {
     teacherRejectionReason
   } = useQuiz();
 
-  const nextUnattemptedTest = tests.find(t => !hasAttempted(t.id));
+  const nextUnattemptedTest = tests.find(
+    t => isEligibleCandidatePublishedTest(t) && !hasAttempted(t.id)
+  );
 
   return (
     <div className="space-y-8 max-w-6xl">
@@ -152,7 +155,7 @@ export const StudentDashboardHome: React.FC = () => {
             <Target className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl sm:text-3xl font-extrabold font-mono text-emerald-400 pt-1">
-            {studentProfile.averageAccuracy}%
+            {studentProfile.totalTestsAttempted > 0 ? `${studentProfile.averageAccuracy}%` : '—'}
           </div>
           <div className="text-[10px] text-emerald-400/80 font-medium">
             {studentProfile.totalTestsAttempted > 0 ? 'Verified test average' : 'Awaiting first test'}
@@ -206,7 +209,7 @@ export const StudentDashboardHome: React.FC = () => {
             <div className="glass-card rounded-2xl border border-white/10 p-8 text-center space-y-2">
               <p className="text-xs text-slate-400">No recent test activity recorded yet.</p>
               <button
-                onClick={() => setActiveSection('student-tests')}
+                onClick={() => setActiveSection('student-new-tests')}
                 className="text-xs text-[#FF8C32] hover:underline font-semibold cursor-pointer"
               >
                 Attempt a published test from the catalog to record your score →

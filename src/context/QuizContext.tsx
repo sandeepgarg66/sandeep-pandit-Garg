@@ -19,20 +19,11 @@ import {
   LeaderboardEntry,
   LeaderboardEntryDoc,
   SanitizedExamQuestion,
-  ActiveExamTest
+  ActiveExamTest,
+  TestAnswerKeyDoc
 } from '../types/quiz';
 import {
-  MOCK_TESTS,
-  MOCK_QUESTIONS,
   INITIAL_STUDENT_PROFILE,
-  INITIAL_BOOKMARKS,
-  DAILY_LEADERBOARD,
-  WEEKLY_LEADERBOARD,
-  GLOBAL_LEADERBOARD,
-  MOCK_TEACHERS,
-  MOCK_AUDIT_LOGS,
-  MOCK_NOTIFICATIONS,
-  MOCK_PYQS,
   INITIAL_PLATFORM_SETTINGS,
   SUBJECTS_LIST
 } from '../data/mockData';
@@ -45,7 +36,18 @@ import {
   logOutUser
 } from '../lib/firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  getDocFromServer,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+  onSnapshot,
+  type UpdateData,
+  type DocumentData
+} from 'firebase/firestore';
 import {
   apiChangeUserRole,
   apiChangeUserStatus,
@@ -53,24 +55,50 @@ import {
   apiFetchAuthMetadata,
   apiReviewTeacherRequest
 } from '../lib/adminRoleApi';
-import type { RoleActionId } from '../lib/roleManagementRules';
+import { isVerifiedRootOwner, type RoleActionId } from '../lib/roleManagementRules';
+import { hydrateStudentProfileFromSources } from '../lib/studentMetrics';
 import {
   initializeExamSession,
   persistExamSession,
   clearExamSession,
-  calculateAndPersistTestResult,
-  checkStudentAttempted,
+  evaluateTestAttempt,
   fetchCandidateSubmissions,
-  sanitizeTestForCandidate
+  sanitizeTestForCandidate,
+  startOfficialExamViaApi,
+  submitOfficialExamViaApi,
+  syncSessionWithServerMetadata
 } from '../lib/examService';
+import { DEMO_SCORE_NOTICE, isDemoModeEnvironment, isDemoTestRecord } from '../lib/demoMode';
 import {
-  fetchPublishedTests,
+  type CatalogErrorKind,
+  PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE,
+  sanitizeStudentFacingError
+} from '../lib/studentMetrics';
+import {
+  canAccessPrivateEducatorState,
+  createIdleActiveExamState,
+  isFirestorePermissionOrAuthError,
+  isFirestoreUnavailableError,
+  resolveCatalogLoadFailure,
+  sanitizeRetainedPublicTests
+} from '../lib/firestoreResilience';
+import { SECTION_TO_PATH, resolveSectionFromLocation } from '../lib/routing';
+import {
+  evaluateCandidateTestEligibility,
+  getCandidateBlockReasonMessage
+} from '../lib/testEligibility';
+import {
+  fetchPublishedTestsWithMeta,
   fetchTeacherTests,
+  fetchTeacherTestAnswerKeys,
+  fetchAllTestAnswerKeys,
   fetchTeacherQuestions,
+  fetchTestCandidateChunks,
   fetchRealTests,
   fetchRealQuestions,
   fetchRealTeachers,
   fetchRealStudents,
+  fetchStudentProfileDoc,
   fetchAllTestAttempts,
   fetchRealNotifications,
   fetchRealAuditLogs,
@@ -81,8 +109,29 @@ import {
   fetchLeaderboardEntries,
   computeLeaderboardsFromDocs,
   computeRealLeaderboards,
-  fetchRealUsers
+  fetchRealUsers,
+  normalizeTestRecord
 } from '../lib/productionDataService';
+import {
+  prepareBulkQuestionsBatch,
+  prepareAppendQuestionsToTest,
+  sanitizeQuestionForFirestore,
+  stripUndefinedDeep
+} from '../lib/questionPersistence';
+import {
+  DEFAULT_QUESTION_MARKS,
+  calculateTestTotalMarks,
+  summarizeTestMarkingScheme,
+  validatePositiveMarks
+} from '../lib/questionMarks';
+import {
+  ALL_CANDIDATE_CHUNK_IDS,
+  MAX_INLINE_PUBLIC_QUESTIONS,
+  hydrateTestWithPrivateAnswerKeys,
+  sanitizeQuestionsForCandidatePure,
+  splitTestForPrivateAnswerKeys,
+  validateCompletePrivateAnswerKeys
+} from '../lib/testAnswerKeys';
 
 export interface AdminStudentItem {
   id: string;
@@ -118,6 +167,8 @@ interface QuizContextType {
   authLoading: boolean;
   dataLoading: boolean;
   dataError: string | null;
+  dataErrorType: CatalogErrorKind;
+  isCatalogFromCache: boolean;
   retryLoadData: () => void;
   actionBanner: ActionBannerState | null;
   showActionBanner: (type: ActionBannerState['type'], message: string) => void;
@@ -129,13 +180,20 @@ interface QuizContextType {
   setSearchQuery: (q: string) => void;
   isSearchOpen: boolean;
   setIsSearchOpen: (open: boolean) => void;
+  selectedTestCategory: string;
+  setSelectedTestCategory: (category: string) => void;
 
   // Data Stores
   tests: Test[];
+  demoModeAvailable: boolean;
+  isDemoMode: boolean;
+  setIsDemoMode: React.Dispatch<React.SetStateAction<boolean>>;
+  demoTests: Test[];
   questions: Question[];
   studentProfile: StudentProfile;
   setStudentProfile: React.Dispatch<React.SetStateAction<StudentProfile>>;
   completedAttempts: TestAttempt[];
+  adminAllAttempts: TestAttempt[];
   bookmarks: BookmarkedQuestion[];
   dailyLeaderboard: LeaderboardEntry[];
   weeklyLeaderboard: LeaderboardEntry[];
@@ -169,12 +227,27 @@ interface QuizContextType {
   isBookmarked: (questionId: string) => boolean;
 
   // Teacher & Admin Actions
-  addQuestion: (q: Omit<Question, 'id'>) => void;
-  addBulkQuestions: (questionsList: Omit<Question, 'id'>[]) => { added: number; duplicates: number; failed: number };
-  addQuestionsToTest: (testId: string, questionsList: Question[]) => void;
+  addQuestion: (q: Omit<Question, 'id'>) => Promise<Question>;
+  addBulkQuestions: (questionsList: Omit<Question, 'id'>[]) => Promise<{
+    added: number;
+    duplicates: number;
+    failed: number;
+    committedIndexes: number[];
+    errorMessages: string[];
+  }>;
+  addQuestionsToTest: (testId: string, questionsList: Question[]) => Promise<{
+    added: number;
+    duplicates: number;
+    skippedInvalid: number;
+    totalQuestions: number;
+    maxMarks: number;
+    newStatus: TestStatus;
+    movedFromPublishedToPending: boolean;
+    testTitle: string;
+  }>;
   updateQuestion: (id: string, updated: Partial<Question>) => void;
   deleteQuestion: (id: string) => void;
-  createTest: (testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }) => void;
+  createTest: (testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }) => Promise<void>;
   approveTest: (testId: string) => void;
   rejectTest: (testId: string, reason?: string) => void;
   publishTest: (testId: string) => void;
@@ -245,42 +318,6 @@ interface QuizContextType {
   logout: () => Promise<void>;
 }
 
-const SECTION_TO_PATH: Record<string, string> = {
-  'home': '/',
-  'student-new-tests': '/new-tests',
-  'student-practice': '/practice',
-  'student-leaderboard': '/leaderboard',
-  'student-dashboard': '/student',
-  'student-performance': '/student/performance',
-  'student-previous-rank': '/student/rank',
-  'student-bookmarks': '/student/bookmarks',
-  'student-profile': '/student/profile',
-  'teacher-dashboard': '/teacher',
-  'teacher-pending': '/teacher-pending',
-  'admin-dashboard': '/admin'
-};
-
-function resolveSectionFromLocation(): string {
-  if (typeof window === 'undefined') return 'home';
-  const rawHash = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
-  const rawPath = window.location.pathname.replace(/\/+$/, '').toLowerCase() || '/';
-  const candidate = rawHash || rawPath;
-
-  if (candidate === '/' || candidate === '' || candidate === 'home') return 'home';
-  if (candidate === '/new-tests' || candidate === 'new-tests' || candidate === 'student-new-tests') return 'student-new-tests';
-  if (candidate === '/practice' || candidate === 'practice' || candidate === 'student-practice') return 'student-practice';
-  if (candidate === '/leaderboard' || candidate === 'leaderboard' || candidate === 'student-leaderboard') return 'student-leaderboard';
-  if (candidate === '/student' || candidate === '/student-dashboard' || candidate === 'student' || candidate === 'student-dashboard') return 'student-dashboard';
-  if (candidate === '/student/performance' || candidate === 'student-performance') return 'student-performance';
-  if (candidate === '/student/rank' || candidate === 'student-previous-rank') return 'student-previous-rank';
-  if (candidate === '/student/bookmarks' || candidate === 'student-bookmarks') return 'student-bookmarks';
-  if (candidate === '/student/profile' || candidate === 'student-profile') return 'student-profile';
-  if (candidate === '/teacher' || candidate === '/teacher-dashboard' || candidate === 'teacher' || candidate === 'teacher-dashboard') return 'teacher-dashboard';
-  if (candidate === '/teacher-pending' || candidate === 'teacher-pending') return 'teacher-pending';
-  if (candidate === '/admin' || candidate === '/admin-dashboard' || candidate === 'admin' || candidate === 'admin-dashboard') return 'admin-dashboard';
-  return 'home';
-}
-
 const QuizContext = createContext<QuizContextType | undefined>(undefined);
 
 export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
@@ -290,6 +327,48 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [activeSection, setActiveSectionState] = useState<string>(() => resolveSectionFromLocation());
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const [selectedTestCategory, setSelectedTestCategory] = useState<string>('All');
+  const [demoModeAvailable] = useState<boolean>(() => isDemoModeEnvironment());
+  const [isDemoModeState, setIsDemoModeState] = useState<boolean>(false);
+  const [demoTests, setDemoTests] = useState<Test[]>([]);
+
+  const isDemoMode = demoModeAvailable && isDemoModeState;
+  const setIsDemoMode: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
+    value => {
+      if (!demoModeAvailable) {
+        setIsDemoModeState(false);
+        return;
+      }
+      setIsDemoModeState(value);
+    },
+    [demoModeAvailable]
+  );
+
+  useEffect(() => {
+    if (typeof __ENABLE_LOCAL_DEMO__ === 'undefined' || __ENABLE_LOCAL_DEMO__ !== true) {
+      setDemoTests([]);
+      return;
+    }
+    if (!demoModeAvailable || !isDemoMode) {
+      setDemoTests([]);
+      return;
+    }
+    let cancelled = false;
+    import('../data/demoTests')
+      .then(mod => {
+        if (!cancelled) {
+          setDemoTests(mod.getDemoTestsForPreview());
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDemoTests([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoModeAvailable, isDemoMode]);
 
   const setActiveSection = (section: string) => {
     setActiveSectionState(section);
@@ -302,6 +381,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           // Ignore pushState restrictions in sandboxed environments
         }
       }
+      window.scrollTo({ top: 0, behavior: 'auto' });
     }
   };
 
@@ -334,30 +414,35 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, []);
 
-  const [tests, setTests] = useState<Test[]>(MOCK_TESTS);
-  const [questions, setQuestions] = useState<Question[]>(MOCK_QUESTIONS);
+  const [tests, setTests] = useState<Test[]>([]);
+  const [questions, setQuestions] = useState<Question[]>([]);
   const [studentProfile, setStudentProfile] = useState<StudentProfile>(INITIAL_STUDENT_PROFILE);
   const [completedAttempts, setCompletedAttempts] = useState<TestAttempt[]>([]);
-  const [bookmarks, setBookmarks] = useState<BookmarkedQuestion[]>(INITIAL_BOOKMARKS);
-  const [teachers, setTeachers] = useState<TeacherProfile[]>(MOCK_TEACHERS);
-  const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>(MOCK_AUDIT_LOGS);
-  const [notifications, setNotifications] = useState<NotificationAnnouncement[]>(MOCK_NOTIFICATIONS);
-  const [pyqs, setPYQs] = useState<PYQSet[]>(MOCK_PYQS);
+  const [adminAllAttempts, setAdminAllAttempts] = useState<TestAttempt[]>([]);
+  const [bookmarks, setBookmarks] = useState<BookmarkedQuestion[]>([]);
+  const [teachers, setTeachers] = useState<TeacherProfile[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
+  const [notifications, setNotifications] = useState<NotificationAnnouncement[]>([]);
+  const [pyqs, setPYQs] = useState<PYQSet[]>([]);
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings>(INITIAL_PLATFORM_SETTINGS);
   const [subjects, setSubjects] = useState<SubjectItem[]>(SUBJECTS_LIST);
-  const [dailyLeaderboardState, setDailyLeaderboardState] = useState<LeaderboardEntry[]>(DAILY_LEADERBOARD);
-  const [weeklyLeaderboardState, setWeeklyLeaderboardState] = useState<LeaderboardEntry[]>(WEEKLY_LEADERBOARD);
-  const [globalLeaderboardState, setGlobalLeaderboardState] = useState<LeaderboardEntry[]>(GLOBAL_LEADERBOARD);
+  const [dailyLeaderboardState, setDailyLeaderboardState] = useState<LeaderboardEntry[]>([]);
+  const [weeklyLeaderboardState, setWeeklyLeaderboardState] = useState<LeaderboardEntry[]>([]);
+  const [globalLeaderboardState, setGlobalLeaderboardState] = useState<LeaderboardEntry[]>([]);
 
   const [dataLoading, setDataLoading] = useState<boolean>(true);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [dataErrorType, setDataErrorType] = useState<CatalogErrorKind>(null);
+  const [isCatalogFromCache, setIsCatalogFromCache] = useState<boolean>(false);
   const [reloadCounter, setReloadCounter] = useState<number>(0);
   const [actionBanner, setActionBanner] = useState<ActionBannerState | null>(null);
 
-  const activeExamTestRef = useRef<Test | null>(null);
+  const activeExamTestRef = useRef<ActiveExamTest | Test | null>(null);
   const isSubmittingRef = useRef<boolean>(false);
+  const autoSubmitAttemptedRef = useRef<boolean>(false);
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
+  const lastAuthUidRef = useRef<string | null>(null);
 
   const showActionBanner = useCallback((type: ActionBannerState['type'], message: string) => {
     setActionBanner({ type, message });
@@ -373,17 +458,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const [allStudents, setAllStudents] = useState<AdminStudentItem[]>([]);
 
-  const [activeExam, setActiveExam] = useState<ActiveExamState>({
-    test: null,
-    status: 'idle',
-    currentQuestionIndex: 0,
-    answers: {},
-    questionStates: {},
-    remainingSeconds: 0,
-    lastAttemptResult: null,
-    serverDeadlineMs: 0,
-    startedAt: ''
-  });
+  const [activeExam, setActiveExam] = useState<ActiveExamState>(() => createIdleActiveExamState());
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [accountStatus, setAccountStatus] = useState<'Active' | 'Suspended' | null>(null);
@@ -406,18 +481,62 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   useEffect(() => {
     let isMounted = true;
     async function loadRoleScopedData() {
+      const educatorAccessAllowed = canAccessPrivateEducatorState({
+        verifiedRole,
+        accountStatus,
+        teacherStatus,
+        uid: firebaseUser?.uid
+      });
+
+      // Fail closed immediately on role downgrade / unverified session so private or
+      // unpublished records from a prior role never linger in memory while loading.
+      if (!educatorAccessAllowed) {
+        setQuestions([]);
+        setTests(prev => sanitizeRetainedPublicTests(prev));
+      }
+
       setDataLoading(true);
       setDataError(null);
+      setDataErrorType(null);
+      setIsCatalogFromCache(false);
 
       try {
-        const [publishedTests, lbDocs, realSubjects, realPyqs, fetchedSettings] = await Promise.all([
-          fetchPublishedTests(),
+        let publishedLoadError: unknown = null;
+        const [publishedResult, lbDocs, realSubjects, realPyqs, fetchedSettings] = await Promise.all([
+          fetchPublishedTestsWithMeta().catch(err => {
+            publishedLoadError = err;
+            return { tests: [] as Test[], fromCache: false };
+          }),
           fetchLeaderboardEntries().catch(() => [] as LeaderboardEntryDoc[]),
           fetchRealSubjects().catch(() => [] as SubjectItem[]),
           fetchRealPYQs().catch(() => [] as PYQSet[]),
           fetchRealPlatformSettings().catch(() => null)
         ]);
         if (!isMounted) return;
+        const publishedTests = publishedResult.tests;
+        let resolvedFromCache = publishedResult.fromCache;
+
+        if (publishedLoadError) {
+          if (isFirestorePermissionOrAuthError(publishedLoadError)) {
+            console.error('Permission or authentication error while loading assessments:', publishedLoadError);
+            const failure = resolveCatalogLoadFailure({
+              error: publishedLoadError,
+              existingTests: []
+            });
+            setTests(failure.tests);
+            setIsCatalogFromCache(failure.isCatalogFromCache);
+            setDataError(failure.errorMessage);
+            setDataErrorType('permission_or_auth');
+          } else if (isFirestoreUnavailableError(publishedLoadError)) {
+            console.warn('Firestore assessments temporarily unavailable:', publishedLoadError);
+            setDataError(PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE);
+            setDataErrorType('unavailable');
+          } else {
+            console.error('Failed to load Firestore data:', publishedLoadError);
+            setDataError(PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE);
+            setDataErrorType('unavailable');
+          }
+        }
 
         const effectiveSettings: PlatformSettings = fetchedSettings
           ? { ...INITIAL_PLATFORM_SETTINGS, ...fetchedSettings }
@@ -462,20 +581,50 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setNotifications([]);
         }
 
+        const hydrateEducatorTests = (rawTests: Test[], keyDocs: TestAnswerKeyDoc[]): Test[] => {
+          const keyMap = new Map<string, TestAnswerKeyDoc>();
+          keyDocs.forEach(k => {
+            if (k?.testId) keyMap.set(k.testId, k);
+          });
+          return rawTests.map(t => {
+            const keyDoc = keyMap.get(t.id);
+            if (keyDoc) {
+              const hydrated = hydrateTestWithPrivateAnswerKeys(t, keyDoc);
+              if (hydrated) return hydrated;
+            }
+            return t;
+          });
+        };
+
         if (verifiedRole === 'admin' && accountStatus !== 'Suspended') {
-          const [realTests, realQuestions, realTeachers, realStudents, realLogs, realUsers, allAttempts, authMeta] =
+          const [realTests, allAnswerKeys, realQuestions, realTeachers, realLogs, realUsers, allAttempts, authMeta] =
             await Promise.all([
               fetchRealTests(),
+              fetchAllTestAnswerKeys().catch(err => {
+                if (isFirestorePermissionOrAuthError(err)) throw err;
+                return [] as TestAnswerKeyDoc[];
+              }),
               fetchRealQuestions(),
               fetchRealTeachers(),
-              fetchRealStudents(),
               fetchRealAuditLogs(),
               fetchRealUsers(),
               fetchAllTestAttempts(),
               apiFetchAuthMetadata().catch(() => ({ adminSdkConfigured: false, metadata: {} }))
             ]);
           if (!isMounted) return;
-          setTests(realTests && realTests.length > 0 ? realTests : publishedTests || []);
+          const realStudents = await fetchRealStudents({
+            attempts: allAttempts || [],
+            rankByStudentId: computedBoards.rankByStudentId,
+            leaderboardDocs: lbDocs || []
+          });
+          if (!isMounted) return;
+          const usingFallback = !(realTests && realTests.length > 0);
+          const baseTests = usingFallback ? publishedTests || [] : realTests;
+          if (!usingFallback) {
+            resolvedFromCache = false;
+          }
+          setIsCatalogFromCache(resolvedFromCache);
+          setTests(hydrateEducatorTests(baseTests, allAnswerKeys || []));
           setQuestions(realQuestions || []);
           setTeachers(realTeachers || []);
           setAllStudents(realStudents || []);
@@ -483,43 +632,75 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAuditLogs(realLogs || []);
           setAdminSdkConfigured(authMeta.adminSdkConfigured);
           setAuthMetadataMap(authMeta.metadata || {});
-          if (allAttempts && allAttempts.length > 0) {
-            setCompletedAttempts(allAttempts);
-            if (!lbDocs || lbDocs.length === 0) {
-              const fallbackBoards = computeRealLeaderboards(allAttempts, effectiveSettings);
-              setDailyLeaderboardState(fallbackBoards.daily);
-              setWeeklyLeaderboardState(fallbackBoards.weekly);
-              setGlobalLeaderboardState(fallbackBoards.global);
-            }
+          setAdminAllAttempts(allAttempts || []);
+          if (allAttempts && allAttempts.length > 0 && (!lbDocs || lbDocs.length === 0)) {
+            const fallbackBoards = computeRealLeaderboards(allAttempts, effectiveSettings);
+            setDailyLeaderboardState(fallbackBoards.daily);
+            setWeeklyLeaderboardState(fallbackBoards.weekly);
+            setGlobalLeaderboardState(fallbackBoards.global);
           }
-        } else if (verifiedRole === 'teacher' && accountStatus !== 'Suspended' && firebaseUser?.uid) {
-          const [teacherTests, teacherQuestions] = await Promise.all([
+        } else if (
+          verifiedRole === 'teacher' &&
+          teacherStatus === 'Approved' &&
+          accountStatus !== 'Suspended' &&
+          firebaseUser?.uid
+        ) {
+          const [teacherTests, teacherKeyDocs, teacherQuestions] = await Promise.all([
             fetchTeacherTests(firebaseUser.uid),
+            fetchTeacherTestAnswerKeys(firebaseUser.uid).catch(err => {
+              if (isFirestorePermissionOrAuthError(err)) throw err;
+              return [] as TestAnswerKeyDoc[];
+            }),
             fetchTeacherQuestions(firebaseUser.uid)
           ]);
           if (!isMounted) return;
+          const hydratedTeacherTests = hydrateEducatorTests(teacherTests || [], teacherKeyDocs || []);
           const mergedMap = new Map<string, Test>();
-          [...(publishedTests || []), ...(teacherTests || [])].forEach(t => mergedMap.set(t.id, t));
+          [...(publishedTests || []), ...hydratedTeacherTests].forEach(t => mergedMap.set(t.id, t));
+          if (hydratedTeacherTests.length > 0 && publishedTests.length === 0) {
+            resolvedFromCache = false;
+          }
+          setIsCatalogFromCache(resolvedFromCache);
           setTests(Array.from(mergedMap.values()));
           setQuestions(teacherQuestions || []);
+          setTeachers([]);
+          setAuditLogs([]);
+          setAdminAllAttempts([]);
           setAllUsers([]);
           setAllStudents([]);
           setAdminSdkConfigured(false);
           setAuthMetadataMap({});
         } else {
+          setIsCatalogFromCache(resolvedFromCache && (publishedTests || []).length > 0);
           setTests(publishedTests || []);
           setQuestions([]);
+          setTeachers([]);
+          setAuditLogs([]);
+          setAdminAllAttempts([]);
           setAllUsers([]);
           setAllStudents([]);
           setAdminSdkConfigured(false);
           setAuthMetadataMap({});
         }
       } catch (err) {
-        console.error('Failed to load Firestore data:', err);
         if (isMounted) {
-          setDataError(
-            'डेटाबेस से परीक्षा व लीडरबोर्ड डेटा लोड नहीं हो सका। कृपया इंटरनेट या अनुमति जांचकर पुनः प्रयास करें। (Failed to load data from Firestore. Please retry.)'
-          );
+          setQuestions([]);
+          const failure = resolveCatalogLoadFailure({ error: err, existingTests: [] });
+          if (failure.errorType === 'permission_or_auth') {
+            console.error('Permission or authentication error loading Firestore data:', err);
+            setTests([]);
+            setIsCatalogFromCache(false);
+            setDataErrorType('permission_or_auth');
+          } else if (failure.errorType === 'unavailable') {
+            console.warn('Firestore data temporarily unavailable:', err);
+            setTests(prev => sanitizeRetainedPublicTests(prev));
+            setIsCatalogFromCache(false);
+            setDataErrorType('unavailable');
+          } else {
+            console.error('Failed to load Firestore data:', err);
+            setDataErrorType('unavailable');
+          }
+          setDataError(failure.errorMessage);
         }
       } finally {
         if (isMounted) {
@@ -532,7 +713,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     return () => {
       isMounted = false;
     };
-  }, [verifiedRole, accountStatus, firebaseUser?.uid, reloadCounter]);
+  }, [verifiedRole, teacherStatus, accountStatus, firebaseUser?.uid, reloadCounter]);
 
   // Sync Firebase Auth state, subscribe to live user role/status changes, and fetch candidate data
   useEffect(() => {
@@ -553,12 +734,36 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const unsubscribeAuth = onAuthStateChanged(auth, async user => {
       cleanupDocListeners();
       setAuthLoading(true);
+      const nextUid = user?.uid || null;
+      if (lastAuthUidRef.current !== nextUid) {
+        lastAuthUidRef.current = nextUid;
+        activeExamTestRef.current = null;
+        setActiveExam(createIdleActiveExamState());
+        setVerifiedRole(null);
+        setAccountStatus(null);
+        setTeacherStatus(null);
+        setTeacherRejectionReason(null);
+        setCurrentRoleState('student');
+        setTests([]);
+        setQuestions([]);
+        setCompletedAttempts([]);
+        setAdminAllAttempts([]);
+        setBookmarks([]);
+        setTeachers([]);
+        setAuditLogs([]);
+        setNotifications([]);
+        setAllUsers([]);
+        setAllStudents([]);
+        setIsCatalogFromCache(false);
+        setDataError(null);
+        setDataErrorType(null);
+        setStudentProfile(INITIAL_STUDENT_PROFILE);
+      }
       setFirebaseUser(user);
 
       if (user) {
         try {
-          const isOwnerEmail =
-            user.email === 'sandeepgarg6375494692@gmail.com' && user.emailVerified !== false;
+          const isOwnerEmail = isVerifiedRootOwner(user);
           const nowIso = new Date().toISOString();
 
           const applyRoleFromDoc = async (uData: Record<string, unknown> | null) => {
@@ -729,7 +934,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             await applyRoleFromDoc({ role: 'admin', accountStatus: 'Active' });
           }
 
-          // Fetch candidate real submissions and bookmarks from Firestore
+          // Fetch candidate real submissions, profile doc, and bookmarks from Firestore
           let userAttempts: TestAttempt[] = [];
           try {
             userAttempts = await fetchCandidateSubmissions(user.uid);
@@ -739,72 +944,52 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             setCompletedAttempts([]);
           }
 
-          try {
-            const userBookmarks = await fetchRealBookmarks(user.uid);
-            if (userBookmarks && userBookmarks.length > 0) {
-              setBookmarks(userBookmarks);
-            } else {
-              setBookmarks([]);
-            }
-          } catch (e) {
-            console.warn('Bookmarks fetch error:', e);
-          }
+          const [userBookmarks, profileDoc] = await Promise.all([
+            fetchRealBookmarks(user.uid).catch(e => {
+              console.warn('Bookmarks fetch error:', e);
+              return [] as BookmarkedQuestion[];
+            }),
+            fetchStudentProfileDoc(user.uid).catch(e => {
+              console.warn('Student profile fetch notice:', e);
+              return null;
+            })
+          ]);
+          setBookmarks(userBookmarks || []);
 
-          const totalAttempts = userAttempts ? userAttempts.length : 0;
-          const totalSolved = userAttempts
-            ? userAttempts.reduce((acc, a) => acc + (a.correctCount + a.wrongCount), 0)
-            : 0;
-          const avgAcc =
-            totalAttempts > 0
-              ? Math.round((userAttempts.reduce((acc, a) => acc + a.accuracy, 0) / totalAttempts) * 10) / 10
-              : 0;
-          const pts = userAttempts
-            ? userAttempts.reduce((acc, a) => acc + Math.round(a.obtainedMarks * 10), 0)
-            : 0;
-          const recentActs = userAttempts
-            ? userAttempts.slice(0, 5).map(att => ({
-                testName: att.testTitle,
-                date: new Date(att.submittedAt).toLocaleDateString('en-GB', {
-                  day: '2-digit',
-                  month: 'short',
-                  year: 'numeric'
-                }),
-                score: att.obtainedMarks,
-                maxScore: att.maxMarks,
-                accuracy: att.accuracy
-              }))
-            : [];
-
-          const standing = latestRankMapRef.current[user.uid];
-          setStudentProfile({
-            uid: user.uid,
-            name: user.displayName || 'Candidate Aspirant',
-            email: user.email || '',
-            photoURL:
-              user.photoURL ||
-              `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(user.displayName || user.uid)}`,
-            rankTitle: totalAttempts > 0 ? 'Verified Aspirant' : 'Candidate Aspirant',
-            totalTestsAttempted: totalAttempts,
-            totalQuestionsSolved: totalSolved,
-            averageAccuracy: avgAcc,
-            lifetimePoints: pts,
-            currentDailyPoints: standing?.dailyPoints || 0,
-            currentWeeklyPoints: standing?.weeklyPoints || 0,
-            currentGlobalRank: standing?.globalRank || 0,
-            streakDays: totalAttempts > 0 ? 1 : 0,
-            recentTestActivity: recentActs
-          });
+          const standing = latestRankMapRef.current[user.uid] || null;
+          setStudentProfile(
+            hydrateStudentProfileFromSources({
+              user,
+              profileDoc,
+              userAttempts: userAttempts || [],
+              standing
+            })
+          );
         } finally {
           setAuthLoading(false);
         }
       } else {
+        lastAuthUidRef.current = null;
+        activeExamTestRef.current = null;
+        setActiveExam(createIdleActiveExamState());
         setVerifiedRole(null);
         setAccountStatus(null);
         setTeacherStatus(null);
         setTeacherRejectionReason(null);
         setCurrentRoleState('student');
+        setTests([]);
+        setQuestions([]);
+        setIsCatalogFromCache(false);
+        setDataError(null);
+        setDataErrorType(null);
         setCompletedAttempts([]);
-        setBookmarks(INITIAL_BOOKMARKS);
+        setAdminAllAttempts([]);
+        setBookmarks([]);
+        setTeachers([]);
+        setAuditLogs([]);
+        setNotifications([]);
+        setAllUsers([]);
+        setAllStudents([]);
         setStudentProfile(INITIAL_STUDENT_PROFILE);
         setIsRoleSelectionModalOpen(false);
         setAuthLoading(false);
@@ -818,7 +1003,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const loginWithGoogle = async () => {
     const user = await signInWithGoogle();
-    if (user?.email === 'sandeepgarg6375494692@gmail.com') {
+    if (isVerifiedRootOwner(user)) {
       setVerifiedRole('admin');
       setCurrentRoleState('admin');
       setActiveSection('admin-dashboard');
@@ -828,11 +1013,29 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const logout = async () => {
     try {
       await logOutUser();
+      lastAuthUidRef.current = null;
+      activeExamTestRef.current = null;
+      setActiveExam(createIdleActiveExamState());
       setFirebaseUser(null);
       setVerifiedRole(null);
+      setAccountStatus(null);
       setTeacherStatus(null);
+      setTeacherRejectionReason(null);
       setCurrentRoleState('student');
+      setTests([]);
+      setQuestions([]);
+      setIsCatalogFromCache(false);
+      setDataError(null);
+      setDataErrorType(null);
       setCompletedAttempts([]);
+      setAdminAllAttempts([]);
+      setBookmarks([]);
+      setTeachers([]);
+      setAuditLogs([]);
+      setNotifications([]);
+      setAllUsers([]);
+      setAllStudents([]);
+      setStudentProfile(INITIAL_STUDENT_PROFILE);
       setIsRoleSelectionModalOpen(false);
       setActiveSection('home');
     } catch (error) {
@@ -840,38 +1043,35 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
-  // Authoritative Server-Deadline Timer effect during exam
+  // Authoritative Server-Deadline Timer tick during exam
   useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | null = null;
-    if (activeExam.status === 'in_progress' && activeExam.serverDeadlineMs > 0) {
-      timer = setInterval(() => {
-        const remaining = Math.max(0, Math.floor((activeExam.serverDeadlineMs - Date.now()) / 1000));
-        setActiveExam(prev => {
-          if (remaining <= 0) {
-            return {
-              ...prev,
-              remainingSeconds: 0
-            };
-          }
-          return {
-            ...prev,
-            remainingSeconds: remaining
-          };
-        });
-      }, 1000);
-    } else if (
+    if (activeExam.status !== 'in_progress' || activeExam.serverDeadlineMs <= 0) {
+      return;
+    }
+
+    const syncRemaining = () => {
+      const remaining = Math.max(0, Math.floor((activeExam.serverDeadlineMs - Date.now()) / 1000));
+      setActiveExam(prev => (prev.remainingSeconds === remaining ? prev : { ...prev, remainingSeconds: remaining }));
+    };
+
+    syncRemaining();
+    const timer = setInterval(syncRemaining, 1000);
+    return () => clearInterval(timer);
+  }, [activeExam.status, activeExam.serverDeadlineMs]);
+
+  // Automatic Submission when countdown reaches zero
+  useEffect(() => {
+    if (
       activeExam.status === 'in_progress' &&
       activeExam.remainingSeconds === 0 &&
       activeExam.test &&
-      !isSubmittingRef.current
+      !isSubmittingRef.current &&
+      !autoSubmitAttemptedRef.current
     ) {
-      // Automatic Submission when countdown reaches zero
+      autoSubmitAttemptedRef.current = true;
       submitTest();
     }
-    return () => {
-      if (timer) clearInterval(timer);
-    };
-  }, [activeExam.status, activeExam.serverDeadlineMs, activeExam.remainingSeconds]);
+  }, [activeExam.status, activeExam.remainingSeconds, activeExam.test]);
 
   // One Attempt Policy Check (scoped to current candidate UID)
   const hasAttempted = (testId: string) => {
@@ -884,8 +1084,33 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     return completedAttempts.find(a => a.testId === testId && a.studentId === uid);
   };
 
+  const getExamSessionUid = (examTest?: { id?: string; isDemo?: boolean } | null) => {
+    if (isDemoTestRecord(examTest)) return 'demo-preview-guest';
+    return auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+  };
+
   const startTestInstructions = async (test: Test) => {
-    if (!auth.currentUser) {
+    const isDemo = isDemoTestRecord(test);
+    if (isDemo && (!demoModeAvailable || !isDemoMode)) {
+      showActionBanner(
+        'warning',
+        'Demo Mode is only available in local development when explicitly enabled.'
+      );
+      return;
+    }
+
+    const eligibility = evaluateCandidateTestEligibility(test, {
+      allowDemo: isDemo && isDemoMode
+    });
+    if (!eligibility.eligible) {
+      showActionBanner(
+        'warning',
+        getCandidateBlockReasonMessage(test, { allowDemo: isDemo && isDemoMode })
+      );
+      return;
+    }
+
+    if (!isDemo && !auth.currentUser) {
       showActionBanner(
         'info',
         'आधिकारिक परीक्षा शुरू करने के लिए कृपया साइन इन करें। (Please sign in before starting an official test.)'
@@ -894,19 +1119,37 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    if (!test.questions || test.questions.length === 0) {
-      showActionBanner(
-        'warning',
-        `परीक्षा '${test.title}' में अभी कोई प्रश्न उपलब्ध नहीं है।`
-      );
+    const uid = getExamSessionUid(test);
+
+    if (isDemo) {
+      clearExamSession(test.id, uid);
+      const normalizedTest = normalizeTestRecord(test);
+      activeExamTestRef.current = normalizedTest;
+      const sanitizedTest = sanitizeTestForCandidate(normalizedTest);
+
+      const initialStates: Record<string, QuestionState> = {};
+      sanitizedTest.questions.forEach((q, idx) => {
+        initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
+      });
+
+      autoSubmitAttemptedRef.current = false;
+      setActiveExam({
+        test: sanitizedTest,
+        status: 'instructions',
+        currentQuestionIndex: 0,
+        answers: {},
+        questionStates: initialStates,
+        remainingSeconds: normalizedTest.durationMinutes * 60,
+        lastAttemptResult: null,
+        serverDeadlineMs: 0,
+        startedAt: ''
+      });
+      setActiveSection('exam');
       return;
     }
 
-    const uid = auth.currentUser.uid;
-
-    // Check One Attempt Policy
-    const pastAttempt = await checkStudentAttempted(test.id, uid);
-    if (pastAttempt || hasAttempted(test.id)) {
+    // Official assessments: check local attempt cache quickly, then start/resume server-authenticated session (fail closed!)
+    if (hasAttempted(test.id)) {
       showActionBanner(
         'warning',
         `One Student = One Attempt Policy: आपने '${test.title}' पहले ही सबमिट कर दिया है। दोबारा परीक्षा देने की अनुमति नहीं है।`
@@ -914,43 +1157,81 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    // Keep full Test (including correctAnswer & explanation) in memory ref only for post-submit grading/review
-    activeExamTestRef.current = test;
-    const sanitizedTest = sanitizeTestForCandidate(test);
+    try {
+      const { test: serverSanitizedTest, session: serverSession } = await startOfficialExamViaApi(test.id);
+      activeExamTestRef.current = serverSanitizedTest;
+      const syncedSession = syncSessionWithServerMetadata(serverSanitizedTest, uid, serverSession);
+      const remainingSecs = Math.max(0, Math.floor((serverSession.serverDeadlineMs - Date.now()) / 1000));
 
-    const initialStates: Record<string, QuestionState> = {};
-    sanitizedTest.questions.forEach((q, idx) => {
-      initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
-    });
-
-    setActiveExam({
-      test: sanitizedTest,
-      status: 'instructions',
-      currentQuestionIndex: 0,
-      answers: {},
-      questionStates: initialStates,
-      remainingSeconds: test.durationMinutes * 60,
-      lastAttemptResult: null,
-      serverDeadlineMs: 0,
-      startedAt: ''
-    });
-    setActiveSection('exam');
+      autoSubmitAttemptedRef.current = false;
+      setActiveExam({
+        test: serverSanitizedTest,
+        status: 'instructions',
+        currentQuestionIndex: syncedSession.currentQuestionIndex,
+        answers: syncedSession.answers,
+        questionStates: syncedSession.questionStates,
+        remainingSeconds: remainingSecs,
+        lastAttemptResult: null,
+        serverDeadlineMs: serverSession.serverDeadlineMs,
+        startedAt: serverSession.startedAt
+      });
+      setActiveSection('exam');
+    } catch (error: unknown) {
+      clearExamSession(test.id, uid);
+      const rawMsg = error instanceof Error ? error.message : '';
+      const msg = sanitizeStudentFacingError(
+        rawMsg,
+        'आधिकारिक परीक्षा अभी उपलब्ध नहीं है। कृपया कुछ समय बाद पुनः प्रयास करें। (Official examination is temporarily unavailable.)'
+      );
+      showActionBanner('error', msg);
+    }
   };
 
   const beginExamination = () => {
     if (!activeExam.test) return;
-    const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
-    const session = initializeExamSession(activeExam.test, uid);
-    const remainingSecs = Math.max(0, Math.floor((session.serverDeadlineMs - Date.now()) / 1000));
+    const uid = getExamSessionUid(activeExam.test);
+
+    if (isDemoTestRecord(activeExam.test)) {
+      const session = initializeExamSession(activeExam.test, uid);
+      const remainingSecs = Math.max(0, Math.floor((session.serverDeadlineMs - Date.now()) / 1000));
+      autoSubmitAttemptedRef.current = false;
+
+      setActiveExam(prev => ({
+        ...prev,
+        status: 'in_progress',
+        answers: session.answers,
+        questionStates: session.questionStates,
+        currentQuestionIndex: session.currentQuestionIndex,
+        serverDeadlineMs: session.serverDeadlineMs,
+        startedAt: session.startedAt,
+        remainingSeconds: remainingSecs
+      }));
+      return;
+    }
+
+    if (!activeExam.startedAt || activeExam.serverDeadlineMs <= 0) {
+      showActionBanner('error', 'Server exam session is missing. Please restart the assessment.');
+      return;
+    }
+
+    const syncedSession = syncSessionWithServerMetadata(activeExam.test, uid, {
+      sessionId: '',
+      testId: activeExam.test.id,
+      studentId: uid,
+      startedAt: activeExam.startedAt,
+      serverDeadlineMs: activeExam.serverDeadlineMs
+    });
+    const remainingSecs = Math.max(0, Math.floor((activeExam.serverDeadlineMs - Date.now()) / 1000));
+    autoSubmitAttemptedRef.current = false;
 
     setActiveExam(prev => ({
       ...prev,
       status: 'in_progress',
-      answers: session.answers,
-      questionStates: session.questionStates,
-      currentQuestionIndex: session.currentQuestionIndex,
-      serverDeadlineMs: session.serverDeadlineMs,
-      startedAt: session.startedAt,
+      answers: syncedSession.answers,
+      questionStates: syncedSession.questionStates,
+      currentQuestionIndex: syncedSession.currentQuestionIndex,
+      serverDeadlineMs: syncedSession.serverDeadlineMs,
+      startedAt: syncedSession.startedAt,
       remainingSeconds: remainingSecs
     }));
   };
@@ -968,7 +1249,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       };
 
       if (prev.test) {
-        const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+        const uid = getExamSessionUid(prev.test);
         persistExamSession(prev.test.id, uid, {
           testId: prev.test.id,
           studentId: uid,
@@ -1004,7 +1285,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       };
 
       if (prev.test) {
-        const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+        const uid = getExamSessionUid(prev.test);
         persistExamSession(prev.test.id, uid, {
           testId: prev.test.id,
           studentId: uid,
@@ -1034,7 +1315,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       };
 
       if (prev.test) {
-        const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+        const uid = getExamSessionUid(prev.test);
         persistExamSession(prev.test.id, uid, {
           testId: prev.test.id,
           studentId: uid,
@@ -1064,7 +1345,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
 
       if (prev.test) {
-        const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+        const uid = getExamSessionUid(prev.test);
         persistExamSession(prev.test.id, uid, {
           testId: prev.test.id,
           studentId: uid,
@@ -1103,26 +1384,58 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const submitTest = async () => {
     if (isSubmittingRef.current) return;
-    const fullTest = activeExamTestRef.current;
-    if (!fullTest || !activeExam.test) return;
-    const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+    const activeTestRef = activeExamTestRef.current;
+    if (!activeTestRef || !activeExam.test) return;
+    const uid = getExamSessionUid(activeTestRef);
+
+    if (isDemoTestRecord(activeTestRef)) {
+      isSubmittingRef.current = true;
+      try {
+        const fullDemoTest = activeTestRef as Test;
+        const demoAttempt: TestAttempt = {
+          ...evaluateTestAttempt({
+            test: fullDemoTest,
+            studentId: uid,
+            studentName: 'Demo Preview Candidate',
+            answers: activeExam.answers,
+            questionStates: activeExam.questionStates,
+            startedAt: activeExam.startedAt
+          }),
+          isDemo: true
+        };
+        clearExamSession(fullDemoTest.id, uid);
+        setActiveExam(prev => ({
+          ...prev,
+          test: fullDemoTest,
+          status: 'submitted',
+          lastAttemptResult: demoAttempt,
+          serverDeadlineMs: 0
+        }));
+      } finally {
+        isSubmittingRef.current = false;
+      }
+      return;
+    }
 
     isSubmittingRef.current = true;
     try {
-      const attemptResult = await calculateAndPersistTestResult(
-        fullTest,
-        studentProfile,
-        activeExam.answers,
-        activeExam.questionStates,
-        activeExam.startedAt,
-        activeExam.serverDeadlineMs,
-        platformSettings
-      );
+      const {
+        attempt: attemptResult,
+        reviewTest,
+        profileSummary
+      } = await submitOfficialExamViaApi(activeTestRef.id, {
+        answers: activeExam.answers,
+        questionStates: activeExam.questionStates
+      });
 
-      clearExamSession(fullTest.id, uid);
-      setCompletedAttempts(prev => [attemptResult, ...prev]);
+      clearExamSession(activeTestRef.id, uid);
+      const nextCompletedAttempts = [
+        attemptResult,
+        ...completedAttempts.filter(a => a.testId !== attemptResult.testId && a.id !== attemptResult.id)
+      ];
+      setCompletedAttempts(nextCompletedAttempts);
 
-      // Refresh public leaderboards cleanly after submission
+      // Refresh public leaderboards cleanly after server-side submission
       fetchLeaderboardEntries()
         .then(lbDocs => {
           latestLeaderboardDocsRef.current = lbDocs;
@@ -1144,25 +1457,40 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         .catch(() => {});
 
       const pointsEarned = Math.round(attemptResult.obtainedMarks * 10);
+      const computedMeanAccuracy =
+        nextCompletedAttempts.length > 0
+          ? Math.round(
+              (nextCompletedAttempts.reduce((acc, a) => acc + (Number(a.accuracy) || 0), 0) /
+                nextCompletedAttempts.length) *
+                10
+            ) / 10
+          : profileSummary?.averageAccuracy ?? 0;
 
-      // Update Student Profile Stats locally alongside Firestore persistence
+      // Reflect server-graded attempt metrics immediately in local profile state
       setStudentProfile(prev => {
-        const newTotal = prev.totalTestsAttempted + 1;
-        const newPoints = prev.lifetimePoints + pointsEarned;
+        const newTotal = profileSummary?.totalTestsAttempted ?? prev.totalTestsAttempted + 1;
+        const newPoints = profileSummary?.lifetimePoints ?? prev.lifetimePoints + pointsEarned;
+        const newSolved =
+          profileSummary?.totalQuestionsSolved ??
+          prev.totalQuestionsSolved + (attemptResult.correctCount + attemptResult.wrongCount);
+        const newDailyPoints =
+          profileSummary?.currentDailyPoints ?? prev.currentDailyPoints + pointsEarned;
+        const newWeeklyPoints =
+          profileSummary?.currentWeeklyPoints ?? prev.currentWeeklyPoints + pointsEarned;
         return {
           ...prev,
           totalTestsAttempted: newTotal,
-          totalQuestionsSolved:
-            prev.totalQuestionsSolved + (attemptResult.correctCount + attemptResult.wrongCount),
+          totalQuestionsSolved: newSolved,
+          averageAccuracy: computedMeanAccuracy,
           lifetimePoints: newPoints,
-          currentDailyPoints: prev.currentDailyPoints + pointsEarned,
-          currentWeeklyPoints: prev.currentWeeklyPoints + pointsEarned,
+          currentDailyPoints: newDailyPoints,
+          currentWeeklyPoints: newWeeklyPoints,
           recentTestActivity: [
             {
-              testName: fullTest.title,
+              testName: reviewTest.title,
               date: 'Just now',
               score: attemptResult.obtainedMarks,
-              maxScore: fullTest.maxMarks,
+              maxScore: attemptResult.maxMarks,
               accuracy: attemptResult.accuracy
             },
             ...prev.recentTestActivity.slice(0, 4)
@@ -1170,19 +1498,21 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
       });
 
-      // Reveal full Test (with correctAnswer & explanation) ONLY now that exam is submitted
+      // Reveal full Test (with correctAnswer & explanation) ONLY now that server grading succeeded
+      activeExamTestRef.current = reviewTest;
       setActiveExam(prev => ({
         ...prev,
-        test: fullTest,
+        test: reviewTest,
         status: 'submitted',
         lastAttemptResult: attemptResult,
         serverDeadlineMs: 0
       }));
     } catch (error: unknown) {
-      const msg =
-        error instanceof Error
-          ? error.message
-          : 'परीक्षा सबमिट करने में त्रुटि हुई। कृपया पुनः प्रयास करें। (Failed to save test attempt.)';
+      const rawMsg = error instanceof Error ? error.message : '';
+      const msg = sanitizeStudentFacingError(
+        rawMsg,
+        'परीक्षा सबमिट करने में त्रुटि हुई। कृपया पुनः प्रयास करें। (Unable to submit official assessment right now.)'
+      );
       showActionBanner('error', msg);
     } finally {
       isSubmittingRef.current = false;
@@ -1191,7 +1521,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const cancelExam = () => {
     if (activeExam.test) {
-      const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+      const uid = getExamSessionUid(activeExam.test);
       clearExamSession(activeExam.test.id, uid);
     }
     activeExamTestRef.current = null;
@@ -1214,25 +1544,43 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const toggleBookmark = (question: Question | SanitizedExamQuestion) => {
+    if (activeExam.test && isDemoTestRecord(activeExam.test)) {
+      showActionBanner('info', `${DEMO_SCORE_NOTICE} (Bookmarks are disabled during Demo tests.)`);
+      return;
+    }
     const uid = auth.currentUser?.uid;
-    const resolvedFullQuestion: Question =
-      activeExamTestRef.current?.questions.find(q => q.id === question.id) ||
-      questions.find(q => q.id === question.id) ||
-      (question as Question);
+    const isDuringActiveOfficialExam =
+      Boolean(activeExam.test && !isDemoTestRecord(activeExam.test)) &&
+      (activeExam.status === 'in_progress' || activeExam.status === 'instructions');
 
-    const exists = bookmarks.some(b => b.questionId === question.id);
+    let resolvedFullQuestion: Question;
+    if (isDuringActiveOfficialExam) {
+      // Never leak or persist answer keys/explanations while an official exam is active
+      const { correctAnswer: _c, explanation: _e, ...sanitizedFields } = question as Question;
+      resolvedFullQuestion = sanitizedFields as Question;
+    } else {
+      resolvedFullQuestion =
+        (activeExamTestRef.current?.questions.find(q => q.id === question.id) as Question | undefined) ||
+        questions.find(q => q.id === question.id) ||
+        (question as Question);
+    }
+
+    const existingEntry = bookmarks.find(b => b.questionId === question.id);
     const savedDate = new Date().toLocaleDateString('en-GB', {
       day: '2-digit',
       month: 'short',
       year: 'numeric'
     });
 
-    if (exists) {
+    if (existingEntry) {
       setBookmarks(prev => prev.filter(b => b.questionId !== question.id));
       if (uid) {
         const bookmarkDocId = `${uid}_${question.id}`;
         deleteDoc(doc(db, 'bookmarks', bookmarkDocId)).catch(err => {
           console.error('Bookmark delete error:', err);
+          setBookmarks(prev =>
+            prev.some(b => b.questionId === existingEntry.questionId) ? prev : [existingEntry, ...prev]
+          );
           showActionBanner(
             'error',
             'बुकमार्क हटाने में त्रुटि हुई। (Failed to remove bookmark in Firestore.)'
@@ -1248,14 +1596,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setBookmarks(prev => [newEntry, ...prev]);
       if (uid) {
         const bookmarkDocId = `${uid}_${resolvedFullQuestion.id}`;
-        setDoc(doc(db, 'bookmarks', bookmarkDocId), {
-          id: bookmarkDocId,
-          userId: uid,
-          questionId: resolvedFullQuestion.id,
-          question: resolvedFullQuestion,
-          savedDate
-        }).catch(err => {
+        setDoc(
+          doc(db, 'bookmarks', bookmarkDocId),
+          stripUndefinedDeep({
+            id: bookmarkDocId,
+            userId: uid,
+            questionId: resolvedFullQuestion.id,
+            question: resolvedFullQuestion,
+            savedDate
+          })
+        ).catch(err => {
           console.error('Bookmark save error:', err);
+          setBookmarks(prev => prev.filter(b => b.questionId !== resolvedFullQuestion.id));
           showActionBanner(
             'error',
             'बुकमार्क सहेजने में त्रुटि हुई। (Failed to persist bookmark in Firestore.)'
@@ -1288,168 +1640,360 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   // Teacher / Admin Actions
-  const addQuestion = (q: Omit<Question, 'id'>) => {
-    const authorUid = auth.currentUser?.uid || 'Faculty Educator';
-    const authorName = firebaseUser?.displayName || (currentRole === 'admin' ? 'Administrator' : 'Faculty Educator');
+  const hasApprovedEducatorAccess = () => {
+    if (accountStatus === 'Suspended') return false;
+    if (verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser)) return true;
+    return verifiedRole === 'teacher' && teacherStatus === 'Approved';
+  };
 
-    const newQ: Question = {
-      ...q,
-      id: `q-${Date.now()}`,
+  const addQuestion = async (q: Omit<Question, 'id'>): Promise<Question> => {
+    const authorUid = auth.currentUser?.uid;
+    if (!authorUid || !hasApprovedEducatorAccess()) {
+      const msg = 'केवल सक्रिय और स्वीकृत शिक्षक या एडमिन ही प्रश्न जोड़ सकते हैं। (Approved Teacher or Admin authentication required.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+    if (q.marks !== undefined) {
+      const marksCheck = validatePositiveMarks(q.marks);
+      if (!marksCheck.valid) {
+        showActionBanner('error', marksCheck.error!);
+        throw new Error(marksCheck.error!);
+      }
+    }
+
+    const authorName =
+      firebaseUser?.displayName ||
+      firebaseUser?.email ||
+      (currentRole === 'admin' ? 'Administrator' : 'Faculty Educator');
+
+    const newQ = sanitizeQuestionForFirestore(q, authorUid, authorName, {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       createdBy: q.createdBy || authorUid,
       createdByName: q.createdByName || authorName
-    };
+    });
+
+    await setDoc(doc(db, 'questions', newQ.id), stripUndefinedDeep(newQ)).catch(err => {
+      console.error('Add question error:', err);
+      const errMsg = err instanceof Error ? err.message : 'Firestore write rejected';
+      showActionBanner('error', `प्रश्न सहेजने में त्रुटि हुई: ${errMsg}`);
+      throw new Error(`प्रश्न Firestore में सहेजा नहीं जा सका: ${errMsg}`);
+    });
+
     setQuestions(prev => [newQ, ...prev]);
-    if (auth.currentUser) {
-      setDoc(doc(db, 'questions', newQ.id), newQ).catch(err => {
-        handleFirestoreError(err, OperationType.WRITE, 'questions');
-      });
-    }
     addAuditLog({
       actor: getActorName(),
       actorRole: currentRole === 'admin' ? 'Admin' : 'Teacher',
       action: 'Added New Question',
-      target: `${q.subject} - ${q.topic}`,
+      target: `${newQ.subject} - ${newQ.topic}`,
       status: 'Success'
     });
+    return newQ;
   };
 
-  const addBulkQuestions = (newQuestions: Omit<Question, 'id'>[]) => {
-    let added = 0;
-    let duplicates = 0;
-    let failed = 0;
+  const addBulkQuestions = async (newQuestions: Omit<Question, 'id'>[]) => {
+    const authorUid = auth.currentUser?.uid;
+    if (!authorUid || !hasApprovedEducatorAccess()) {
+      const msg = 'केवल सक्रिय और स्वीकृत शिक्षक या एडमिन ही Question Bank में प्रश्न सहेज सकते हैं। (Please sign in with an approved Teacher or Admin account.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
 
-    const authorUid = auth.currentUser?.uid || 'Faculty Educator';
-    const authorName = firebaseUser?.displayName || (currentRole === 'admin' ? 'Administrator' : 'Faculty Educator');
+    const authorName =
+      firebaseUser?.displayName ||
+      firebaseUser?.email ||
+      (currentRole === 'admin' ? 'Administrator' : 'Faculty Educator');
 
-    const currentStatements = new Set(questions.map(q => q.statement.trim().toLowerCase()));
-    const validQuestions: Question[] = [];
+    const prepared = prepareBulkQuestionsBatch(
+      newQuestions,
+      questions,
+      authorUid,
+      authorName,
+      Date.now()
+    );
 
-    newQuestions.forEach(q => {
-      if (
-        !q.statement ||
-        !q.options.A ||
-        !q.options.B ||
-        !q.options.C ||
-        !q.options.D ||
-        !['A', 'B', 'C', 'D'].includes(q.correctAnswer)
-      ) {
-        failed++;
-        return;
-      }
+    const duplicates = prepared.duplicateIndexes.length;
+    let failed = prepared.invalidIndexes.length;
+    const errorMessages: string[] = [];
 
-      if (currentStatements.has(q.statement.trim().toLowerCase())) {
-        duplicates++;
-        return;
-      }
+    if (prepared.invalidIndexes.length > 0) {
+      errorMessages.push(`${prepared.invalidIndexes.length} प्रश्न 4-विकल्प (A–D) या उत्तर कुंजी मानक पर पूरे नहीं थे।`);
+    }
 
-      currentStatements.add(q.statement.trim().toLowerCase());
-      const item: Question = {
-        ...q,
-        id: `q-bulk-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-        createdBy: q.createdBy || authorUid,
-        createdByName: q.createdByName || authorName
+    if (prepared.toPersist.length === 0) {
+      return {
+        added: 0,
+        duplicates,
+        failed,
+        committedIndexes: [] as number[],
+        errorMessages
       };
-      validQuestions.push(item);
-      added++;
+    }
 
-      // Persist to Firestore if authenticated
-      if (auth.currentUser) {
-        setDoc(doc(db, 'questions', item.id), item).catch(err => {
-          handleFirestoreError(err, OperationType.WRITE, 'questions');
-        });
+    const results = await Promise.allSettled(
+      prepared.toPersist.map(entry =>
+        setDoc(doc(db, 'questions', entry.question.id), stripUndefinedDeep(entry.question))
+      )
+    );
+
+    const committedQuestions: Question[] = [];
+    const committedIndexes: number[] = [];
+
+    results.forEach((res, idx) => {
+      const entry = prepared.toPersist[idx];
+      if (res.status === 'fulfilled') {
+        committedQuestions.push(entry.question);
+        committedIndexes.push(entry.originalIndex);
+      } else {
+        failed++;
+        const reason = res.reason instanceof Error ? res.reason.message : String(res.reason || 'Firestore write failed');
+        if (!errorMessages.includes(reason)) {
+          errorMessages.push(reason);
+        }
+        console.error(`Bulk question write failed (${entry.question.id}):`, res.reason);
       }
     });
 
-    if (validQuestions.length > 0) {
-      setQuestions(prev => [...validQuestions, ...prev]);
+    if (committedQuestions.length > 0) {
+      setQuestions(prev => [...committedQuestions, ...prev]);
       addAuditLog({
         actor: getActorName(),
         actorRole: currentRole === 'admin' ? 'Admin' : 'Teacher',
-        action: `Bulk Imported ${validQuestions.length} Questions`,
-        target: `${validQuestions.length} questions into Question Bank`,
-        status: 'Success'
+        action: `Bulk Imported ${committedQuestions.length} Questions`,
+        target: `${committedQuestions.length} questions into Question Bank`,
+        status: failed > 0 ? 'Warning' : 'Success'
       });
     }
 
-    return { added, duplicates, failed };
+    if (failed > 0 && committedQuestions.length === 0) {
+      showActionBanner(
+        'error',
+        `प्रश्न Firestore में सहेजे नहीं जा सके (${errorMessages[0] || 'Permission or validation error'})।`
+      );
+    } else if (failed > 0) {
+      showActionBanner(
+        'warning',
+        `${committedQuestions.length} प्रश्न सहेजे गए, लेकिन ${failed} प्रश्न विफल रहे (${errorMessages[0] || 'Error'})।`
+      );
+    }
+
+    return {
+      added: committedQuestions.length,
+      duplicates,
+      failed,
+      committedIndexes,
+      errorMessages
+    };
   };
 
-  const addQuestionsToTest = (testId: string, newQs: Question[]) => {
-    setTests(prev =>
-      prev.map(t => {
-        if (t.id !== testId) return t;
-        const combined = [...t.questions, ...newQs];
-        const updated = {
-          ...t,
-          questions: combined,
-          totalQuestions: combined.length,
-          maxMarks: combined.length * t.marksPerCorrect
-        };
-        if (auth.currentUser) {
-          updateDoc(doc(db, 'tests', testId), {
-            questions: combined,
-            totalQuestions: combined.length,
-            maxMarks: combined.length * t.marksPerCorrect
-          }).catch(err => {
-            handleFirestoreError(err, OperationType.UPDATE, 'tests');
-          });
-        }
-        return updated;
-      })
+  const addQuestionsToTest = async (testId: string, newQs: Question[]) => {
+    const callerUid = auth.currentUser?.uid;
+    if (!callerUid) {
+      const msg = 'टेस्ट में प्रश्न जोड़ने के लिए लॉगिन आवश्यक है। (Authentication required.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+
+    const targetTest = tests.find(t => t.id === testId);
+    const callerIsAdmin =
+      verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const authorName =
+      firebaseUser?.displayName ||
+      firebaseUser?.email ||
+      (callerIsAdmin ? 'Administrator' : 'Faculty Educator');
+
+    const prepared = prepareAppendQuestionsToTest({
+      targetTest,
+      incomingQuestions: newQs,
+      callerUid,
+      callerIsAdmin,
+      authorName,
+      nowMs: Date.now()
+    });
+
+    if (prepared.addedCount === 0) {
+      return {
+        added: 0,
+        duplicates: prepared.duplicatesCount,
+        skippedInvalid: prepared.skippedInvalidCount,
+        totalQuestions: targetTest!.totalQuestions,
+        maxMarks: targetTest!.maxMarks,
+        newStatus: targetTest!.status,
+        movedFromPublishedToPending: false,
+        testTitle: targetTest!.title
+      };
+    }
+
+    const updatedFullTest: Test = {
+      ...targetTest!,
+      ...prepared.statePatch
+    } as Test;
+    const { sanitizedTest, answerKeyDoc, candidateChunks, staleChunkIds } = splitTestForPrivateAnswerKeys(
+      updatedFullTest,
+      String(prepared.statePatch.submittedAt || new Date().toISOString())
     );
+
+    const batch = writeBatch(db);
+    batch.update(
+      doc(db, 'tests', testId),
+      stripUndefinedDeep({
+        ...prepared.firestoreUpdatePayload,
+        questions: sanitizedTest.questions,
+        questionStorage: sanitizedTest.questionStorage,
+        chunkCount: sanitizedTest.chunkCount,
+        hasPrivateAnswerKeys: true
+      }) as UpdateData<DocumentData>
+    );
+    batch.set(doc(db, 'testAnswerKeys', testId), stripUndefinedDeep(answerKeyDoc));
+    for (const chunk of candidateChunks) {
+      batch.set(
+        doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
+        stripUndefinedDeep(chunk.doc)
+      );
+    }
+    if (targetTest?.questionStorage === 'chunks' || (Number(targetTest?.chunkCount) || 0) > 0) {
+      for (const staleId of staleChunkIds) {
+        batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
+      }
+    }
+
+    await batch.commit().catch(err => {
+      console.error('Append questions to test error:', err);
+      const errMsg = err instanceof Error ? err.message : 'Firestore update failed';
+      showActionBanner('error', `टेस्ट में प्रश्न जोड़ने में त्रुटि हुई: ${errMsg}`);
+      throw new Error(`टेस्ट Firestore में अपडेट नहीं हो सका: ${errMsg}`);
+    });
+
+    setTests(prev =>
+      prev.map(t =>
+        t.id === testId
+          ? {
+              ...t,
+              ...prepared.statePatch,
+              questionStorage: sanitizedTest.questionStorage,
+              chunkCount: sanitizedTest.chunkCount,
+              hasPrivateAnswerKeys: true
+            }
+          : t
+      )
+    );
+
     addAuditLog({
       actor: getActorName(),
-      actorRole: currentRole === 'admin' ? 'Admin' : 'Teacher',
-      action: `Appended ${newQs.length} Questions to Test`,
-      target: `Test ID: ${testId}`,
+      actorRole: callerIsAdmin ? 'Admin' : 'Teacher',
+      action: prepared.movedFromPublishedToPending
+        ? `Appended ${prepared.addedCount} Questions (Moved Published -> Pending Approval)`
+        : `Appended ${prepared.addedCount} Questions to Test`,
+      target: targetTest?.title || `Test ID: ${testId}`,
       status: 'Success'
     });
+
+    return {
+      added: prepared.addedCount,
+      duplicates: prepared.duplicatesCount,
+      skippedInvalid: prepared.skippedInvalidCount,
+      totalQuestions: prepared.totalQuestions,
+      maxMarks: prepared.maxMarks,
+      newStatus: prepared.nextStatus,
+      movedFromPublishedToPending: prepared.movedFromPublishedToPending,
+      testTitle: targetTest?.title || testId
+    };
   };
 
   const updateQuestion = (id: string, updated: Partial<Question>) => {
-    const actorRoleLabel = currentRole === 'admin' ? 'Admin' : 'Teacher';
-    setQuestions(prev => prev.map(q => (q.id === id ? { ...q, ...updated } : q)));
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'questions', id), updated).catch(err => {
-        console.error('Update question error:', err);
-        showActionBanner('error', 'प्रश्न अपडेट करने में त्रुटि हुई। (Failed to update question in Firestore.)');
-      });
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const actorRoleLabel = isSysAdmin ? 'Admin' : 'Teacher';
+    const previousQuestion = questions.find(q => q.id === id);
+    const currentUid = auth.currentUser?.uid;
+    if (!hasApprovedEducatorAccess() || (previousQuestion && !isSysAdmin && previousQuestion.createdBy !== currentUid)) {
+      const msg = 'Unauthorized: You can only modify questions you own as an approved Educator.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
-    addAuditLog({
-      actor: getActorName(),
-      actorRole: actorRoleLabel,
-      action: 'Updated Question Content',
-      target: `Question ID: ${id}`,
-      status: 'Success'
-    });
+    const cleanedPatch = stripUndefinedDeep({ ...updated });
+    if (updated.marks !== undefined) {
+      const marksCheck = validatePositiveMarks(updated.marks);
+      if (!marksCheck.valid || marksCheck.value === undefined) {
+        showActionBanner('error', marksCheck.error || 'Marks must be a positive number.');
+        throw new Error(marksCheck.error || 'Marks must be a positive number.');
+      }
+      cleanedPatch.marks = marksCheck.value;
+    }
+    setQuestions(prev => prev.map(q => (q.id === id ? { ...q, ...cleanedPatch } : q)));
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName(),
+        actorRole: actorRoleLabel,
+        action: 'Updated Question Content',
+        target: `Question ID: ${id}`,
+        status: 'Success'
+      });
+
+    if (auth.currentUser) {
+      updateDoc(doc(db, 'questions', id), cleanedPatch)
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Update question error:', err);
+          if (previousQuestion) {
+            setQuestions(prev => prev.map(q => (q.id === id ? previousQuestion : q)));
+          }
+          showActionBanner('error', 'प्रश्न अपडेट करने में त्रुटि हुई। (Failed to update question in Firestore.)');
+        });
+    } else {
+      logSuccess();
+    }
   };
 
   const deleteQuestion = (id: string) => {
-    const actorRoleLabel = currentRole === 'admin' ? 'Admin' : 'Teacher';
-    setQuestions(prev => prev.filter(q => q.id !== id));
-    if (auth.currentUser) {
-      deleteDoc(doc(db, 'questions', id)).catch(err => {
-        console.error('Delete question error:', err);
-        showActionBanner('error', 'प्रश्न हटाने में त्रुटि हुई। (Failed to delete question from Firestore.)');
-      });
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const actorRoleLabel = isSysAdmin ? 'Admin' : 'Teacher';
+    const previousIndex = questions.findIndex(q => q.id === id);
+    const previousQuestion = previousIndex >= 0 ? questions[previousIndex] : null;
+    const currentUid = auth.currentUser?.uid;
+    if (!hasApprovedEducatorAccess() || (previousQuestion && !isSysAdmin && previousQuestion.createdBy !== currentUid)) {
+      showActionBanner('error', 'Unauthorized: You can only delete questions you own as an approved Educator.');
+      return;
     }
-    addAuditLog({
-      actor: getActorName(),
-      actorRole: actorRoleLabel,
-      action: 'Deleted Question from Bank',
-      target: `Question ID: ${id}`,
-      status: 'Warning'
-    });
+    setQuestions(prev => prev.filter(q => q.id !== id));
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName(),
+        actorRole: actorRoleLabel,
+        action: 'Deleted Question from Bank',
+        target: `Question ID: ${id}`,
+        status: 'Warning'
+      });
+
+    if (auth.currentUser) {
+      deleteDoc(doc(db, 'questions', id))
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Delete question error:', err);
+          if (previousQuestion) {
+            setQuestions(prev => {
+              if (prev.some(q => q.id === previousQuestion.id)) return prev;
+              const copy = [...prev];
+              copy.splice(Math.min(previousIndex, copy.length), 0, previousQuestion);
+              return copy;
+            });
+          }
+          showActionBanner('error', 'प्रश्न हटाने में त्रुटि हुई। (Failed to delete question from Firestore.)');
+        });
+    } else {
+      logSuccess();
+    }
   };
 
-  const createTest = (testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }) => {
-    if (verifiedRole !== 'teacher' && verifiedRole !== 'admin') {
-      console.warn('Unauthorized attempt to create test by non-educator role.');
-      return;
+  const createTest = async (
+    testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }
+  ): Promise<void> => {
+    if (!hasApprovedEducatorAccess()) {
+      const msg = 'केवल सक्रिय और स्वीकृत शिक्षक या एडमिन ही टेस्ट बना सकते हैं। (Approved Teacher or Admin role required.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
     const creatorName = firebaseUser?.displayName || (verifiedRole === 'admin' ? 'Administrator' : 'Educator');
     const creatorUid = auth.currentUser?.uid || 'Faculty Educator';
-    const isSysAdmin = verifiedRole === 'admin' || auth.currentUser?.email === 'sandeepgarg6375494692@gmail.com';
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
 
     // Mandatory Rule: Teacher submissions MUST ALWAYS start in 'Pending Approval' with 'Pending' approvalStatus.
     // Only an Admin creating a test directly in the Admin Panel can publish directly if specifically requested.
@@ -1458,8 +2002,31 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const initialApprovalStatus: 'Pending' | 'Approved' = willPublishDirectly ? 'Approved' : 'Pending';
     const nowIso = new Date().toISOString();
 
-    const newTest: Test = {
+    const sanitizedQuestions = (testData.questions || []).map(q =>
+      sanitizeQuestionForFirestore(q, creatorUid, creatorName, {
+        createdBy: q.createdBy || creatorUid,
+        createdByName: q.createdByName || creatorName
+      })
+    );
+
+    const computedTotalQuestions = sanitizedQuestions.length > 0 ? sanitizedQuestions.length : Number(testData.totalQuestions) || 0;
+    const computedMaxMarks =
+      sanitizedQuestions.length > 0
+        ? calculateTestTotalMarks(sanitizedQuestions)
+        : Number(testData.maxMarks) > 0
+        ? Number(testData.maxMarks)
+        : computedTotalQuestions * DEFAULT_QUESTION_MARKS;
+    const markingScheme = summarizeTestMarkingScheme(
+      sanitizedQuestions,
+      testData.marksPerCorrect || DEFAULT_QUESTION_MARKS
+    );
+
+    const newTest: Test = stripUndefinedDeep({
       ...testData,
+      questions: sanitizedQuestions,
+      totalQuestions: computedTotalQuestions,
+      maxMarks: computedMaxMarks,
+      marksPerCorrect: sanitizedQuestions.length > 0 ? markingScheme.minMark : testData.marksPerCorrect || DEFAULT_QUESTION_MARKS,
       id: `test-${Date.now()}`,
       createdAt: nowIso,
       submittedAt: nowIso,
@@ -1467,27 +2034,59 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       approvalStatus: initialApprovalStatus,
       createdBy: creatorUid,
       teacherName: creatorName,
-      approvedBy: willPublishDirectly ? creatorUid : undefined,
-      approvedByName: willPublishDirectly ? creatorName : undefined,
-      approvedAt: willPublishDirectly ? nowIso : undefined
-    };
-    setTests(prev => [newTest, ...prev]);
-    if (auth.currentUser) {
-      setDoc(doc(db, 'tests', newTest.id), newTest).catch(err => {
-        handleFirestoreError(err, OperationType.WRITE, 'tests');
-      });
-    }
-    addAuditLog({
-      actor: getActorName(),
-      actorRole: isSysAdmin ? 'Admin' : 'Teacher',
-      action: willPublishDirectly ? 'Created & Published Test' : 'Submitted Assessment for Admin Approval',
-      target: testData.title,
-      status: 'Success'
+      hasPrivateAnswerKeys: true,
+      ...(willPublishDirectly
+        ? {
+            approvedBy: creatorUid,
+            approvedByName: creatorName,
+            approvedAt: nowIso
+          }
+        : {})
     });
+
+    const { sanitizedTest, answerKeyDoc, candidateChunks } = splitTestForPrivateAnswerKeys(newTest, nowIso);
+    const createdLocalTest: Test = {
+      ...newTest,
+      questionStorage: sanitizedTest.questionStorage,
+      chunkCount: sanitizedTest.chunkCount
+    };
+    setTests(prev => [createdLocalTest, ...prev]);
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName(),
+        actorRole: isSysAdmin ? 'Admin' : 'Teacher',
+        action: willPublishDirectly ? 'Created & Published Test' : 'Submitted Assessment for Admin Approval',
+        target: testData.title,
+        status: 'Success'
+      });
+
+    if (auth.currentUser) {
+      try {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'tests', newTest.id), stripUndefinedDeep(sanitizedTest));
+        batch.set(doc(db, 'testAnswerKeys', newTest.id), stripUndefinedDeep(answerKeyDoc));
+        for (const chunk of candidateChunks) {
+          batch.set(
+            doc(db, 'tests', newTest.id, 'candidateChunks', chunk.chunkId),
+            stripUndefinedDeep(chunk.doc)
+          );
+        }
+        await batch.commit();
+        logSuccess();
+      } catch (err) {
+        console.error('Create test error:', err);
+        setTests(prev => prev.filter(t => t.id !== newTest.id));
+        const errMsg = 'टेस्ट Firestore में सहेजने में त्रुटि हुई। (Failed to save test.)';
+        showActionBanner('error', errMsg);
+        throw new Error(errMsg);
+      }
+    } else {
+      logSuccess();
+    }
   };
 
   const approveTest = (testId: string) => {
-    const isSysAdmin = verifiedRole === 'admin' || auth.currentUser?.email === 'sandeepgarg6375494692@gmail.com';
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
       console.warn('Access Denied: Only authenticated administrators can approve and publish assessments.');
       return;
@@ -1495,44 +2094,230 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const adminUid = auth.currentUser?.uid || 'admin-root';
     const adminName = firebaseUser?.displayName || 'Institutional Administrator';
     const approvedTimestamp = new Date().toISOString();
+    const previousTest = tests.find(t => t.id === testId);
+    const testTitle = previousTest?.title || testId;
 
-    setTests(prev =>
-      prev.map(t =>
-        t.id === testId
-          ? {
-              ...t,
-              status: 'Published' as const,
-              approvalStatus: 'Approved' as const,
-              approvedBy: adminUid,
-              approvedByName: adminName,
-              approvedAt: approvedTimestamp
-            }
-          : t
-      )
-    );
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), {
-        status: 'Published',
-        approvalStatus: 'Approved',
-        approvedBy: adminUid,
-        approvedByName: adminName,
-        approvedAt: approvedTimestamp
-      }).catch(err => {
-        handleFirestoreError(err, OperationType.UPDATE, 'tests');
+    if (!auth.currentUser) {
+      setTests(prev =>
+        prev.map(t =>
+          t.id === testId
+            ? {
+                ...t,
+                status: 'Published' as const,
+                approvalStatus: 'Approved' as const,
+                approvedBy: adminUid,
+                approvedByName: adminName,
+                approvedAt: approvedTimestamp,
+                hasPrivateAnswerKeys: true
+              }
+            : t
+        )
+      );
+      addAuditLog({
+        actor: adminName,
+        actorRole: 'Admin',
+        action: 'Approved & Published Assessment',
+        target: testTitle,
+        status: 'Success'
       });
+      return;
     }
-    const testTitle = tests.find(t => t.id === testId)?.title || testId;
-    addAuditLog({
-      actor: adminName,
-      actorRole: 'Admin',
-      action: 'Approved & Published Assessment',
-      target: testTitle,
-      status: 'Success'
+
+    (async () => {
+      const [freshTestSnap, freshKeysSnap] = await Promise.all([
+        getDocFromServer(doc(db, 'tests', testId)),
+        getDocFromServer(doc(db, 'testAnswerKeys', testId))
+      ]);
+      const rawTest: Test | undefined = freshTestSnap.exists()
+        ? ({ id: freshTestSnap.id, ...freshTestSnap.data() } as Test)
+        : undefined;
+      if (!rawTest) {
+        throw new Error('Assessment document not found.');
+      }
+
+      const rawInlineQuestions = Array.isArray(rawTest.questions) ? rawTest.questions : [];
+      const needsChunkLoad =
+        rawTest.questionStorage === 'chunks' ||
+        (rawInlineQuestions.length === 0 && Number(rawTest.totalQuestions) > 0);
+      const chunkQuestions = needsChunkLoad
+        ? await fetchTestCandidateChunks(testId, { allowCacheFallback: false })
+        : [];
+      const effectiveQuestions = rawInlineQuestions.length > 0 ? rawInlineQuestions : chunkQuestions;
+      const effectiveTest: Test = { ...rawTest, questions: effectiveQuestions };
+
+      const structuralCheck = evaluateCandidateTestEligibility(
+        {
+          ...effectiveTest,
+          status: 'Published',
+          hasPrivateAnswerKeys: true,
+          totalQuestions: effectiveQuestions.length,
+          maxMarks: calculateTestTotalMarks(effectiveQuestions),
+          chunkCount:
+            effectiveQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS
+              ? Math.ceil(effectiveQuestions.length / MAX_INLINE_PUBLIC_QUESTIONS)
+              : 0,
+          questionStorage:
+            effectiveQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS ? 'chunks' : 'inline'
+        },
+        { allowDemo: false }
+      );
+      const blockingReasons = structuralCheck.reasons.filter(r => r !== 'outside_schedule_window');
+      if (blockingReasons.length > 0) {
+        throw new Error(
+          blockingReasons.includes('empty_questions')
+            ? 'Cannot publish test: at least 1 valid MCQ is required.'
+            : 'Cannot publish test: question structure, options A-D, or duration is invalid.'
+        );
+      }
+
+      const rawKeyDoc: TestAnswerKeyDoc | null = freshKeysSnap.exists()
+        ? (freshKeysSnap.data() as TestAnswerKeyDoc)
+        : null;
+
+      const existingKeyCheck = validateCompletePrivateAnswerKeys(effectiveTest, rawKeyDoc);
+      const hasAllInlineKeys =
+        effectiveQuestions.length > 0 &&
+        effectiveQuestions.every(
+          q => q.correctAnswer === 'A' || q.correctAnswer === 'B' || q.correctAnswer === 'C' || q.correctAnswer === 'D'
+        );
+
+      if (!existingKeyCheck.valid && !hasAllInlineKeys) {
+        throw new Error(
+          'Cannot publish test: private answer keys are incomplete or missing.'
+        );
+      }
+
+      const batch = writeBatch(db);
+      let finalQuestionStorage: 'inline' | 'chunks' =
+        rawTest.questionStorage === 'chunks' ? 'chunks' : 'inline';
+      let finalChunkCount = Number(rawTest.chunkCount) || 0;
+
+      const hasInlineSecrets = rawInlineQuestions.some(q => {
+        const rec = q as unknown as Record<string, unknown>;
+        return 'correctAnswer' in rec || 'explanation' in rec;
+      });
+
+      if (!existingKeyCheck.valid && hasAllInlineKeys) {
+        const { sanitizedTest, answerKeyDoc, candidateChunks, staleChunkIds } =
+          splitTestForPrivateAnswerKeys(effectiveTest, approvedTimestamp);
+        finalQuestionStorage = sanitizedTest.questionStorage || 'inline';
+        finalChunkCount = sanitizedTest.chunkCount ?? 0;
+        batch.set(doc(db, 'testAnswerKeys', testId), stripUndefinedDeep(answerKeyDoc));
+        for (const chunk of candidateChunks) {
+          batch.set(
+            doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
+            stripUndefinedDeep(chunk.doc)
+          );
+        }
+        if (rawTest.questionStorage === 'chunks' || (Number(rawTest.chunkCount) || 0) > 0) {
+          for (const staleId of staleChunkIds) {
+            batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
+          }
+        }
+        batch.update(doc(db, 'tests', testId), {
+          status: 'Published',
+          approvalStatus: 'Approved',
+          approvedBy: adminUid,
+          approvedByName: adminName,
+          approvedAt: approvedTimestamp,
+          questions: stripUndefinedDeep(sanitizedTest.questions),
+          questionStorage: finalQuestionStorage,
+          chunkCount: finalChunkCount,
+          totalQuestions: sanitizedTest.totalQuestions,
+          maxMarks: sanitizedTest.maxMarks,
+          hasPrivateAnswerKeys: true,
+          answerKeyMigratedAt: rawTest.answerKeyMigratedAt || approvedTimestamp
+        });
+      } else if (rawInlineQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS || hasInlineSecrets) {
+        const hydrated = hydrateTestWithPrivateAnswerKeys(effectiveTest, rawKeyDoc);
+        if (!hydrated) {
+          throw new Error('Cannot publish test: private answer keys are incomplete or missing.');
+        }
+        const { sanitizedTest, candidateChunks, staleChunkIds } = splitTestForPrivateAnswerKeys(
+          hydrated,
+          approvedTimestamp
+        );
+        finalQuestionStorage = sanitizedTest.questionStorage || 'inline';
+        finalChunkCount = sanitizedTest.chunkCount ?? 0;
+        for (const chunk of candidateChunks) {
+          batch.set(
+            doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
+            stripUndefinedDeep(chunk.doc)
+          );
+        }
+        if (rawTest.questionStorage === 'chunks' || (Number(rawTest.chunkCount) || 0) > 0) {
+          for (const staleId of staleChunkIds) {
+            batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
+          }
+        }
+        batch.update(doc(db, 'tests', testId), {
+          status: 'Published',
+          approvalStatus: 'Approved',
+          approvedBy: adminUid,
+          approvedByName: adminName,
+          approvedAt: approvedTimestamp,
+          questions: stripUndefinedDeep(sanitizedTest.questions),
+          questionStorage: finalQuestionStorage,
+          chunkCount: finalChunkCount,
+          totalQuestions: sanitizedTest.totalQuestions,
+          maxMarks: sanitizedTest.maxMarks,
+          hasPrivateAnswerKeys: true,
+          answerKeyMigratedAt: rawTest.answerKeyMigratedAt || approvedTimestamp
+        });
+      } else {
+        const sanitizedQuestions = sanitizeQuestionsForCandidatePure(rawInlineQuestions);
+        batch.update(doc(db, 'tests', testId), {
+          status: 'Published',
+          approvalStatus: 'Approved',
+          approvedBy: adminUid,
+          approvedByName: adminName,
+          approvedAt: approvedTimestamp,
+          questions: stripUndefinedDeep(sanitizedQuestions),
+          hasPrivateAnswerKeys: true
+        });
+      }
+
+      await batch.commit();
+
+      setTests(prev =>
+        prev.map(t =>
+          t.id === testId
+            ? {
+                ...t,
+                status: 'Published' as const,
+                approvalStatus: 'Approved' as const,
+                approvedBy: adminUid,
+                approvedByName: adminName,
+                approvedAt: approvedTimestamp,
+                questionStorage: finalQuestionStorage,
+                chunkCount: finalChunkCount,
+                hasPrivateAnswerKeys: true
+              }
+            : t
+        )
+      );
+      addAuditLog({
+        actor: adminName,
+        actorRole: 'Admin',
+        action: 'Approved & Published Assessment',
+        target: rawTest.title || testTitle,
+        status: 'Success'
+      });
+    })().catch(err => {
+      console.error('Approve test error:', err);
+      if (previousTest) {
+        setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
+      }
+      const msg =
+        err instanceof Error && err.message.includes('private answer keys')
+          ? err.message
+          : 'टेस्ट स्वीकृत (Approve) करने में त्रुटि हुई।';
+      showActionBanner('error', msg);
     });
   };
 
   const rejectTest = (testId: string, reason?: string) => {
-    const isSysAdmin = verifiedRole === 'admin' || auth.currentUser?.email === 'sandeepgarg6375494692@gmail.com';
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
       console.warn('Access Denied: Only authenticated administrators can moderate assessments.');
       return;
@@ -1541,6 +2326,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const adminName = firebaseUser?.displayName || 'Institutional Administrator';
     const rejectedTimestamp = new Date().toISOString();
     const finalReason = reason?.trim() || 'Did not meet institutional quality standards.';
+    const previousTest = tests.find(t => t.id === testId);
+    const testTitle = previousTest?.title || testId;
 
     setTests(prev =>
       prev.map(t =>
@@ -1557,6 +2344,15 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           : t
       )
     );
+    const logSuccess = () =>
+      addAuditLog({
+        actor: adminName,
+        actorRole: 'Admin',
+        action: `Rejected Assessment: ${finalReason}`,
+        target: testTitle,
+        status: 'Warning'
+      });
+
     if (auth.currentUser) {
       updateDoc(doc(db, 'tests', testId), {
         status: 'Rejected',
@@ -1565,18 +2361,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         rejectedByName: adminName,
         rejectedAt: rejectedTimestamp,
         rejectionReason: finalReason
-      }).catch(err => {
-        handleFirestoreError(err, OperationType.UPDATE, 'tests');
-      });
+      })
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Reject test error:', err);
+          if (previousTest) {
+            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
+          }
+          showActionBanner('error', 'टेस्ट अस्वीकार करने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
     }
-    const testTitle = tests.find(t => t.id === testId)?.title || testId;
-    addAuditLog({
-      actor: adminName,
-      actorRole: 'Admin',
-      action: `Rejected Assessment: ${finalReason}`,
-      target: testTitle,
-      status: 'Warning'
-    });
   };
 
   const publishTest = (testId: string) => {
@@ -1584,54 +2380,102 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const unpublishTest = (testId: string) => {
-    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Draft' as const } : t)));
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), { status: 'Draft' }).catch(err => {
-        handleFirestoreError(err, OperationType.UPDATE, 'tests');
-      });
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    if (!isSysAdmin) {
+      console.warn('Access Denied: Only authenticated administrators can unpublish assessments.');
+      return;
     }
-    const testTitle = tests.find(t => t.id === testId)?.title || testId;
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: 'Unpublished Assessment to Draft',
-      target: testTitle,
-      status: 'Notice'
-    });
+    const previousTest = tests.find(t => t.id === testId);
+    const testTitle = previousTest?.title || testId;
+    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Draft' as const } : t)));
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: 'Unpublished Assessment to Draft',
+        target: testTitle,
+        status: 'Notice'
+      });
+
+    if (auth.currentUser) {
+      updateDoc(doc(db, 'tests', testId), { status: 'Draft' })
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Unpublish test error:', err);
+          if (previousTest) {
+            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
+          }
+          showActionBanner('error', 'टेस्ट अनपब्लिश करने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
+    }
   };
 
   const scheduleTest = (testId: string, startDate: string, endDate: string) => {
-    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Scheduled' as const, startDate, endDate } : t)));
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), { status: 'Scheduled', startDate, endDate }).catch(err => {
-        handleFirestoreError(err, OperationType.UPDATE, 'tests');
-      });
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    if (!isSysAdmin) {
+      console.warn('Access Denied: Only authenticated administrators can schedule assessments.');
+      return;
     }
-    const testTitle = tests.find(t => t.id === testId)?.title || testId;
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: `Scheduled Assessment for ${startDate} to ${endDate}`,
-      target: testTitle,
-      status: 'Success'
-    });
+    const previousTest = tests.find(t => t.id === testId);
+    const testTitle = previousTest?.title || testId;
+    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Scheduled' as const, startDate, endDate } : t)));
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: `Scheduled Assessment for ${startDate} to ${endDate}`,
+        target: testTitle,
+        status: 'Success'
+      });
+
+    if (auth.currentUser) {
+      updateDoc(doc(db, 'tests', testId), { status: 'Scheduled', startDate, endDate })
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Schedule test error:', err);
+          if (previousTest) {
+            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
+          }
+          showActionBanner('error', 'टेस्ट शेड्यूल करने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
+    }
   };
 
   const archiveTest = (testId: string) => {
-    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Archived' as const } : t)));
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), { status: 'Archived' }).catch(err => {
-        handleFirestoreError(err, OperationType.UPDATE, 'tests');
-      });
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    if (!isSysAdmin) {
+      console.warn('Access Denied: Only authenticated administrators can archive assessments.');
+      return;
     }
-    const testTitle = tests.find(t => t.id === testId)?.title || testId;
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: 'Archived Assessment from Catalog',
-      target: testTitle,
-      status: 'Warning'
-    });
+    const previousTest = tests.find(t => t.id === testId);
+    const testTitle = previousTest?.title || testId;
+    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Archived' as const } : t)));
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: 'Archived Assessment from Catalog',
+        target: testTitle,
+        status: 'Warning'
+      });
+
+    if (auth.currentUser) {
+      updateDoc(doc(db, 'tests', testId), { status: 'Archived' })
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Archive test error:', err);
+          if (previousTest) {
+            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
+          }
+          showActionBanner('error', 'टेस्ट आर्काइव करने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
+    }
   };
 
   const updateTest = async (testId: string, updatedData: Partial<Test>) => {
@@ -1640,7 +2484,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const currentUserUid = auth.currentUser?.uid;
     const isOwner = currentUserUid && existingTest.createdBy === currentUserUid;
-    const isSysAdmin = verifiedRole === 'admin' || auth.currentUser?.email === 'sandeepgarg6375494692@gmail.com';
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
 
     if (!isOwner && !isSysAdmin) {
       throw new Error('Unauthorized: You can only edit tests you created.');
@@ -1653,20 +2497,102 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       ? (updatedData.approvalStatus || existingTest.approvalStatus)
       : 'Pending';
 
-    const sanitized: Partial<Test> = {
+    const normalizedQuestionsUpdate = Array.isArray(updatedData.questions)
+      ? updatedData.questions.map(q =>
+          sanitizeQuestionForFirestore(q, q.createdBy || existingTest.createdBy, q.createdByName || existingTest.teacherName || 'Educator', {
+            testId: existingTest.id
+          })
+        )
+      : undefined;
+
+    const sanitized: Partial<Test> = stripUndefinedDeep({
       ...updatedData,
+      ...(normalizedQuestionsUpdate
+        ? {
+            questions: normalizedQuestionsUpdate,
+            totalQuestions: normalizedQuestionsUpdate.length,
+            maxMarks: calculateTestTotalMarks(normalizedQuestionsUpdate),
+            marksPerCorrect: summarizeTestMarkingScheme(normalizedQuestionsUpdate, existingTest.marksPerCorrect || DEFAULT_QUESTION_MARKS).minMark
+          }
+        : {}),
       status: newStatus,
       approvalStatus: newApprovalStatus,
       createdBy: existingTest.createdBy // Protected: ownership cannot be transferred!
+    });
+
+    const firestorePayload: Record<string, unknown> = {
+      ...sanitized,
+      ...(!isSysAdmin ? { approvedBy: null, approvedByName: null, approvedAt: null } : {})
     };
 
-    setTests(prev => prev.map(t => (t.id === testId ? { ...t, ...sanitized } : t)));
-
+    let nextStorageMeta: { questionStorage?: 'inline' | 'chunks'; chunkCount?: number } = {};
     if (auth.currentUser) {
-      await updateDoc(doc(db, 'tests', testId), sanitized).catch(err => {
-        handleFirestoreError(err, OperationType.UPDATE, 'tests');
+      const existingHasInline = (existingTest.questions || []).some(q => {
+        const rec = q as unknown as Record<string, unknown>;
+        return 'correctAnswer' in rec || 'explanation' in rec;
       });
+      if (normalizedQuestionsUpdate || !existingTest.hasPrivateAnswerKeys || existingHasInline) {
+        const mergedFullTest: Test = {
+          ...existingTest,
+          ...sanitized,
+          questions: normalizedQuestionsUpdate || existingTest.questions || []
+        } as Test;
+        const { sanitizedTest, answerKeyDoc, candidateChunks, staleChunkIds } =
+          splitTestForPrivateAnswerKeys(mergedFullTest);
+        nextStorageMeta = {
+          questionStorage: sanitizedTest.questionStorage,
+          chunkCount: sanitizedTest.chunkCount
+        };
+        const batch = writeBatch(db);
+        batch.update(
+          doc(db, 'tests', testId),
+          stripUndefinedDeep({
+            ...firestorePayload,
+            questions: sanitizedTest.questions,
+            questionStorage: sanitizedTest.questionStorage,
+            chunkCount: sanitizedTest.chunkCount,
+            totalQuestions: sanitizedTest.totalQuestions,
+            maxMarks: sanitizedTest.maxMarks,
+            hasPrivateAnswerKeys: true
+          }) as UpdateData<DocumentData>
+        );
+        batch.set(doc(db, 'testAnswerKeys', testId), stripUndefinedDeep(answerKeyDoc));
+        for (const chunk of candidateChunks) {
+          batch.set(
+            doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
+            stripUndefinedDeep(chunk.doc)
+          );
+        }
+        if (existingTest.questionStorage === 'chunks' || (Number(existingTest.chunkCount) || 0) > 0) {
+          for (const staleId of staleChunkIds) {
+            batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
+          }
+        }
+        await batch.commit().catch(err => {
+          showActionBanner('error', 'टेस्ट अपडेट करने में त्रुटि हुई।');
+          handleFirestoreError(err, OperationType.UPDATE, 'tests');
+        });
+      } else {
+        await updateDoc(doc(db, 'tests', testId), firestorePayload as UpdateData<DocumentData>).catch(err => {
+          showActionBanner('error', 'टेस्ट अपडेट करने में त्रुटि हुई।');
+          handleFirestoreError(err, OperationType.UPDATE, 'tests');
+        });
+      }
     }
+
+    setTests(prev =>
+      prev.map(t =>
+        t.id === testId
+          ? {
+              ...t,
+              ...sanitized,
+              ...nextStorageMeta,
+              ...(normalizedQuestionsUpdate ? { hasPrivateAnswerKeys: true } : {}),
+              ...(!isSysAdmin ? { approvedBy: undefined, approvedByName: undefined, approvedAt: undefined } : {})
+            }
+          : t
+      )
+    );
 
     addAuditLog({
       actor: getActorName(),
@@ -1683,7 +2609,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const currentUserUid = auth.currentUser?.uid;
     const isOwner = currentUserUid && existingTest.createdBy === currentUserUid;
-    const isSysAdmin = verifiedRole === 'admin' || auth.currentUser?.email === 'sandeepgarg6375494692@gmail.com';
+    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
 
     if (!isOwner && !isSysAdmin) {
       throw new Error('Unauthorized: You can only delete tests you created.');
@@ -1693,13 +2619,25 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw new Error('Cannot delete a published test. Request an administrator to unpublish or archive.');
     }
 
-    setTests(prev => prev.filter(t => t.id !== testId));
-
     if (auth.currentUser) {
-      await deleteDoc(doc(db, 'tests', testId)).catch(err => {
+      const batch = writeBatch(db);
+      const chunkCount = Number(existingTest.chunkCount) || 0;
+      if (existingTest.questionStorage === 'chunks' || chunkCount > 0) {
+        const idsToDelete =
+          chunkCount > 0 ? ALL_CANDIDATE_CHUNK_IDS.slice(0, chunkCount) : ALL_CANDIDATE_CHUNK_IDS;
+        for (const chunkId of idsToDelete) {
+          batch.delete(doc(db, 'tests', testId, 'candidateChunks', chunkId));
+        }
+      }
+      batch.delete(doc(db, 'testAnswerKeys', testId));
+      batch.delete(doc(db, 'tests', testId));
+      await batch.commit().catch(err => {
+        showActionBanner('error', 'टेस्ट हटाने में त्रुटि हुई।');
         handleFirestoreError(err, OperationType.DELETE, 'tests');
       });
     }
+
+    setTests(prev => prev.filter(t => t.id !== testId));
 
     addAuditLog({
       actor: getActorName(),
@@ -1712,17 +2650,27 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const refreshAdminDirectoryData = async () => {
     if (verifiedRole !== 'admin' || accountStatus === 'Suspended') return;
-    const [realUsers, realTeachers, realStudents, realLogs, realNotifs, authMeta] = await Promise.all([
+    const [realUsers, realTeachers, realLogs, realNotifs, allAttempts, lbDocs, authMeta] = await Promise.all([
       fetchRealUsers(),
       fetchRealTeachers(),
-      fetchRealStudents(),
       fetchRealAuditLogs(),
       fetchRealNotifications(),
+      fetchAllTestAttempts().catch(() => adminAllAttempts),
+      fetchLeaderboardEntries().catch(() => latestLeaderboardDocsRef.current),
       apiFetchAuthMetadata().catch(() => ({ adminSdkConfigured: false, metadata: {} }))
     ]);
+    latestLeaderboardDocsRef.current = lbDocs || [];
+    const computedBoards = computeLeaderboardsFromDocs(lbDocs || [], platformSettings);
+    latestRankMapRef.current = computedBoards.rankByStudentId;
+    const realStudents = await fetchRealStudents({
+      attempts: allAttempts || [],
+      rankByStudentId: computedBoards.rankByStudentId,
+      leaderboardDocs: lbDocs || []
+    });
     setAllUsers(realUsers || []);
     setTeachers(realTeachers || []);
     setAllStudents(realStudents || []);
+    setAdminAllAttempts(allAttempts || []);
     setAuditLogs(realLogs || []);
     if (realNotifs) setNotifications(realNotifs);
     setAdminSdkConfigured(authMeta.adminSdkConfigured);
@@ -1804,7 +2752,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     const nowIso = new Date().toISOString();
-    const isOwner = user.email === 'sandeepgarg6375494692@gmail.com' && user.emailVerified;
+    const isOwner = isVerifiedRootOwner(user);
 
     // Preserve any existing verified role & createdAt (Part 10 safe protection)
     const existingSnap = await getDoc(doc(db, 'users', user.uid));
@@ -1824,7 +2772,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const isTeacherRequest = !isOwner && role === 'teacher';
     const approvalStatus = isTeacherRequest ? 'Pending' : 'None';
 
-    const userData: UserAccount = {
+    const userData: UserAccount = stripUndefinedDeep({
       uid: user.uid,
       id: user.uid,
       name: user.displayName || existingData?.name || (isTeacherRequest ? 'Teacher Applicant' : 'Candidate Aspirant'),
@@ -1841,24 +2789,27 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       lastLoginAt: nowIso,
       createdAt: existingData?.createdAt || nowIso,
       updatedAt: nowIso
-    };
+    });
 
     // 1. Save to users/{uid} safely merging any pre-existing metadata
     await setDoc(doc(db, 'users', user.uid), userData, { merge: true });
 
-    // 2. Initialize studentProfiles/{uid} if absent
-    await setDoc(doc(db, 'studentProfiles', user.uid), {
-      uid: user.uid,
-      rankTitle: isTeacherRequest ? 'Teacher Applicant (Student Access)' : 'Academy Aspirant',
-      totalTestsAttempted: 0,
-      totalQuestionsSolved: 0,
-      averageAccuracy: 0,
-      lifetimePoints: 0,
-      currentDailyPoints: 0,
-      currentWeeklyPoints: 0,
-      currentGlobalRank: 0,
-      streakDays: 0
-    }, { merge: true });
+    // 2. Initialize studentProfiles/{uid} ONLY if absent (never overwrite existing server scores!)
+    const existingStudentProfileSnap = await getDoc(doc(db, 'studentProfiles', user.uid));
+    if (!existingStudentProfileSnap.exists()) {
+      await setDoc(doc(db, 'studentProfiles', user.uid), {
+        uid: user.uid,
+        rankTitle: isTeacherRequest ? 'Teacher Applicant (Student Access)' : 'Academy Aspirant',
+        totalTestsAttempted: 0,
+        totalQuestionsSolved: 0,
+        averageAccuracy: 0,
+        lifetimePoints: 0,
+        currentDailyPoints: 0,
+        currentWeeklyPoints: 0,
+        currentGlobalRank: 0,
+        streakDays: 0
+      });
+    }
 
     // 3. If requesting Teacher access, create teacherProfiles/{uid} with Pending status
     if (isTeacherRequest) {
@@ -1920,23 +2871,32 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       createdAt: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
     };
     setNotifications(prev => [newNotif, ...prev]);
-    if (auth.currentUser) {
-      setDoc(doc(db, 'notifications', newNotif.id), newNotif).catch(err => {
-        handleFirestoreError(err, OperationType.WRITE, 'notifications');
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: `Broadcasted Announcement (${notif.targetAudience})`,
+        target: notif.title,
+        status: 'Success'
       });
+
+    if (auth.currentUser) {
+      setDoc(doc(db, 'notifications', newNotif.id), newNotif)
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Add notification error:', err);
+          setNotifications(prev => prev.filter(n => n.id !== newNotif.id));
+          showActionBanner('error', 'सूचना सहेजने में त्रुटि हुई। (Failed to persist notification.)');
+        });
+    } else {
+      logSuccess();
     }
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: `Broadcasted Announcement (${notif.targetAudience})`,
-      target: notif.title,
-      status: 'Success'
-    });
   };
 
   const toggleNotificationStatus = (id: string) => {
     const target = notifications.find(n => n.id === id);
     if (!target) return;
+    const prevActive = target.isActive;
     const nextActive = !target.isActive;
     setNotifications(prev =>
       prev.map(n => (n.id === id ? { ...n, isActive: nextActive } : n))
@@ -1944,66 +2904,93 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     if (auth.currentUser) {
       updateDoc(doc(db, 'notifications', id), { isActive: nextActive }).catch(err => {
         console.error('Toggle notification error:', err);
+        setNotifications(prev =>
+          prev.map(n => (n.id === id ? { ...n, isActive: prevActive } : n))
+        );
         showActionBanner('error', 'सूचना स्थिति अपडेट करने में त्रुटि हुई।');
       });
     }
   };
 
   const deleteNotification = (id: string) => {
+    const previousIndex = notifications.findIndex(n => n.id === id);
+    const previousNotif = previousIndex >= 0 ? notifications[previousIndex] : null;
     setNotifications(prev => prev.filter(n => n.id !== id));
     if (auth.currentUser) {
       deleteDoc(doc(db, 'notifications', id)).catch(err => {
         console.error('Delete notification error:', err);
+        if (previousNotif) {
+          setNotifications(prev => {
+            if (prev.some(n => n.id === previousNotif.id)) return prev;
+            const copy = [...prev];
+            copy.splice(Math.min(previousIndex, copy.length), 0, previousNotif);
+            return copy;
+          });
+        }
         showActionBanner('error', 'सूचना हटाने में त्रुटि हुई।');
       });
     }
   };
 
   const addPYQ = (pyq: Omit<PYQSet, 'id'>) => {
-    const newPyq: PYQSet = {
+    const newPyq: PYQSet = stripUndefinedDeep({
       ...pyq,
       id: `pyq-${Date.now()}`
-    };
-    setPYQs(prev => [newPyq, ...prev]);
-    if (auth.currentUser) {
-      setDoc(doc(db, 'pyqs', newPyq.id), newPyq).catch(err => {
-        console.error('Add PYQ error:', err);
-        showActionBanner('error', 'PYQ सेट सहेजने में त्रुटि हुई।');
-      });
-    }
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: 'Published Past Year Question Set',
-      target: `${pyq.examName} (${pyq.year})`,
-      status: 'Success'
     });
+    setPYQs(prev => [newPyq, ...prev]);
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: 'Published Past Year Question Set',
+        target: `${pyq.examName} (${pyq.year})`,
+        status: 'Success'
+      });
+
+    if (auth.currentUser) {
+      setDoc(doc(db, 'pyqs', newPyq.id), newPyq)
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Add PYQ error:', err);
+          setPYQs(prev => prev.filter(p => p.id !== newPyq.id));
+          showActionBanner('error', 'PYQ सेट सहेजने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
+    }
   };
 
   const updatePlatformSettings = (settings: Partial<PlatformSettings>) => {
-    const nextSettings: PlatformSettings = { ...platformSettings, ...settings };
+    const previousSettings = platformSettings;
+    const nextSettings: PlatformSettings = stripUndefinedDeep({ ...platformSettings, ...settings });
     setPlatformSettings(nextSettings);
-    if (auth.currentUser) {
-      setDoc(doc(db, 'platformSettings', 'global'), nextSettings, { merge: true }).catch(err => {
-        console.error('Update platform settings error:', err);
-        showActionBanner('error', 'प्लेटफ़ॉर्म सेटिंग्स सहेजने में त्रुटि हुई।');
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: 'Updated Global Examination Policies',
+        target: 'Platform Settings System Configuration',
+        status: 'Success'
       });
+
+    if (auth.currentUser) {
+      setDoc(doc(db, 'platformSettings', 'global'), nextSettings, { merge: true })
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Update platform settings error:', err);
+          setPlatformSettings(previousSettings);
+          showActionBanner('error', 'प्लेटफ़ॉर्म सेटिंग्स सहेजने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
     }
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: 'Updated Global Examination Policies',
-      target: 'Platform Settings System Configuration',
-      status: 'Success'
-    });
   };
 
   const addAuditLog = (log: Omit<AdminAuditLog, 'id' | 'timestamp'>) => {
     const newLog: AdminAuditLog = {
       ...log,
       id: `log-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      ipAddress: '127.0.0.1'
+      timestamp: new Date().toISOString()
     };
     setAuditLogs(prev => [newLog, ...prev.slice(0, 49)]);
     if (auth.currentUser) {
@@ -2015,32 +3002,45 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const addSubject = (subject: SubjectItem) => {
     setSubjects(prev => [...prev, subject]);
-    if (auth.currentUser) {
-      setDoc(doc(db, 'subjects', subject.id), subject).catch(err => {
-        console.error('Add subject error:', err);
-        showActionBanner('error', 'विषय सहेजने में त्रुटि हुई।');
+    const logSuccess = () =>
+      addAuditLog({
+        actor: getActorName('Admin'),
+        actorRole: 'Admin',
+        action: 'Created New Academic Subject',
+        target: subject.name,
+        status: 'Success'
       });
+
+    if (auth.currentUser) {
+      setDoc(doc(db, 'subjects', subject.id), subject)
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Add subject error:', err);
+          setSubjects(prev => prev.filter(s => s.id !== subject.id));
+          showActionBanner('error', 'विषय सहेजने में त्रुटि हुई।');
+        });
+    } else {
+      logSuccess();
     }
-    addAuditLog({
-      actor: getActorName('Admin'),
-      actorRole: 'Admin',
-      action: 'Created New Academic Subject',
-      target: subject.name,
-      status: 'Success'
-    });
   };
 
   const updateSubject = (id: string, updated: Partial<SubjectItem>) => {
-    setSubjects(prev => prev.map(s => (s.id === id ? { ...s, ...updated } : s)));
+    const previousSubject = subjects.find(s => s.id === id);
+    const cleanedPatch = stripUndefinedDeep({ ...updated });
+    setSubjects(prev => prev.map(s => (s.id === id ? { ...s, ...cleanedPatch } : s)));
     if (auth.currentUser) {
-      updateDoc(doc(db, 'subjects', id), updated).catch(err => {
+      updateDoc(doc(db, 'subjects', id), cleanedPatch).catch(err => {
         console.error('Update subject error:', err);
+        if (previousSubject) {
+          setSubjects(prev => prev.map(s => (s.id === id ? previousSubject : s)));
+        }
         showActionBanner('error', 'विषय अपडेट करने में त्रुटि हुई।');
       });
     }
   };
 
   const resetLeaderboard = (type: 'daily' | 'weekly') => {
+    const previousSettings = platformSettings;
     const nowIso = new Date().toISOString();
     const nextSettings: PlatformSettings =
       type === 'daily'
@@ -2048,35 +3048,47 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         : { ...platformSettings, weeklyResetAt: nowIso };
     setPlatformSettings(nextSettings);
 
-    if (auth.currentUser) {
-      setDoc(doc(db, 'platformSettings', 'global'), nextSettings, { merge: true }).catch(err => {
-        console.error('Leaderboard reset persist error:', err);
-        showActionBanner('error', 'लीडरबोर्ड रीसेट सहेजने में त्रुटि हुई।');
-      });
-    }
-
     const recomputed = computeLeaderboardsFromDocs(latestLeaderboardDocsRef.current, nextSettings);
     latestRankMapRef.current = recomputed.rankByStudentId;
     setDailyLeaderboardState(recomputed.daily);
     setWeeklyLeaderboardState(recomputed.weekly);
     setGlobalLeaderboardState(recomputed.global);
 
-    if (type === 'daily') {
-      addAuditLog({
-        actor: getActorName('Admin'),
-        actorRole: 'Admin',
-        action: 'Reset Daily Leaderboard Cycle',
-        target: 'Daily Points Reset to Zero',
-        status: 'Warning'
-      });
+    const logSuccess = () => {
+      if (type === 'daily') {
+        addAuditLog({
+          actor: getActorName('Admin'),
+          actorRole: 'Admin',
+          action: 'Reset Daily Leaderboard Cycle',
+          target: 'Daily Points Reset to Zero',
+          status: 'Warning'
+        });
+      } else {
+        addAuditLog({
+          actor: getActorName('Admin'),
+          actorRole: 'Admin',
+          action: 'Reset Weekly Leaderboard Cycle',
+          target: 'Weekly Points Reset to Zero',
+          status: 'Warning'
+        });
+      }
+    };
+
+    if (auth.currentUser) {
+      setDoc(doc(db, 'platformSettings', 'global'), nextSettings, { merge: true })
+        .then(logSuccess)
+        .catch(err => {
+          console.error('Leaderboard reset persist error:', err);
+          setPlatformSettings(previousSettings);
+          const reverted = computeLeaderboardsFromDocs(latestLeaderboardDocsRef.current, previousSettings);
+          latestRankMapRef.current = reverted.rankByStudentId;
+          setDailyLeaderboardState(reverted.daily);
+          setWeeklyLeaderboardState(reverted.weekly);
+          setGlobalLeaderboardState(reverted.global);
+          showActionBanner('error', 'लीडरबोर्ड रीसेट सहेजने में त्रुटि हुई।');
+        });
     } else {
-      addAuditLog({
-        actor: getActorName('Admin'),
-        actorRole: 'Admin',
-        action: 'Reset Weekly Leaderboard Cycle',
-        target: 'Weekly Points Reset to Zero',
-        status: 'Warning'
-      });
+      logSuccess();
     }
   };
 
@@ -2088,6 +3100,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         authLoading,
         dataLoading,
         dataError,
+        dataErrorType,
+        isCatalogFromCache,
         retryLoadData,
         actionBanner,
         showActionBanner,
@@ -2099,11 +3113,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setSearchQuery,
         isSearchOpen,
         setIsSearchOpen,
+        selectedTestCategory,
+        setSelectedTestCategory,
         tests,
+        demoModeAvailable,
+        isDemoMode,
+        setIsDemoMode,
+        demoTests,
         questions,
         studentProfile,
         setStudentProfile,
         completedAttempts,
+        adminAllAttempts,
         bookmarks,
         dailyLeaderboard: dailyLeaderboardState,
         weeklyLeaderboard: weeklyLeaderboardState,

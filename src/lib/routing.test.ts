@@ -1,0 +1,65 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { SECTION_TO_PATH, resolveSectionFromPath } from './routing';
+
+test('resolveSectionFromPath resolves all public and protected app routes directly', () => {
+  assert.equal(resolveSectionFromPath('/'), 'home');
+  assert.equal(resolveSectionFromPath('/practice'), 'student-practice');
+  assert.equal(resolveSectionFromPath('/practice/'), 'student-practice');
+  assert.equal(resolveSectionFromPath('/new-tests'), 'student-new-tests');
+  assert.equal(resolveSectionFromPath('/leaderboard'), 'student-leaderboard');
+  assert.equal(resolveSectionFromPath('/contact'), 'contact');
+  assert.equal(resolveSectionFromPath('/about'), 'about');
+  assert.equal(resolveSectionFromPath('/privacy-policy'), 'privacy-policy');
+  assert.equal(resolveSectionFromPath('/student'), 'student-dashboard');
+  assert.equal(resolveSectionFromPath('/student/performance'), 'student-performance');
+  assert.equal(resolveSectionFromPath('/student/rank'), 'student-previous-rank');
+  assert.equal(resolveSectionFromPath('/student/bookmarks'), 'student-bookmarks');
+  assert.equal(resolveSectionFromPath('/student/profile'), 'student-profile');
+  assert.equal(resolveSectionFromPath('/teacher'), 'teacher-dashboard');
+  assert.equal(resolveSectionFromPath('/teacher-pending'), 'teacher-pending');
+  assert.equal(resolveSectionFromPath('/admin'), 'admin-dashboard');
+});
+
+test('resolveSectionFromPath returns not-found for unknown URLs instead of silently showing home', () => {
+  assert.equal(resolveSectionFromPath('/does-not-exist'), 'not-found');
+  assert.equal(resolveSectionFromPath('/practice/unknown-subpage'), 'not-found');
+  assert.equal(resolveSectionFromPath('/random/404/path'), 'not-found');
+});
+
+test('vercel.json configures SPA rewrite to index.html while preserving native /api/* catch-all and /assets/*', () => {
+  const vercelPath = path.resolve(process.cwd(), 'vercel.json');
+  const parsed = JSON.parse(fs.readFileSync(vercelPath, 'utf-8'));
+
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api/[...all].ts')), true);
+  assert.equal(parsed.functions?.['api/[...all].ts']?.includeFiles, 'firebase-applet-config.json');
+
+  assert.ok(Array.isArray(parsed.rewrites) && parsed.rewrites.length >= 1);
+  const pathStrippingApiRewrite = parsed.rewrites.find(
+    (r: { source?: string; destination?: string }) =>
+      typeof r.source === 'string' && r.source.includes('/api/') && r.destination === '/api'
+  );
+  assert.equal(
+    pathStrippingApiRewrite,
+    undefined,
+    'vercel.json must not strip /api/* paths into /api'
+  );
+
+  const spaRewrite = parsed.rewrites.find((r: { destination?: string }) => r.destination === '/index.html');
+  assert.ok(spaRewrite, 'Expected SPA rewrite to /index.html');
+
+  const matcher = new RegExp(`^${spaRewrite.source}$`);
+  for (const routePath of Object.values(SECTION_TO_PATH)) {
+    assert.equal(matcher.test(routePath), true, `Expected Vercel SPA rewrite to match ${routePath}`);
+  }
+  assert.equal(matcher.test('/unknown-route'), true);
+
+  assert.equal(matcher.test('/api/health'), false);
+  assert.equal(matcher.test('/api/contact'), false);
+  assert.equal(matcher.test('/api/ai/generate-questions'), false);
+  assert.equal(matcher.test('/api/admin/users/auth-metadata'), false);
+  assert.equal(matcher.test('/assets/index-abc123.js'), false);
+  assert.equal(matcher.test('/assets/logo.png'), false);
+});

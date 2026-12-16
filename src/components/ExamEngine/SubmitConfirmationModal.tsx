@@ -1,6 +1,8 @@
 import React from 'react';
 import { Send, AlertTriangle, CheckCircle, HelpCircle, X } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
+import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 
 interface SubmitConfirmationModalProps {
   isOpen: boolean;
@@ -12,6 +14,7 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
 
   if (!isOpen || !activeExam.test) return null;
   const test = activeExam.test;
+  const isDemo = isDemoTestRecord(test);
   const total = test.questions.length;
 
   let answeredCount = 0;
@@ -46,9 +49,9 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
             </div>
             <div>
               <h3 className="font-heading font-bold text-lg text-white">
-                Final Examination Submission
+                {isDemo ? 'Submit Demo Practice Test' : 'Final Examination Submission'}
               </h3>
-              <p className="text-xs text-slate-400">{test.title}</p>
+              <p className="text-xs text-slate-400">{getStudentFacingTestTitle(test)}</p>
             </div>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-white transition">
@@ -79,12 +82,20 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-white/5 border border-white/5 text-xs text-slate-300 space-y-2">
+        <div
+          className={`p-4 rounded-xl border text-xs space-y-2 ${
+            isDemo
+              ? 'bg-amber-500/15 border-amber-400/35 text-amber-100'
+              : 'bg-white/5 border-white/5 text-slate-300'
+          }`}
+        >
           <p>
-            <strong>Are you sure you want to finalize and submit?</strong>
+            <strong>{isDemo ? DEMO_SCORE_NOTICE : 'Are you sure you want to finalize and submit?'}</strong>
           </p>
-          <p className="text-slate-400 text-[11px]">
-            Once finally submitted, your test answers cannot be revised. Your official score, ranking, and detailed answer review with explanations will be generated immediately.
+          <p className={isDemo ? 'text-amber-200/90 text-[11px]' : 'text-slate-400 text-[11px]'}>
+            {isDemo
+              ? 'Your demo score and detailed question explanations will appear immediately in your browser. Nothing will be written to Firestore, your profile, or any leaderboard.'
+              : 'Once finally submitted, your test answers cannot be revised. Your official score, ranking, and detailed answer review with explanations will be generated immediately.'}
           </p>
         </div>
 

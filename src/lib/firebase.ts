@@ -11,14 +11,34 @@ import {
   setPersistence,
   browserLocalPersistence
 } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  doc,
+  getDocFromServer,
+  type Firestore
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { formatFriendlyAuthError } from './studentMetrics';
+import { getFirestoreInitSettings } from './firestoreResilience';
 
 // Initialize Firebase App with provisioned credentials (do not replace project)
 const app = initializeApp(firebaseConfig);
 
-// CRITICAL: Must pass firebaseConfig.firestoreDatabaseId to getFirestore
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// CRITICAL: Must pass firebaseConfig.firestoreDatabaseId to Firestore initialization
+function createFirestoreClient(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      getFirestoreInitSettings(typeof window !== 'undefined'),
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreClient();
 export const auth = getAuth(app);
 
 // Ensure persistent login across browser refreshes
@@ -91,43 +111,8 @@ export async function testConnection() {
 
 testConnection();
 
-export function getFriendlyAuthError(err: any): string {
-  const code = err?.code || '';
-  const message = err?.message || '';
-  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-
-  if (code === 'auth/unauthorized-domain' || message.includes('auth/unauthorized-domain')) {
-    return `Google Sign-In is blocked on "${currentHost}" (auth/unauthorized-domain). The project owner must add "${currentHost}" to Firebase Console → Authentication → Settings → Authorized domains. You can still sign in or register using Email & Password below.`;
-  }
-  if (code === 'auth/popup-closed-by-user') {
-    return 'Google sign-in popup was closed before completing authentication.';
-  }
-  if (code === 'auth/popup-blocked') {
-    return 'Sign-in popup was blocked by your browser. Please allow popups for this site or sign in with Email & Password.';
-  }
-  if (code === 'auth/email-already-in-use') {
-    return 'An account with this email address already exists. Please sign in instead.';
-  }
-  if (
-    code === 'auth/invalid-credential' ||
-    code === 'auth/wrong-password' ||
-    code === 'auth/user-not-found'
-  ) {
-    return 'Invalid email address or password. Please check your credentials and try again.';
-  }
-  if (code === 'auth/weak-password') {
-    return 'Password is too weak. Please enter at least 6 characters.';
-  }
-  if (code === 'auth/invalid-email') {
-    return 'Please enter a valid email address.';
-  }
-  if (code === 'auth/too-many-requests') {
-    return 'Too many failed sign-in attempts. Please wait a few minutes or use Forgot Password.';
-  }
-  if (code === 'auth/network-request-failed') {
-    return 'Network error occurred. Please check your internet connection and try again.';
-  }
-  return message || 'Authentication failed. Please try again.';
+export function getFriendlyAuthError(err: unknown): string {
+  return formatFriendlyAuthError(err);
 }
 
 // Google Sign-In with popup helper

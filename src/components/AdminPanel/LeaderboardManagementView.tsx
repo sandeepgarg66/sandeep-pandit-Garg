@@ -17,7 +17,8 @@ export const LeaderboardManagementView: React.FC = () => {
     weeklyLeaderboard,
     globalLeaderboard,
     resetLeaderboard,
-    addAuditLog
+    dataLoading,
+    dataError
   } = useQuiz();
 
   const [activeBoard, setActiveBoard] = useState<'daily' | 'weekly' | 'global'>('daily');
@@ -115,45 +116,69 @@ export const LeaderboardManagementView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5 font-medium">
-              {currentList.map(entry => (
-                <tr key={entry.rank} className="hover:bg-white/5 transition">
-                  <td className="px-5 py-3.5 text-center font-mono font-bold">
-                    {entry.rank === 1 ? (
-                      <span className="w-6 h-6 rounded-full bg-amber-400 text-slate-950 inline-flex items-center justify-center text-xs">1</span>
-                    ) : entry.rank === 2 ? (
-                      <span className="w-6 h-6 rounded-full bg-slate-300 text-slate-950 inline-flex items-center justify-center text-xs">2</span>
-                    ) : entry.rank === 3 ? (
-                      <span className="w-6 h-6 rounded-full bg-amber-700 text-white inline-flex items-center justify-center text-xs">3</span>
-                    ) : (
-                      <span className="text-slate-400">#{entry.rank}</span>
-                    )}
-                  </td>
-                  <td className="px-5 py-3.5">
-                    <div className="flex items-center gap-3">
-                      <img
-                        src={entry.avatar}
-                        alt={entry.name}
-                        className="w-8 h-8 rounded-full object-cover border border-white/10"
-                      />
-                      <div className="font-bold text-white">{entry.name}</div>
-                    </div>
-                  </td>
-                  <td className="px-5 py-3.5">
-                    <span className="text-[10px] uppercase font-bold text-purple-300 bg-purple-500/10 px-2 py-0.5 rounded border border-purple-500/20">
-                      {entry.badge}
-                    </span>
-                  </td>
-                  <td className="px-5 py-3.5 text-center font-mono font-bold text-white">
-                    {entry.testsAttempted}
-                  </td>
-                  <td className="px-5 py-3.5 text-center font-mono text-emerald-400">
-                    {entry.accuracy}%
-                  </td>
-                  <td className="px-5 py-3.5 text-right font-mono font-bold text-[#FF8C32]">
-                    {entry.points} pts
+              {dataLoading && currentList.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center text-slate-400">
+                    Loading leaderboard standings…
                   </td>
                 </tr>
-              ))}
+              ) : dataError && currentList.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center text-rose-200">
+                    {dataError}
+                  </td>
+                </tr>
+              ) : currentList.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center text-slate-400">
+                    <Trophy className="w-10 h-10 text-slate-600 mx-auto mb-2" />
+                    <p className="text-sm font-semibold text-slate-300">No leaderboard standings recorded yet.</p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Standings populate automatically once candidates submit official published assessments.
+                    </p>
+                  </td>
+                </tr>
+              ) : (
+                currentList.map(entry => (
+                  <tr key={entry.studentId} className="hover:bg-white/5 transition">
+                    <td className="px-5 py-3.5 text-center font-mono font-bold">
+                      {entry.rank === 1 ? (
+                        <span className="w-6 h-6 rounded-full bg-amber-400 text-slate-950 inline-flex items-center justify-center text-xs">1</span>
+                      ) : entry.rank === 2 ? (
+                        <span className="w-6 h-6 rounded-full bg-slate-300 text-slate-950 inline-flex items-center justify-center text-xs">2</span>
+                      ) : entry.rank === 3 ? (
+                        <span className="w-6 h-6 rounded-full bg-amber-700 text-white inline-flex items-center justify-center text-xs">3</span>
+                      ) : (
+                        <span className="text-slate-400">#{entry.rank}</span>
+                      )}
+                    </td>
+                    <td className="px-5 py-3.5">
+                      <div className="flex items-center gap-3">
+                        <img
+                          src={entry.avatar}
+                          alt={entry.name}
+                          className="w-8 h-8 rounded-full object-cover border border-white/10"
+                        />
+                        <div className="font-bold text-white">{entry.name}</div>
+                      </div>
+                    </td>
+                    <td className="px-5 py-3.5">
+                      <span className="text-[10px] uppercase font-bold text-purple-300 bg-purple-500/10 px-2 py-0.5 rounded border border-purple-500/20">
+                        {entry.badge}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3.5 text-center font-mono font-bold text-white">
+                      {entry.testsAttempted}
+                    </td>
+                    <td className="px-5 py-3.5 text-center font-mono text-emerald-400">
+                      {entry.accuracy}%
+                    </td>
+                    <td className="px-5 py-3.5 text-right font-mono font-bold text-[#FF8C32]">
+                      {entry.points} pts
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

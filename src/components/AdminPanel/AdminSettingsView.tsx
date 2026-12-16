@@ -1,15 +1,13 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
-  Settings,
   ShieldCheck,
   Save,
   CheckCircle,
   Lock,
-  Zap,
-  Clock,
-  UserCheck
+  AlertTriangle
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { isVerifiedRootOwner } from '../../lib/roleManagementRules';
 
 export const AdminSettingsView: React.FC = () => {
   const { platformSettings, updatePlatformSettings, firebaseUser, allUsers, promoteUserToAdmin, revokeAdminRole } = useQuiz();
@@ -18,42 +16,65 @@ export const AdminSettingsView: React.FC = () => {
   const [optionE, setOptionE] = useState(platformSettings.enforceOptionE);
   const [negDefault, setNegDefault] = useState(platformSettings.enableNegativeMarkingDefault);
   const [penaltyRatio, setPenaltyRatio] = useState(platformSettings.defaultNegativeMarkPenalty);
-  const [sessionTimeoutMinutes, setSessionTimeoutMinutes] = useState(60);
+  const [sessionTimeoutMinutes, setSessionTimeoutMinutes] = useState(platformSettings.sessionTimeoutMinutes ?? 60);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [adminActionNotice, setAdminActionNotice] = useState<string | null>(null);
+  const [adminActionError, setAdminActionError] = useState<string | null>(null);
+  const [revokeTargetUser, setRevokeTargetUser] = useState<{ uid: string; label: string } | null>(null);
 
-  const isPlatformOwner = firebaseUser?.email === 'sandeepgarg6375494692@gmail.com';
+  useEffect(() => {
+    setOneAttempt(platformSettings.enforceOneAttempt);
+    setOptionE(platformSettings.enforceOptionE);
+    setNegDefault(platformSettings.enableNegativeMarkingDefault);
+    setPenaltyRatio(platformSettings.defaultNegativeMarkPenalty);
+    setSessionTimeoutMinutes(platformSettings.sessionTimeoutMinutes ?? 60);
+  }, [
+    platformSettings.enforceOneAttempt,
+    platformSettings.enforceOptionE,
+    platformSettings.enableNegativeMarkingDefault,
+    platformSettings.defaultNegativeMarkPenalty,
+    platformSettings.sessionTimeoutMinutes
+  ]);
+
+  const isPlatformOwner = isVerifiedRootOwner(firebaseUser);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const clampedTimeout = Math.min(180, Math.max(10, Number(sessionTimeoutMinutes) || 60));
+    setSessionTimeoutMinutes(clampedTimeout);
     updatePlatformSettings({
       enforceOneAttempt: oneAttempt,
       enforceOptionE: optionE,
       enableNegativeMarkingDefault: negDefault,
-      defaultNegativeMarkPenalty: Number(penaltyRatio)
+      defaultNegativeMarkPenalty: Number(penaltyRatio),
+      sessionTimeoutMinutes: clampedTimeout
     });
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
   };
 
   const handlePromote = async (uid: string) => {
+    setAdminActionError(null);
     try {
       await promoteUserToAdmin(uid);
       setAdminActionNotice(`Promoted user ${uid} to Administrator.`);
       setTimeout(() => setAdminActionNotice(null), 3000);
     } catch (err: any) {
-      alert(err.message || 'Failed to promote user.');
+      setAdminActionError(err?.message || 'Failed to promote user.');
     }
   };
 
-  const handleRevoke = async (uid: string) => {
-    if (!confirm('Are you sure you want to revoke Administrator privileges from this user?')) return;
+  const confirmRevoke = async () => {
+    if (!revokeTargetUser) return;
+    const { uid } = revokeTargetUser;
+    setRevokeTargetUser(null);
+    setAdminActionError(null);
     try {
       await revokeAdminRole(uid, 'student');
       setAdminActionNotice(`Revoked Admin privileges for user ${uid}.`);
       setTimeout(() => setAdminActionNotice(null), 3000);
     } catch (err: any) {
-      alert(err.message || 'Failed to revoke role.');
+      setAdminActionError(err?.message || 'Failed to revoke role.');
     }
   };
 
@@ -93,6 +114,13 @@ export const AdminSettingsView: React.FC = () => {
           {adminActionNotice && (
             <div className="p-3 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-semibold">
               {adminActionNotice}
+            </div>
+          )}
+
+          {adminActionError && (
+            <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{adminActionError}</span>
             </div>
           )}
 
@@ -141,7 +169,12 @@ export const AdminSettingsView: React.FC = () => {
                             <span className="text-[10px] text-slate-500">Permanent Root Owner</span>
                           ) : u.role === 'admin' ? (
                             <button
-                              onClick={() => handleRevoke(u.uid)}
+                              onClick={() =>
+                                setRevokeTargetUser({
+                                  uid: u.uid,
+                                  label: u.displayName || u.name || u.email || u.uid
+                                })
+                              }
                               className="px-3 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900 border border-rose-500/30 text-rose-300 text-[10px] font-bold transition cursor-pointer"
                             >
                               Revoke Admin
@@ -303,7 +336,7 @@ export const AdminSettingsView: React.FC = () => {
               <input
                 type="email"
                 disabled
-                value={firebaseUser?.email || "admin@sanskarquiz.edu"}
+                value={firebaseUser?.email || "Not configured"}
                 className="w-full px-3.5 py-2.5 bg-slate-950 border border-white/5 rounded-xl text-slate-400 font-medium"
               />
             </div>
@@ -327,6 +360,34 @@ export const AdminSettingsView: React.FC = () => {
           </button>
         </div>
       </form>
+
+      {/* Revoke Admin Confirmation Modal */}
+      {revokeTargetUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div className="glass-panel p-6 rounded-3xl border border-rose-500/30 max-w-md w-full space-y-4">
+            <h3 className="font-heading font-bold text-lg text-white">Revoke Admin Privileges?</h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Are you sure you want to revoke Administrator privileges from <strong>{revokeTargetUser.label}</strong> and restore them to student access?
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRevokeTargetUser(null)}
+                className="px-4 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmRevoke}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Confirm Revoke
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

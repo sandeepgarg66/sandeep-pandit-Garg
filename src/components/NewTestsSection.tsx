@@ -14,10 +14,24 @@ import {
   ChevronLeft,
   ChevronRight,
   BookOpen,
-  Sparkles
+  Sparkles,
+  RefreshCw,
+  AlertTriangle
 } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { Test, TestCategory } from '../types/quiz';
+import {
+  calculateTestTotalMarks,
+  DEFAULT_QUESTION_MARKS,
+  summarizeTestMarkingScheme
+} from '../lib/questionMarks';
+import {
+  getSafeTestDisplayMeta,
+  resolveAssessmentCatalogState,
+  sortPublishedTestsReadyFirst
+} from '../lib/studentMetrics';
+import { filterEligibleCandidatePublishedTests } from '../lib/testEligibility';
+import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../lib/demoMode';
 
 interface NewTestsSectionProps {
   limit?: number;
@@ -25,10 +39,30 @@ interface NewTestsSectionProps {
 }
 
 export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFilters = true }) => {
-  const { tests, startTestInstructions, hasAttempted, setActiveSection, getAttemptForTest } = useQuiz();
+  const {
+    tests,
+    demoModeAvailable,
+    isDemoMode,
+    setIsDemoMode,
+    demoTests,
+    startTestInstructions,
+    hasAttempted,
+    setActiveSection,
+    selectedTestCategory,
+    setSelectedTestCategory,
+    getAttemptForTest,
+    dataLoading,
+    dataError,
+    dataErrorType,
+    isCatalogFromCache,
+    retryLoadData,
+    openAuthModal,
+    firebaseUser
+  } = useQuiz();
 
   const [searchKeyword, setSearchKeyword] = useState<string>('');
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const selectedCategory = showFilters ? selectedTestCategory : 'All';
+  const setSelectedCategory = setSelectedTestCategory;
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [availabilityFilter, setAvailabilityFilter] = useState<'All' | 'Available' | 'Attempted'>('All');
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -44,46 +78,84 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
     'Subject-wise Test'
   ];
 
+  const eligibleLiveTests = useMemo(
+    () => filterEligibleCandidatePublishedTests(tests),
+    [tests]
+  );
+
+  const eligibleDemoTests = useMemo(
+    () => (isDemoMode ? filterEligibleCandidatePublishedTests(demoTests, { allowDemo: true }) : []),
+    [isDemoMode, demoTests]
+  );
+
+  const catalogTests = useMemo(
+    () => (isDemoMode ? [...eligibleDemoTests, ...eligibleLiveTests] : eligibleLiveTests),
+    [isDemoMode, eligibleDemoTests, eligibleLiveTests]
+  );
+
   const subjects = useMemo(() => {
     const set = new Set<string>();
-    tests.forEach((t) => set.add(t.subject));
+    catalogTests.forEach((t) => {
+      const cleanSub = typeof t.subject === 'string' ? t.subject.trim() : '';
+      if (cleanSub) set.add(cleanSub);
+    });
     return ['All', ...Array.from(set)];
-  }, [tests]);
+  }, [catalogTests]);
 
   const filteredTests = useMemo(() => {
-    return tests.filter((test) => {
-      // Must be published
-      if (test.status !== 'Published') return false;
+    const matched = catalogTests.filter((test) => {
+      const meta = getSafeTestDisplayMeta(test);
 
       // Category filter
-      if (selectedCategory !== 'All' && test.category !== selectedCategory) return false;
+      if (selectedCategory !== 'All' && meta.category !== selectedCategory) return false;
 
       // Subject filter
-      if (selectedSubject !== 'All' && test.subject !== selectedSubject) return false;
+      if (selectedSubject !== 'All' && meta.subject !== selectedSubject) return false;
 
       // Search keyword
+      const kw = searchKeyword.trim().toLowerCase();
       if (
-        searchKeyword.trim() &&
-        !test.title.toLowerCase().includes(searchKeyword.toLowerCase()) &&
-        !test.topic.toLowerCase().includes(searchKeyword.toLowerCase()) &&
-        !test.subject.toLowerCase().includes(searchKeyword.toLowerCase())
+        kw &&
+        !meta.title.toLowerCase().includes(kw) &&
+        !meta.topic.toLowerCase().includes(kw) &&
+        !meta.subject.toLowerCase().includes(kw)
       ) {
         return false;
       }
 
       // Availability filter
-      const attempted = hasAttempted(test.id);
+      const attempted = !isDemoTestRecord(test) && hasAttempted(test.id);
       if (availabilityFilter === 'Attempted' && !attempted) return false;
-      if (availabilityFilter === 'Available' && attempted) return false;
+      if (availabilityFilter === 'Available' && (attempted || !meta.hasQuestions)) return false;
 
       return true;
     });
-  }, [tests, selectedCategory, selectedSubject, searchKeyword, availabilityFilter, hasAttempted]);
+
+    return sortPublishedTestsReadyFirst(matched);
+  }, [catalogTests, selectedCategory, selectedSubject, searchKeyword, availabilityFilter, hasAttempted]);
 
   const totalPages = Math.max(1, Math.ceil(filteredTests.length / itemsPerPage));
   const effectivePage = Math.min(currentPage, totalPages);
   const startIndex = (effectivePage - 1) * itemsPerPage;
   const displayTests = filteredTests.slice(startIndex, startIndex + itemsPerPage);
+  const hasActiveFilters = Boolean(
+    searchKeyword.trim() ||
+      selectedCategory !== 'All' ||
+      selectedSubject !== 'All' ||
+      availabilityFilter !== 'All'
+  );
+  const catalogState = resolveAssessmentCatalogState({
+    dataLoading,
+    dataError,
+    dataErrorType,
+    rawLiveTestsCount: eligibleLiveTests.length,
+    readyLiveTestsCount: eligibleLiveTests.length,
+    displayedTestsCount: displayTests.length,
+    hasActiveFilters,
+    isDemoMode,
+    demoTestsCount: eligibleDemoTests.length,
+    isFromCache: isCatalogFromCache
+  });
 
   return (
     <section className="py-10 sm:py-14 bg-[#111827]/40 border-t border-white/5 w-full max-w-full overflow-hidden">
@@ -93,26 +165,113 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
           <div>
             <div className="text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-[#FF8C32]" />
-              <span>Live Examination Portal</span>
+              <span>
+                {isCatalogFromCache ? 'Offline Cached Snapshot' : 'Live Examination Portal'}
+              </span>
             </div>
             <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white">
               Available & Published Assessments
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              Official timed tests with authoritative 5-Option OMR rules & automated result generation.
+              Timed assessments with 5-Option OMR rules and automated score evaluation.
             </p>
           </div>
 
           {limit && (
             <button
-              onClick={() => setActiveSection('student-new-tests')}
-              className="px-3.5 sm:px-4 py-2 rounded-xl text-xs font-semibold glass-card text-slate-300 hover:text-white transition flex items-center gap-1.5 cursor-pointer shrink-0"
+              type="button"
+              onClick={() => {
+                setSelectedCategory('All');
+                setActiveSection('student-new-tests');
+              }}
+              className="px-3.5 sm:px-4 py-2 rounded-xl text-xs font-semibold glass-card text-slate-300 hover:text-white transition flex items-center gap-1.5 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
             >
-              <span>Explore All Assessments ({tests.length})</span>
+              <span>Explore All Assessments ({catalogState.summaryCountLabel})</span>
               <ArrowRight className="w-3.5 h-3.5 text-[#FF8C32]" />
             </button>
           )}
         </div>
+
+        {/* Offline Cached Data Banner */}
+        {isCatalogFromCache && (
+          <div
+            role="status"
+            aria-label="Offline Cached Snapshot Notice"
+            className="p-3.5 sm:p-4 rounded-2xl border border-amber-400/35 bg-amber-500/10 text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="space-y-0.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-extrabold text-[10px] uppercase tracking-wider">
+                  CACHED SNAPSHOT
+                </span>
+                <span className="font-semibold text-white">
+                  Showing your previously cached published assessments because live sync is currently unavailable.
+                </span>
+              </div>
+              <p className="text-[11px] text-amber-200/80">
+                New tests or updates made since your last connection will appear once live connection is restored.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={retryLoadData}
+              className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold text-xs transition inline-flex items-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-center"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Live Sync</span>
+            </button>
+          </div>
+        )}
+
+        {/* Local-dev-only DEMO MODE Banner */}
+        {demoModeAvailable && (
+          <div
+            role="region"
+            aria-label="Local Dev Demo Mode Notice"
+            className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              isDemoMode
+                ? 'bg-amber-500/10 border-amber-400/40 text-amber-100'
+                : 'bg-slate-900/80 border-white/10 text-slate-300'
+            }`}
+          >
+            <div className="space-y-0.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-extrabold text-[10px] uppercase tracking-wider">
+                  LOCAL DEMO
+                </span>
+                <span className="font-bold text-white">
+                  {isDemoMode
+                    ? DEMO_SCORE_NOTICE
+                    : 'Local Dev Demo Mode is OFF — viewing official live assessments only.'}
+                </span>
+              </div>
+              {isDemoMode && (
+                <p className="text-[11px] text-amber-200/80">
+                  Local-dev practice packs (6 categories, 5 MCQs each, 8 min). No Firestore, profile, or leaderboard records are modified.
+                </p>
+              )}
+              {isDemoMode && catalogState.liveStatus === 'error' && (
+                <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px] text-rose-200">
+                  <span>Live assessments are temporarily unavailable. Local Demo tests remain ready below.</span>
+                  <button
+                    type="button"
+                    onClick={retryLoadData}
+                    className="underline font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
+                  >
+                    Retry live catalog
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsDemoMode(prev => !prev)}
+              className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs transition cursor-pointer shrink-0 self-start sm:self-center"
+            >
+              {isDemoMode ? 'Disable Local Demo' : 'Enable Local Demo'}
+            </button>
+          </div>
+        )}
 
         {/* Search & Multi-Filter Controls */}
         {showFilters && (
@@ -136,6 +295,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
               {/* Subject Selector */}
               <div className="md:col-span-4 w-full">
                 <select
+                  aria-label="Filter tests by subject"
                   value={selectedSubject}
                   onChange={(e) => {
                     setSelectedSubject(e.target.value);
@@ -200,108 +360,246 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
           </div>
         )}
 
-        {/* Tests Cards Grid or Clean Empty State */}
-        {displayTests.length === 0 ? (
+        {/* Loading, Error, Empty, or Tests Cards Grid */}
+        {catalogState.status === 'loading' ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6 w-full" aria-label="Loading assessments">
+            {[1, 2, 3].map(idx => (
+              <div
+                key={idx}
+                className="glass-card rounded-2xl p-6 border border-white/10 space-y-4 animate-pulse"
+              >
+                <div className="h-4 w-24 rounded bg-white/10" />
+                <div className="h-6 w-3/4 rounded bg-white/10" />
+                <div className="h-12 w-full rounded bg-white/5" />
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="h-10 rounded bg-white/5" />
+                  <div className="h-10 rounded bg-white/5" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : catalogState.status === 'error' ? (
+          <div
+            role="alert"
+            className={`glass-panel p-8 sm:p-12 text-center rounded-3xl space-y-4 max-w-xl mx-auto w-full my-4 border ${
+              catalogState.errorKind === 'permission_or_auth'
+                ? 'border-amber-500/35 bg-amber-950/10'
+                : 'border-rose-500/30 bg-rose-950/10'
+            }`}
+          >
+            <div
+              className={`w-14 h-14 rounded-2xl flex items-center justify-center mx-auto border ${
+                catalogState.errorKind === 'permission_or_auth'
+                  ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                  : 'bg-rose-500/15 border-rose-500/30 text-rose-400'
+              }`}
+            >
+              {catalogState.errorKind === 'permission_or_auth' ? (
+                <ShieldAlert className="w-7 h-7" />
+              ) : (
+                <AlertTriangle className="w-7 h-7" />
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-heading font-bold text-base sm:text-lg text-white">
+                {catalogState.bilingualGuidance?.titleHi}
+                <span className="block text-sm text-slate-300 font-semibold mt-0.5">
+                  {catalogState.bilingualGuidance?.titleEn}
+                </span>
+              </h3>
+              <p className="text-xs text-slate-200/90 leading-relaxed max-w-md mx-auto">
+                {catalogState.bilingualGuidance?.detailHi}
+              </p>
+              <p className="text-[11px] text-slate-400 leading-relaxed max-w-md mx-auto">
+                {catalogState.bilingualGuidance?.detailEn}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              {catalogState.errorKind === 'permission_or_auth' && !firebaseUser && (
+                <button
+                  type="button"
+                  onClick={() => openAuthModal('login')}
+                  className="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs border border-white/15 transition cursor-pointer"
+                >
+                  साइन इन करें / Sign In
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={retryLoadData}
+                className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition inline-flex items-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>पुनः प्रयास करें / Retry Loading</span>
+              </button>
+            </div>
+          </div>
+        ) : catalogState.status === 'filtered_empty' || catalogState.status === 'empty' ? (
           <div className="glass-panel p-8 sm:p-12 text-center rounded-3xl border border-white/10 space-y-4 max-w-xl mx-auto w-full my-4">
             <div className="w-14 h-14 rounded-2xl bg-[#FF8C32]/10 border border-[#FF8C32]/20 text-[#FF8C32] flex items-center justify-center mx-auto shadow-inner">
               <BookOpen className="w-7 h-7 opacity-80" />
             </div>
             <div className="space-y-1.5">
               <h3 className="font-heading font-bold text-base sm:text-lg text-white">
-                No matching assessments found
+                {catalogState.bilingualGuidance?.titleHi}
+                <span className="block text-sm text-slate-300 font-semibold mt-0.5">
+                  {catalogState.bilingualGuidance?.titleEn}
+                </span>
               </h3>
-              <p className="text-xs text-slate-400 leading-relaxed max-w-sm mx-auto">
-                {searchKeyword || selectedCategory !== 'All' || selectedSubject !== 'All' || availabilityFilter !== 'All'
-                  ? 'No examinations matched your active filter selections. Try clearing your filters to view all scheduled tests.'
-                  : 'Official examinations and practice tests will be published here once authoring educators and administrators publish new assessments.'}
+              <p className="text-xs text-slate-300 leading-relaxed max-w-md mx-auto">
+                {catalogState.bilingualGuidance?.detailHi}
+              </p>
+              <p className="text-[11px] text-slate-400 leading-relaxed max-w-md mx-auto">
+                {catalogState.bilingualGuidance?.detailEn}
               </p>
             </div>
-            {(searchKeyword || selectedCategory !== 'All' || selectedSubject !== 'All' || availabilityFilter !== 'All') && (
-              <button
-                onClick={() => {
-                  setSearchKeyword('');
-                  setSelectedCategory('All');
-                  setSelectedSubject('All');
-                  setAvailabilityFilter('All');
-                }}
-                className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold transition cursor-pointer"
-              >
-                Reset All Filters
-              </button>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {catalogState.status === 'filtered_empty' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchKeyword('');
+                    setSelectedCategory('All');
+                    setSelectedSubject('All');
+                    setAvailabilityFilter('All');
+                  }}
+                  className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold transition cursor-pointer"
+                >
+                  सभी फ़िल्टर रीसेट करें / Reset All Filters
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={retryLoadData}
+                  className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold transition inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>रीफ़्रेश करें / Refresh Catalog</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6 w-full">
             {displayTests.map((test) => {
-              const attempted = hasAttempted(test.id);
-              const pastAttempt = getAttemptForTest(test.id);
+              const isDemo = isDemoTestRecord(test);
+              const attempted = !isDemo && hasAttempted(test.id);
+              const pastAttempt = !isDemo ? getAttemptForTest(test.id) : undefined;
+              const meta = getSafeTestDisplayMeta(test);
+              const { questionCount, hasQuestions } = meta;
+              const displayMaxMarks = hasQuestions
+                ? calculateTestTotalMarks(test.questions, test.maxMarks)
+                : 0;
+              const markingScheme = summarizeTestMarkingScheme(
+                test.questions,
+                test.marksPerCorrect || DEFAULT_QUESTION_MARKS
+              );
 
               return (
                 <div
                   key={test.id}
-                  className="glass-card rounded-2xl p-6 flex flex-col justify-between hover:border-[#FF8C32]/40 transition group relative overflow-hidden"
+                  className={`glass-card rounded-2xl p-6 flex flex-col justify-between transition group relative overflow-hidden ${
+                    isDemo
+                      ? 'border-amber-400/35 hover:border-amber-400/70'
+                      : 'hover:border-[#FF8C32]/40'
+                  }`}
                 >
                 {/* Status indicator bar */}
                 <div
                   className={`absolute top-0 left-0 right-0 h-1 ${
-                    attempted ? 'bg-emerald-500' : 'bg-gradient-to-r from-orange-500 to-[#FF8C32]'
+                    isDemo
+                      ? 'bg-gradient-to-r from-amber-400 to-[#FF8C32]'
+                      : attempted
+                      ? 'bg-emerald-500'
+                      : hasQuestions
+                      ? 'bg-gradient-to-r from-orange-500 to-[#FF8C32]'
+                      : 'bg-slate-600'
                   }`}
                 />
 
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#FF8C32] bg-[#FF8C32]/10 px-2.5 py-0.5 rounded-md border border-[#FF8C32]/20">
-                      {test.category}
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#FF8C32] bg-[#FF8C32]/10 px-2.5 py-0.5 rounded-md border border-[#FF8C32]/20">
+                        {meta.category}
+                      </span>
+                      {isDemo && (
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-950 bg-amber-400 px-2 py-0.5 rounded-md">
+                          DEMO
+                        </span>
+                      )}
+                    </div>
 
                     {attempted ? (
                       <span className="text-[11px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3" />
                         <span>Attempted</span>
                       </span>
+                    ) : !hasQuestions ? (
+                      <span className="text-[11px] font-bold text-amber-300 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20 font-mono">
+                        0 Questions • Pending
+                      </span>
                     ) : (
                       <span className="text-xs text-slate-400 font-mono">
-                        {test.questions.length} Questions
+                        {questionCount} {questionCount === 1 ? 'Question' : 'Questions'}
                       </span>
                     )}
                   </div>
 
                   <div>
                     <h3 className="font-heading text-lg font-bold text-white group-hover:text-[#FF8C32] transition line-clamp-2">
-                      {test.title}
+                      {meta.title}
                     </h3>
-                    <p className="text-xs text-slate-400 mt-1 line-clamp-2 leading-relaxed">
-                      {test.description}
-                    </p>
+                    {isDemo ? (
+                      <p className="text-[11px] text-amber-300 font-semibold mt-1">
+                        {DEMO_SCORE_NOTICE}
+                      </p>
+                    ) : (
+                      meta.description && (
+                        <p className="text-xs text-slate-400 mt-1 line-clamp-2 leading-relaxed">
+                          {meta.description}
+                        </p>
+                      )
+                    )}
                   </div>
 
                   {/* Metadata Specification Grid */}
                   <div className="grid grid-cols-2 gap-2 text-xs pt-1">
                     <div className="p-2 rounded-lg bg-white/5 border border-white/5 space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase block font-semibold">Subject</span>
-                      <span className="font-medium text-slate-200 truncate block" title={test.subject}>
-                        {test.subject}
+                      <span className="font-medium text-slate-200 truncate block" title={meta.subject}>
+                        {meta.subject}
                       </span>
                     </div>
 
                     <div className="p-2 rounded-lg bg-white/5 border border-white/5 space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase block font-semibold">Topic</span>
-                      <span className="font-medium text-slate-300 truncate block" title={test.topic}>
-                        {test.topic}
+                      <span className="font-medium text-slate-300 truncate block" title={meta.topic}>
+                        {meta.topic}
                       </span>
                     </div>
 
                     <div className="p-2 rounded-lg bg-white/5 border border-white/5 space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase block font-semibold">Duration</span>
                       <span className="font-mono font-medium text-slate-200 block">
-                        {test.durationMinutes} Minutes
+                        {meta.durationLabel}
                       </span>
                     </div>
 
                     <div className="p-2 rounded-lg bg-white/5 border border-white/5 space-y-0.5">
                       <span className="text-[10px] text-slate-400 uppercase block font-semibold">Max Marks</span>
                       <span className="font-mono font-medium text-[#FF8C32] block">
-                        {test.maxMarks} Marks (+{test.marksPerCorrect}/Q)
+                        {hasQuestions ? (
+                          <>
+                            {displayMaxMarks} Marks (
+                            {markingScheme.isUniform
+                              ? `+${markingScheme.minMark}/Q`
+                              : `+${markingScheme.minMark}–${markingScheme.maxMark}/Q`}
+                            )
+                          </>
+                        ) : (
+                          '0 Marks (Pending)'
+                        )}
                       </span>
                     </div>
 
@@ -310,11 +608,11 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                         <span className="text-[10px] text-slate-400 uppercase font-semibold">Negative Marking</span>
                         <span
                           className={`font-mono font-medium ${
-                            test.negativeMarkingEnabled ? 'text-rose-400' : 'text-emerald-400'
+                            meta.hasNegativePenalty ? 'text-rose-400' : 'text-emerald-400'
                           }`}
                         >
-                          {test.negativeMarkingEnabled
-                            ? `-${test.negativeMarks} per wrong`
+                          {meta.hasNegativePenalty
+                            ? `-${meta.negativeMarksAmount} per wrong`
                             : 'None (0 penalty)'}
                         </span>
                       </div>
@@ -326,36 +624,55 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                 </div>
 
                 {/* Footer Action Card Area */}
-                <div className="pt-4 mt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="text-[11px] text-slate-400 min-w-0">
-                    Faculty: <span className="text-slate-300 font-semibold truncate">{test.teacherName || test.createdBy}</span>
-                  </div>
-
-                  {attempted ? (
-                    <div className="flex items-center gap-2 shrink-0">
-                      <div className="text-right">
-                        <span className="text-[10px] text-slate-400 block">Your Score</span>
-                        <span className="text-xs font-mono font-bold text-emerald-400">
-                          {pastAttempt?.obtainedMarks} / {test.maxMarks}
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => setActiveSection('student-performance')}
-                        className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition flex items-center gap-1 cursor-pointer"
-                        title="Review Attempt Result"
-                      >
-                        <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
-                        <span>Scorecard</span>
-                      </button>
+                <div className="pt-4 mt-4 border-t border-white/10 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="text-[11px] text-slate-400 min-w-0 truncate max-w-[60%]">
+                      Faculty: <span className="text-slate-300 font-semibold">{meta.faculty}</span>
                     </div>
-                  ) : (
-                    <button
-                      onClick={() => startTestInstructions(test)}
-                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 text-slate-950 font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer w-full sm:w-auto"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-slate-950" />
-                      <span>Start Test</span>
-                    </button>
+
+                    {attempted ? (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="text-right">
+                          <span className="text-[10px] text-slate-400 block">Your Score</span>
+                          <span className="text-xs font-mono font-bold text-emerald-400">
+                            {pastAttempt?.obtainedMarks} / {pastAttempt?.maxMarks ?? displayMaxMarks}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setActiveSection('student-performance')}
+                          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                          title="Review Attempt Result"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
+                          <span>Scorecard</span>
+                        </button>
+                      </div>
+                    ) : !hasQuestions ? (
+                      <button
+                        type="button"
+                        disabled
+                        aria-disabled="true"
+                        title="This assessment is unavailable until questions are added."
+                        className="px-4 py-2 rounded-xl bg-slate-800/80 border border-white/10 text-slate-400 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-not-allowed w-full sm:w-auto"
+                      >
+                        <span>Unavailable</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => startTestInstructions(test)}
+                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 text-slate-950 font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer w-full sm:w-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-slate-950" />
+                        <span>{isDemo ? 'Start Demo' : 'Start Test'}</span>
+                      </button>
+                    )}
+                  </div>
+                  {!attempted && !hasQuestions && (
+                    <div className="text-[11px] text-amber-300/90 text-right">
+                      Unavailable until questions are added.
+                    </div>
                   )}
                 </div>
               </div>
@@ -374,9 +691,11 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
 
             <div className="flex items-center gap-1.5">
               <button
+                type="button"
+                aria-label="Previous page"
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                 disabled={effectivePage === 1}
-                className="p-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-300 transition"
+                className="p-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-300 transition cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
@@ -386,8 +705,10 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                 return (
                   <button
                     key={pageNum}
+                    type="button"
+                    aria-label={`Page ${pageNum}`}
                     onClick={() => setCurrentPage(pageNum)}
-                    className={`w-8 h-8 rounded-lg font-mono text-xs font-bold transition ${
+                    className={`w-8 h-8 rounded-lg font-mono text-xs font-bold transition cursor-pointer ${
                       effectivePage === pageNum
                         ? 'bg-[#FF8C32] text-slate-950 shadow-md'
                         : 'bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10'
@@ -399,9 +720,11 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
               })}
 
               <button
+                type="button"
+                aria-label="Next page"
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                 disabled={effectivePage === totalPages}
-                className="p-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-300 transition"
+                className="p-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-300 transition cursor-pointer"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>

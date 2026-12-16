@@ -99,6 +99,19 @@
         "lastLoginAt": {
           "type": "string",
           "description": "ISO timestamp of most recent sign-in"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last profile update"
+        },
+        "examTarget": {
+          "type": "string",
+          "description": "Candidate selected examination focus",
+          "maxLength": 120
+        },
+        "notificationsEnabled": {
+          "type": "boolean",
+          "description": "Candidate preference for test alerts"
         }
       },
       "required": ["id", "email", "displayName", "role"]
@@ -361,6 +374,23 @@
         "createdAt": {
           "type": "string",
           "description": "Creation timestamp"
+        },
+        "hasPrivateAnswerKeys": {
+          "type": "boolean",
+          "description": "Whether answer keys are isolated in private testAnswerKeys collection"
+        },
+        "questionStorage": {
+          "type": "string",
+          "description": "Where public candidate questions are stored (inline <= 50 questions, chunks for 51..200)",
+          "enum": ["inline", "chunks"]
+        },
+        "chunkCount": {
+          "type": "number",
+          "description": "Number of candidateChunks subcollection documents (0 when inline, 1..4 when chunked)"
+        },
+        "answerKeyMigratedAt": {
+          "type": "string",
+          "description": "ISO timestamp when legacy answer keys were migrated to testAnswerKeys"
         }
       },
       "required": ["id", "title", "category", "subject", "durationMinutes", "maxMarks", "status", "createdBy"]
@@ -712,10 +742,121 @@
         "category": {
           "type": "string",
           "description": "Audit entry category",
-          "enum": ["role_management", "account_status", "teacher_approval", "general"]
+          "enum": ["role_management", "account_status", "teacher_approval", "assessment", "system", "general"]
         }
       },
       "required": ["id", "actor", "action", "target", "status"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Non-PII candidate leaderboard standings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "avatar": { "type": "string", "maxLength": 500 },
+        "lifetimePoints": { "type": "number" },
+        "dailyPoints": { "type": "number" },
+        "weeklyPoints": { "type": "number" },
+        "lastDailyUpdatedAt": { "type": "string" },
+        "lastWeeklyUpdatedAt": { "type": "string" },
+        "testsAttempted": { "type": "number" },
+        "totalCorrect": { "type": "number" },
+        "totalAttemptedQuestions": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "studentId", "name", "lifetimePoints", "dailyPoints", "weeklyPoints", "testsAttempted", "updatedAt"]
+    },
+    "PYQSet": {
+      "title": "PYQSet",
+      "description": "Past year competitive examination question paper archive metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "examName": { "type": "string", "maxLength": 200 },
+        "year": { "type": "number" },
+        "subject": { "type": "string", "maxLength": 120 },
+        "totalQuestions": { "type": "number" },
+        "testId": { "type": "string", "maxLength": 128 },
+        "difficulty": { "type": "string", "enum": ["Moderate", "Hard", "Tough"] }
+      },
+      "required": ["id", "examName", "year", "subject", "totalQuestions", "difficulty"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Institutional exam rules and leaderboard cycle reset configuration",
+      "type": "object",
+      "properties": {
+        "enforceOneAttempt": { "type": "boolean" },
+        "enforceOptionE": { "type": "boolean" },
+        "enableNegativeMarkingDefault": { "type": "boolean" },
+        "defaultNegativeMarkPenalty": { "type": "number" },
+        "dailyChallengeTestId": { "type": "string", "maxLength": 128 },
+        "featuredTestIds": { "type": "array" },
+        "bannerAnnouncement": { "type": "string", "maxLength": 500 },
+        "isBannerActive": { "type": "boolean" },
+        "dailyResetAt": { "type": "string" },
+        "weeklyResetAt": { "type": "string" }
+      },
+      "required": ["enforceOneAttempt", "enforceOptionE", "enableNegativeMarkingDefault", "defaultNegativeMarkPenalty"]
+    },
+    "ContactMessage": {
+      "title": "ContactMessage",
+      "description": "User inquiries and technical support messages submitted via Contact Us page",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 254 },
+        "subject": { "type": "string", "maxLength": 180 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["New", "Reviewed", "Resolved"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "callerUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "fullName", "email", "subject", "message", "status", "createdAt"]
+    },
+    "TestAnswerKey": {
+      "title": "TestAnswerKey",
+      "description": "Private assessment answer keys and explanations accessible only to Admins, owning Approved Teachers, and server Admin SDK",
+      "type": "object",
+      "properties": {
+        "testId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "questionKeys": { "type": "object", "description": "Map of questionId -> { correctAnswer, explanation, marks }" },
+        "questionCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["testId", "createdBy", "questionKeys", "questionCount", "updatedAt"]
+    },
+    "CandidateQuestionChunk": {
+      "title": "CandidateQuestionChunk",
+      "description": "Publicly readable chunk (<= 50 sanitized candidate questions) for large assessments (51..200 questions)",
+      "type": "object",
+      "properties": {
+        "testId": { "type": "string", "maxLength": 128 },
+        "chunkIndex": { "type": "number" },
+        "questions": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["testId", "chunkIndex", "questions"]
+    },
+    "ExamSession": {
+      "title": "ExamSession",
+      "description": "Server-authoritative candidate exam session timers and single-submission lock",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "testId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "serverDeadlineMs": { "type": "number" },
+        "isSubmitted": { "type": "boolean" },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "attemptId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "testId", "studentId", "startedAt", "serverDeadlineMs", "isSubmitted"]
     }
   },
   "firestore": {
@@ -733,7 +874,19 @@
     },
     "/tests/{testId}": {
       "schema": "Test",
-      "description": "Competitive examination tests catalog"
+      "description": "Sanitized competitive examination tests catalog (<= 50 inline questions, or metadata pointing to candidateChunks)"
+    },
+    "/tests/{testId}/candidateChunks/{chunkId}": {
+      "schema": "CandidateQuestionChunk",
+      "description": "Sanitized candidate question chunks (<= 50 items per chunk, strictly zero answer keys or explanations)"
+    },
+    "/testAnswerKeys/{testId}": {
+      "schema": "TestAnswerKey",
+      "description": "Strictly private answer keys and explanations for official assessments"
+    },
+    "/examSessions/{sessionId}": {
+      "schema": "ExamSession",
+      "description": "Server-only active candidate exam session timers and submission locks"
     },
     "/questions/{questionId}": {
       "schema": "Question",
@@ -755,9 +908,25 @@
       "schema": "Subject",
       "description": "Curriculum subjects and topics hierarchy"
     },
+    "/leaderboardEntries/{entryId}": {
+      "schema": "LeaderboardEntry",
+      "description": "Non-PII public leaderboard standings"
+    },
+    "/pyqs/{pyqId}": {
+      "schema": "PYQSet",
+      "description": "Past year question archive metadata"
+    },
+    "/platformSettings/{settingId}": {
+      "schema": "PlatformSettings",
+      "description": "Global platform configuration and leaderboard reset windows"
+    },
     "/auditLogs/{logId}": {
       "schema": "AuditLog",
       "description": "Administrative traceable audit trail"
+    },
+    "/contactMessages/{messageId}": {
+      "schema": "ContactMessage",
+      "description": "User contact and support form submissions"
     }
   }
 }

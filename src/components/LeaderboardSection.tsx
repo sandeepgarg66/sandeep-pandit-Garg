@@ -1,10 +1,24 @@
 import React, { useState } from 'react';
-import { Trophy, Flame, Award, ChevronUp, ChevronDown, Minus, Crown } from 'lucide-react';
+import { Trophy, Flame, Award, ChevronUp, ChevronDown, Minus, Crown, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { LeaderboardEntry } from '../types/quiz';
+import {
+  PUBLIC_LEADERBOARD_UNAVAILABLE_MESSAGE,
+  sanitizeStudentFacingError
+} from '../lib/studentMetrics';
 
 export const LeaderboardSection: React.FC = () => {
-  const { dailyLeaderboard, weeklyLeaderboard, globalLeaderboard, setActiveSection, studentProfile } = useQuiz();
+  const {
+    dailyLeaderboard,
+    weeklyLeaderboard,
+    globalLeaderboard,
+    setActiveSection,
+    studentProfile,
+    dataLoading,
+    dataError,
+    dataErrorType,
+    retryLoadData
+  } = useQuiz();
   const [activeTab, setActiveTab] = useState<'daily' | 'weekly' | 'global'>('global');
 
   const currentList =
@@ -94,18 +108,50 @@ export const LeaderboardSection: React.FC = () => {
           </div>
         </div>
 
-        {/* Empty or Loaded Leaderboard Display */}
-        {currentList.length === 0 ? (
+        {/* Loading, Error, Empty, or Loaded Leaderboard Display */}
+        {dataLoading && currentList.length === 0 ? (
+          <div className="glass-card p-10 rounded-3xl border border-white/10 space-y-4 animate-pulse">
+            <div className="h-6 w-48 rounded bg-white/10" />
+            <div className="h-24 w-full rounded-2xl bg-white/5" />
+            <div className="h-24 w-full rounded-2xl bg-white/5" />
+          </div>
+        ) : dataError && currentList.length === 0 ? (
+          <div className="glass-card p-10 rounded-3xl border border-rose-500/30 bg-rose-950/10 text-center max-w-xl mx-auto my-6 space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-heading font-bold text-lg text-white">
+                {dataErrorType === 'permission_or_auth'
+                  ? 'अनुमति आवश्यक है / Sign-In Required'
+                  : 'लीडरबोर्ड अभी लोड नहीं हो सका / Unable to load leaderboard'}
+              </h3>
+              <p className="text-xs text-rose-200/80 leading-relaxed max-w-md mx-auto">
+                {dataErrorType === 'permission_or_auth'
+                  ? 'रैंकिंग देखने के लिए कृपया पुनः साइन इन करें। (Please sign in again to view rankings.)'
+                  : sanitizeStudentFacingError(dataError, PUBLIC_LEADERBOARD_UNAVAILABLE_MESSAGE)}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={retryLoadData}
+              className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition inline-flex items-center gap-2 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry / पुनः प्रयास करें</span>
+            </button>
+          </div>
+        ) : currentList.length === 0 ? (
           <div className="glass-card p-12 sm:p-16 rounded-3xl border border-white/10 text-center max-w-xl mx-auto my-6 space-y-4">
             <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto shadow-inner">
               <Trophy className="w-8 h-8 opacity-80" />
             </div>
             <div className="space-y-1.5">
               <h3 className="font-heading font-bold text-lg text-white">
-                No leaderboard data available yet
+                अभी कोई रैंकिंग डेटा उपलब्ध नहीं है / No leaderboard data available yet
               </h3>
               <p className="text-xs text-slate-400 leading-relaxed max-w-md mx-auto">
-                Rankings are calculated dynamically from genuine candidate test submissions. Once registered students attempt and submit published examinations, live standings will appear here.
+                रैंकिंग केवल सबमिट की गई आधिकारिक परीक्षाओं से बनती है। Rankings are calculated dynamically from genuine candidate test submissions.
               </p>
             </div>
           </div>
@@ -221,7 +267,7 @@ export const LeaderboardSection: React.FC = () => {
                               {entry.name}
                             </span>
                             <span className="text-[10px] text-slate-400 font-mono">
-                              ID: {entry.studentId}
+                              
                             </span>
                           </div>
                         </div>

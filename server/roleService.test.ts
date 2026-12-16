@@ -5,10 +5,11 @@ import {
   executeChangeRole,
   executeChangeStatus,
   executeDeleteUserAccount,
-  executeReviewTeacherRequest
+  executeReviewTeacherRequest,
+  resolveVerifiedEducator
 } from './roleService.ts';
 import type { RoleStoreAdapter, VerifiedCallerToken } from './firebaseAdmin.ts';
-import type { AdminAuditLog, NotificationAnnouncement, TeacherProfile, UserAccount } from '../types/quiz.ts';
+import type { AdminAuditLog, NotificationAnnouncement, TeacherProfile, UserAccount } from '../src/types/quiz.ts';
 
 function createInMemoryStore(initialUsers: UserAccount[], initialTeachers: TeacherProfile[] = []) {
   const users = new Map<string, UserAccount>(initialUsers.map(u => [u.uid, { ...u }]));
@@ -81,6 +82,7 @@ const studentCallerToken: VerifiedCallerToken = {
 };
 
 function makeSeedUsers(): UserAccount[] {
+  const now = '2026-01-01T00:00:00.000Z';
   return [
     {
       uid: 'admin-1',
@@ -90,7 +92,9 @@ function makeSeedUsers(): UserAccount[] {
       email: 'admin@example.com',
       role: 'admin',
       accountStatus: 'Active',
-      teacherApprovalStatus: 'Approved'
+      teacherApprovalStatus: 'Approved',
+      createdAt: now,
+      updatedAt: now
     },
     {
       uid: 'student-1',
@@ -103,7 +107,9 @@ function makeSeedUsers(): UserAccount[] {
       teacherApprovalStatus: 'Pending',
       requestedRole: 'teacher',
       qualification: 'M.Sc. Physics',
-      specialization: 'Science & Tech'
+      specialization: 'Science & Tech',
+      createdAt: now,
+      updatedAt: now
     },
     {
       uid: 'teacher-1',
@@ -113,7 +119,9 @@ function makeSeedUsers(): UserAccount[] {
       email: 'teacher1@example.com',
       role: 'teacher',
       accountStatus: 'Active',
-      teacherApprovalStatus: 'Approved'
+      teacherApprovalStatus: 'Approved',
+      createdAt: now,
+      updatedAt: now
     }
   ];
 }
@@ -227,4 +235,104 @@ test('executeDeleteUserAccount requires explicit confirmDelete and protects last
   assert.equal(delRes.success, true);
   assert.equal(users.has('student-1'), false);
   assert.equal(auditLogs[0].actionPerformed, 'Delete User Account');
+});
+
+test('executeReviewTeacherRequest revokes refresh tokens when revoking an active teacher and sets Rejected for pending assign_student', async () => {
+  const { store, users, teachers, claimsLog } = createInMemoryStore(makeSeedUsers());
+
+  // Existing approved teacher revoked to student -> must set Suspended profile + revokeTokens: true
+  const revokeRes = await executeReviewTeacherRequest({
+    callerToken: adminCallerToken,
+    store,
+    body: { targetUid: 'teacher-1', decision: 'assign_student', reason: 'Step down' }
+  });
+  assert.equal(revokeRes.newRole, 'student');
+  assert.equal(users.get('teacher-1')?.role, 'student');
+  assert.equal(teachers.get('teacher-1')?.status, 'Suspended');
+  assert.equal(claimsLog[0].revokeTokens, true);
+
+  // Pending student applicant assigned student instead -> Rejected profile (not Suspended)
+  const pendingRes = await executeReviewTeacherRequest({
+    callerToken: adminCallerToken,
+    store,
+    body: { targetUid: 'student-1', decision: 'assign_student' }
+  });
+  assert.equal(pendingRes.newRole, 'student');
+  assert.equal(teachers.get('student-1')?.status, 'Rejected');
+
+  // Non-string reason or targetUid returns 400 instead of TypeError 500
+  await assert.rejects(
+    () =>
+      executeChangeRole({
+        callerToken: adminCallerToken,
+        store,
+        body: { targetUid: 'student-1', actionId: 'make_teacher', reason: 123 as unknown as string }
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 400
+  );
+
+  // assign_admin requires explicit confirmAdminPrivilegeChange: true
+  await assert.rejects(
+    () =>
+      executeReviewTeacherRequest({
+        callerToken: adminCallerToken,
+        store,
+        body: { targetUid: 'student-1', decision: 'assign_admin', confirmAdminPrivilegeChange: false }
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 400
+  );
+});
+
+test('resolveVerifiedEducator fails closed on split-brain Suspended or Rejected status between users and teacherProfiles', async () => {
+  const users = makeSeedUsers();
+  const teacherToken: VerifiedCallerToken = {
+    uid: 'teacher-1',
+    email: 'teacher1@example.com',
+    emailVerified: true,
+    name: 'Teacher One',
+    claims: {}
+  };
+
+  // Case A: users.teacherApprovalStatus == 'Approved' BUT teacherProfiles.status == 'Suspended'
+  const storeA = createInMemoryStore(users, [
+    {
+      id: 'teacher-1',
+      name: 'Teacher One',
+      email: 'teacher1@example.com',
+      photoURL: '',
+      qualification: 'M.A.',
+      specialization: 'Polity',
+      status: 'Suspended',
+      testsCreated: 0,
+      joinedDate: '01/01/2026'
+    }
+  ]).store;
+
+  await assert.rejects(
+    () => resolveVerifiedEducator(teacherToken, storeA),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
+  );
+
+  // Case B: users.teacherApprovalStatus == 'Rejected' BUT teacherProfiles.status == 'Approved'
+  const rejectedUsers = makeSeedUsers().map(u =>
+    u.uid === 'teacher-1' ? { ...u, teacherApprovalStatus: 'Rejected' as const } : u
+  );
+  const storeB = createInMemoryStore(rejectedUsers, [
+    {
+      id: 'teacher-1',
+      name: 'Teacher One',
+      email: 'teacher1@example.com',
+      photoURL: '',
+      qualification: 'M.A.',
+      specialization: 'Polity',
+      status: 'Approved',
+      testsCreated: 0,
+      joinedDate: '01/01/2026'
+    }
+  ]).store;
+
+  await assert.rejects(
+    () => resolveVerifiedEducator(teacherToken, storeB),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
+  );
 });

@@ -1,17 +1,26 @@
 import React from 'react';
-import { TrendingUp, CheckCircle, XCircle, AlertCircle, Clock, Target, Award, ArrowUpRight } from 'lucide-react';
+import { TrendingUp, CheckCircle, XCircle, AlertCircle, Clock, Target, Award, ArrowUpRight, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import {
+  getStudentFacingTestTitle,
+  PUBLIC_RECORDS_UNAVAILABLE_MESSAGE,
+  sanitizeStudentFacingError
+} from '../../lib/studentMetrics';
 
 export const StudentPerformance: React.FC = () => {
-  const { studentProfile, completedAttempts } = useQuiz();
+  const { studentProfile, completedAttempts, tests, dataLoading, dataError, retryLoadData } = useQuiz();
 
-  const totalCorrect = completedAttempts.reduce((acc, a) => acc + a.correctCount, 0);
-  const totalWrong = completedAttempts.reduce((acc, a) => acc + a.wrongCount, 0);
-  const totalUnattempted = completedAttempts.reduce((acc, a) => acc + a.unansweredCount, 0);
+  const myAttempts = studentProfile.uid
+    ? completedAttempts.filter((a) => a.studentId === studentProfile.uid)
+    : completedAttempts;
+
+  const totalCorrect = myAttempts.reduce((acc, a) => acc + a.correctCount, 0);
+  const totalWrong = myAttempts.reduce((acc, a) => acc + a.wrongCount, 0);
+  const totalUnattempted = myAttempts.reduce((acc, a) => acc + a.unansweredCount, 0);
 
   // Dynamically compute subject breakdown from genuine completed attempts
   const subjectMap: Record<string, { subject: string; correct: number; total: number }> = {};
-  completedAttempts.forEach(att => {
+  myAttempts.forEach(att => {
     const s = att.subject || 'General Assessment';
     if (!subjectMap[s]) {
       subjectMap[s] = { subject: s, correct: 0, total: 0 };
@@ -50,9 +59,13 @@ export const StudentPerformance: React.FC = () => {
             <Target className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-3xl font-extrabold font-mono text-emerald-400 pt-1">
-            {studentProfile.averageAccuracy}%
+            {studentProfile.totalTestsAttempted > 0 ? `${studentProfile.averageAccuracy}%` : '—'}
           </div>
-          <div className="text-[10px] text-slate-400">Based on {studentProfile.totalQuestionsSolved} questions</div>
+          <div className="text-[10px] text-slate-400">
+            {studentProfile.totalQuestionsSolved > 0
+              ? `Based on ${studentProfile.totalQuestionsSolved} questions`
+              : 'Awaiting completed test'}
+          </div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
@@ -63,7 +76,7 @@ export const StudentPerformance: React.FC = () => {
           <div className="text-3xl font-extrabold font-mono text-white pt-1">
             {totalCorrect}
           </div>
-          <div className="text-[10px] text-emerald-400 font-semibold">+2 marks awarded each</div>
+          <div className="text-[10px] text-emerald-400 font-semibold">Per-question marks awarded</div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
@@ -137,9 +150,31 @@ export const StudentPerformance: React.FC = () => {
         </h3>
 
         <div className="glass-panel rounded-2xl border border-white/10 overflow-hidden">
-          {completedAttempts.length === 0 ? (
+          {dataLoading && myAttempts.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-400">
+              Loading your test history…
+            </div>
+          ) : dataError && myAttempts.length === 0 ? (
+            <div className="p-8 text-center text-xs text-rose-200 space-y-3">
+              <div className="flex items-center justify-center gap-2 font-semibold text-rose-300">
+                <AlertTriangle className="w-4 h-4" />
+                <span>Unable to load performance records</span>
+              </div>
+              <p className="text-rose-200/80 max-w-md mx-auto">
+                {sanitizeStudentFacingError(dataError, PUBLIC_RECORDS_UNAVAILABLE_MESSAGE)}
+              </p>
+              <button
+                type="button"
+                onClick={retryLoadData}
+                className="px-4 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+            </div>
+          ) : myAttempts.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-400 space-y-2">
-              <p>You haven't completed any assessments in this active session yet.</p>
+              <p>You haven't completed any official assessments yet.</p>
               <p className="text-[#FF8C32]">Go to New Tests to attempt your first official timed exam!</p>
             </div>
           ) : (
@@ -156,10 +191,14 @@ export const StudentPerformance: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5 font-medium">
-                  {completedAttempts.map((att) => (
+                  {myAttempts.map((att) => (
                     <tr key={att.id} className="hover:bg-white/5 transition">
                       <td className="px-5 py-3.5 font-bold text-white">
-                        {att.testTitle}
+                        {getStudentFacingTestTitle({
+                          title: att.testTitle,
+                          subject: att.subject,
+                          topic: tests.find((t) => t.id === att.testId)?.topic
+                        })}
                       </td>
                       <td className="px-5 py-3.5 text-slate-400">
                         {att.subject}

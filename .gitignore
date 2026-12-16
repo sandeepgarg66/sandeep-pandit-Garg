@@ -1,0 +1,32 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+dist-ssr/
+.vite/
+
+# Environment Variables & Secrets (Keep .env.example and public firebase-applet-config.json)
+.env
+.env.local
+.env.*.local
+!.env.example
+*service-account*.json
+*firebase-adminsdk*.json
+*.pem
+*.key
+
+# Firebase Emulators, Caches & Generated Debug Logs
+.firebase/
+emulator-data/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+database-debug.log*
+pubsub-debug.log*
+storage-debug.log*
+*.log
+
+# Local Tooling & Browser Verification Artifacts
+.playwright-cli/
+.aistudio/artifacts/computer_use/
+.DS_Store
+Thumbs.db

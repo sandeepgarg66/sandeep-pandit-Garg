@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Clock,
   AlertCircle,
@@ -18,6 +18,9 @@ import {
 import { useQuiz } from '../../context/QuizContext';
 import { QuestionState, StudentResponseKey } from '../../types/quiz';
 import { SubmitConfirmationModal } from './SubmitConfirmationModal';
+import { DEFAULT_QUESTION_MARKS, resolveQuestionMarks } from '../../lib/questionMarks';
+import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
+import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 
 export const ExaminationScreen: React.FC = () => {
   const {
@@ -30,15 +33,79 @@ export const ExaminationScreen: React.FC = () => {
     jumpToQuestion,
     studentProfile,
     toggleBookmark,
-    isBookmarked
+    isBookmarked,
+    platformSettings,
+    submitTest
   } = useQuiz();
 
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [isMobilePaletteOpen, setIsMobilePaletteOpen] = useState(false);
 
+  const lastActiveMsRef = useRef<number>(Date.now());
+  const hiddenSinceMsRef = useRef<number | null>(null);
+  const timeoutTriggeredRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (activeExam.status !== 'in_progress') {
+      timeoutTriggeredRef.current = false;
+      hiddenSinceMsRef.current = null;
+      return;
+    }
+
+    const configuredMinutes = Number(platformSettings.sessionTimeoutMinutes);
+    const timeoutMinutes = Number.isFinite(configuredMinutes)
+      ? Math.min(180, Math.max(10, configuredMinutes))
+      : 60;
+    const timeoutMs = timeoutMinutes * 60 * 1000;
+    lastActiveMsRef.current = Date.now();
+
+    const recordActivity = () => {
+      lastActiveMsRef.current = Date.now();
+    };
+
+    const checkTimeout = () => {
+      if (timeoutTriggeredRef.current) return;
+      const now = Date.now();
+      const hiddenExceeded =
+        hiddenSinceMsRef.current !== null && now - hiddenSinceMsRef.current >= timeoutMs;
+      const idleExceeded = now - lastActiveMsRef.current >= timeoutMs;
+      if (hiddenExceeded || idleExceeded) {
+        timeoutTriggeredRef.current = true;
+        submitTest();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (hiddenSinceMsRef.current === null) {
+          hiddenSinceMsRef.current = Date.now();
+        }
+      } else {
+        checkTimeout();
+        hiddenSinceMsRef.current = null;
+        lastActiveMsRef.current = Date.now();
+      }
+    };
+
+    window.addEventListener('pointerdown', recordActivity);
+    window.addEventListener('keydown', recordActivity);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const interval = setInterval(checkTimeout, 15000);
+
+    return () => {
+      window.removeEventListener('pointerdown', recordActivity);
+      window.removeEventListener('keydown', recordActivity);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      clearInterval(interval);
+    };
+  }, [activeExam.status, platformSettings.sessionTimeoutMinutes, submitTest]);
+
   if (!activeExam.test) return null;
   const test = activeExam.test;
+  const isDemo = isDemoTestRecord(test);
   const currentQ = test.questions[activeExam.currentQuestionIndex];
+  if (!currentQ) return null;
+  const currentQMarks = resolveQuestionMarks(currentQ.marks, DEFAULT_QUESTION_MARKS);
   const currentAnswer = activeExam.answers[currentQ.id];
   const isLastQuestion = activeExam.currentQuestionIndex === test.questions.length - 1;
   const isFirstQuestion = activeExam.currentQuestionIndex === 0;
@@ -90,7 +157,7 @@ export const ExaminationScreen: React.FC = () => {
             </div>
             <div className="min-w-0 flex-1">
               <h2 className="font-heading font-bold text-xs sm:text-base text-white truncate">
-                {test.title}
+                {getStudentFacingTestTitle(test)}
               </h2>
               <div className="text-[9px] sm:text-xs text-slate-400 flex items-center gap-1.5 truncate">
                 <span className="hidden sm:inline">Candidate: <strong className="text-slate-200">{studentProfile.name.split(' ')[0]}</strong></span>
@@ -125,6 +192,12 @@ export const ExaminationScreen: React.FC = () => {
             </button>
           </div>
         </div>
+        {isDemo && (
+          <div className="max-w-7xl mx-auto mt-2 rounded-lg border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 flex items-center justify-center gap-2 text-center">
+            <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>{DEMO_SCORE_NOTICE}</span>
+          </div>
+        )}
       </header>
 
       {/* Main Exam Viewport (Split Layout) */}
@@ -145,19 +218,21 @@ export const ExaminationScreen: React.FC = () => {
 
               <div className="flex items-center gap-3">
                 <span className="text-[11px] font-mono text-emerald-400 font-semibold">
-                  +{test.marksPerCorrect} / {test.negativeMarkingEnabled ? `-${test.negativeMarks}` : '0'} Marks
+                  +{currentQMarks} / {test.negativeMarkingEnabled ? `-${test.negativeMarks}` : '0'} Marks
                 </span>
-                <button
-                  onClick={() => toggleBookmark(currentQ)}
-                  className={`p-1.5 rounded-lg border transition ${
-                    isBookmarked(currentQ.id)
-                      ? 'border-[#FF8C32] text-[#FF8C32] bg-[#FF8C32]/10'
-                      : 'border-white/10 text-slate-400 hover:text-white'
-                  }`}
-                  title="Bookmark this question"
-                >
-                  <Bookmark className="w-4 h-4" />
-                </button>
+                {!isDemo && (
+                  <button
+                    onClick={() => toggleBookmark(currentQ)}
+                    className={`p-1.5 rounded-lg border transition ${
+                      isBookmarked(currentQ.id)
+                        ? 'border-[#FF8C32] text-[#FF8C32] bg-[#FF8C32]/10'
+                        : 'border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                    title="Bookmark this question"
+                  >
+                    <Bookmark className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             </div>
 

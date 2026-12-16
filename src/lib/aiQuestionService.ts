@@ -6,6 +6,7 @@ import {
   QuestionValidationFlags,
   StagedQuestionItem
 } from './questionParser';
+import { DEFAULT_QUESTION_MARKS, resolveQuestionMarks } from './questionMarks';
 
 export type { QuestionValidationFlags };
 export type StagedQuestion = StagedQuestionItem;
@@ -18,6 +19,7 @@ export interface AIGenerationParams {
   difficulty: 'Easy' | 'Medium' | 'Hard';
   language: 'English' | 'Hindi' | 'Both';
   instructionsOrSource?: string;
+  defaultMarks?: number;
 }
 
 export interface ParsedDocumentResult {
@@ -38,14 +40,16 @@ export function parseBulkTextToQuestions(
   defaultSubject: string = 'General Studies',
   defaultTopic: string = 'General Topic',
   defaultDifficulty: 'Easy' | 'Medium' | 'Hard' = 'Medium',
-  existingBankStatements: Iterable<string> = []
+  existingBankStatements: Iterable<string> = [],
+  defaultMarks: number = DEFAULT_QUESTION_MARKS
 ): StagedQuestion[] {
   const parsed = parseBulkTextToQuestionsPure(
     rawText,
     defaultSubject,
     defaultTopic,
     defaultDifficulty,
-    'bulk_paste'
+    'bulk_paste',
+    defaultMarks
   );
   return applyQuestionBankFlags(parsed, existingBankStatements);
 }
@@ -56,7 +60,8 @@ function mapRawItemToStaged(
   source: 'ai' | 'file',
   fallbackSubject: string,
   fallbackTopic: string,
-  fallbackDifficulty: 'Easy' | 'Medium' | 'Hard'
+  fallbackDifficulty: 'Easy' | 'Medium' | 'Hard',
+  fallbackMarks: number = DEFAULT_QUESTION_MARKS
 ): StagedQuestion {
   const opts = (q.options && typeof q.options === 'object' ? q.options : {}) as Record<string, unknown>;
   const options = {
@@ -93,7 +98,7 @@ function mapRawItemToStaged(
     subject: String(q.subject || fallbackSubject).trim(),
     topic: String(q.topic || fallbackTopic).trim(),
     difficulty,
-    marks: typeof q.marks === 'number' && q.marks > 0 ? q.marks : 2,
+    marks: resolveQuestionMarks(q.marks, fallbackMarks),
     selected: typeof q.selected === 'boolean' ? q.selected && !missingAnswer && !missingOption : !missingAnswer && !missingOption && !uncertainAnswer,
     source,
     validationFlags: {
@@ -105,6 +110,12 @@ function mapRawItemToStaged(
   };
 }
 
+export interface AIGenerationResult {
+  questions: StagedQuestion[];
+  warnings: string[];
+  rejectedOffTopicCount: number;
+}
+
 /**
  * Generates curriculum-grade MCQs strictly via the authenticated server-side Gemini endpoint.
  * Never falls back silently to hardcoded/mock templates.
@@ -112,7 +123,7 @@ function mapRawItemToStaged(
 export async function generateQuestionsWithAI(
   params: AIGenerationParams,
   existingBankStatements: Iterable<string> = []
-): Promise<StagedQuestion[]> {
+): Promise<AIGenerationResult> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error(
@@ -145,11 +156,16 @@ export async function generateQuestionsWithAI(
     );
   }
 
+  const fallbackMarks = resolveQuestionMarks(params.defaultMarks, DEFAULT_QUESTION_MARKS);
   const mapped = payload.questions.map((q: Record<string, unknown>, idx: number) =>
-    mapRawItemToStaged(q, idx, 'ai', params.subject, params.topic, params.difficulty)
+    mapRawItemToStaged(q, idx, 'ai', params.subject, params.topic, params.difficulty, fallbackMarks)
   );
 
-  return applyQuestionBankFlags(mapped, existingBankStatements);
+  return {
+    questions: applyQuestionBankFlags(mapped, existingBankStatements),
+    warnings: Array.isArray(payload?.warnings) ? payload.warnings.map(String) : [],
+    rejectedOffTopicCount: Number(payload?.rejectedOffTopicCount ?? 0)
+  };
 }
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -180,6 +196,7 @@ export async function parseDocumentFileOnServer(
     defaultSubject?: string;
     defaultTopic?: string;
     defaultDifficulty?: 'Easy' | 'Medium' | 'Hard';
+    defaultMarks?: number;
   } = {},
   existingBankStatements: Iterable<string> = []
 ): Promise<ParsedDocumentResult> {
@@ -212,10 +229,11 @@ export async function parseDocumentFileOnServer(
     body: JSON.stringify({
       fileName: file.name,
       mimeType: file.type,
-      fileDataBase64,
+      contentBase64: fileDataBase64,
       defaultSubject: defaults.defaultSubject || 'General Studies',
       defaultTopic: defaults.defaultTopic || file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Document',
-      defaultDifficulty: defaults.defaultDifficulty || 'Medium'
+      defaultDifficulty: defaults.defaultDifficulty || 'Medium',
+      defaultMarks: resolveQuestionMarks(defaults.defaultMarks, DEFAULT_QUESTION_MARKS)
     })
   });
 
@@ -228,6 +246,7 @@ export async function parseDocumentFileOnServer(
     );
   }
 
+  const fallbackMarks = resolveQuestionMarks(defaults.defaultMarks, DEFAULT_QUESTION_MARKS);
   const rawQuestions = Array.isArray(payload?.questions) ? payload.questions : [];
   const mapped = rawQuestions.map((q: Record<string, unknown>, idx: number) =>
     mapRawItemToStaged(
@@ -236,7 +255,8 @@ export async function parseDocumentFileOnServer(
       'file',
       defaults.defaultSubject || 'General Studies',
       defaults.defaultTopic || 'Uploaded Document',
-      defaults.defaultDifficulty || 'Medium'
+      defaults.defaultDifficulty || 'Medium',
+      fallbackMarks
     )
   );
 
@@ -244,6 +264,6 @@ export async function parseDocumentFileOnServer(
     questions: applyQuestionBankFlags(mapped, existingBankStatements),
     warnings: Array.isArray(payload?.warnings) ? payload.warnings.map(String) : [],
     fileType: String(payload?.fileType || ''),
-    totalExtracted: Number(payload?.totalExtracted || mapped.length)
+    totalExtracted: Number(payload?.totalExtracted ?? payload?.extractedCount ?? mapped.length)
   };
 }

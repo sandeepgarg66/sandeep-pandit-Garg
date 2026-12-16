@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Sliders,
   CheckCircle,
@@ -9,6 +9,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { filterEligibleCandidatePublishedTests } from '../../lib/testEligibility';
 
 export const HomepageManagementView: React.FC = () => {
   const { platformSettings, updatePlatformSettings, tests } = useQuiz();
@@ -18,7 +19,20 @@ export const HomepageManagementView: React.FC = () => {
   const [featuredIds, setFeaturedIds] = useState<string[]>(platformSettings.featuredTestIds);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
-  const publishedTests = tests.filter(t => t.status === 'Published');
+  useEffect(() => {
+    setTickerText(platformSettings.bannerAnnouncement);
+    setIsBannerActive(platformSettings.isBannerActive);
+    setDailyTestId(platformSettings.dailyChallengeTestId);
+    setFeaturedIds(platformSettings.featuredTestIds);
+  }, [
+    platformSettings.bannerAnnouncement,
+    platformSettings.isBannerActive,
+    platformSettings.dailyChallengeTestId,
+    platformSettings.featuredTestIds
+  ]);
+
+  const publishedTests = filterEligibleCandidatePublishedTests(tests);
+  const eligibleIds = new Set(publishedTests.map(t => t.id));
 
   const toggleFeaturedTest = (id: string) => {
     setFeaturedIds(prev =>
@@ -31,8 +45,8 @@ export const HomepageManagementView: React.FC = () => {
     updatePlatformSettings({
       bannerAnnouncement: tickerText,
       isBannerActive,
-      dailyChallengeTestId: dailyTestId,
-      featuredTestIds: featuredIds
+      dailyChallengeTestId: eligibleIds.has(dailyTestId) ? dailyTestId : '',
+      featuredTestIds: featuredIds.filter(id => eligibleIds.has(id))
     });
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
@@ -80,7 +94,7 @@ export const HomepageManagementView: React.FC = () => {
               value={tickerText}
               onChange={e => setTickerText(e.target.value)}
               className="w-full px-4 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
-              placeholder="e.g. 🔥 Grand All-India Mock Test Series is LIVE! Benchmarking with 5-option OMR standard."
+              placeholder="e.g. Weekly Polity & General Studies assessment schedule updated."
             />
           </div>
         </div>
@@ -103,6 +117,7 @@ export const HomepageManagementView: React.FC = () => {
               onChange={e => setDailyTestId(e.target.value)}
               className="w-full sm:w-96 px-4 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white focus:outline-none focus:border-[#FF8C32]"
             >
+              <option value="">-- Select a Published Test --</option>
               {publishedTests.map(t => (
                 <option key={t.id} value={t.id}>
                   {t.title} ({t.subject} - {t.questions.length} Qs)
@@ -121,36 +136,42 @@ export const HomepageManagementView: React.FC = () => {
             </h3>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            {publishedTests.map(test => {
-              const isSelected = featuredIds.includes(test.id);
-              return (
-                <div
-                  key={test.id}
-                  onClick={() => toggleFeaturedTest(test.id)}
-                  className={`p-4 rounded-2xl border transition cursor-pointer flex items-center justify-between ${
-                    isSelected
-                      ? 'bg-[#FF8C32]/10 border-[#FF8C32]/40 text-white'
-                      : 'bg-white/5 border-white/5 text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <div className="space-y-0.5">
-                    <div className="font-bold text-sm text-white">{test.title}</div>
-                    <div className="text-[11px] text-slate-400">
-                      {test.category} • {test.subject} • {test.maxMarks} Marks
+          {publishedTests.length === 0 ? (
+            <div className="p-6 rounded-2xl bg-white/5 border border-white/5 text-center text-xs text-slate-400">
+              No published tests available yet. Publish a test first to feature it on the homepage.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {publishedTests.map(test => {
+                const isSelected = featuredIds.includes(test.id);
+                return (
+                  <div
+                    key={test.id}
+                    onClick={() => toggleFeaturedTest(test.id)}
+                    className={`p-4 rounded-2xl border transition cursor-pointer flex items-center justify-between ${
+                      isSelected
+                        ? 'bg-[#FF8C32]/10 border-[#FF8C32]/40 text-white'
+                        : 'bg-white/5 border-white/5 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-bold text-sm text-white">{test.title}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {test.category} • {test.subject} • {test.maxMarks} Marks
+                      </div>
                     </div>
-                  </div>
 
-                  <input
-                    type="checkbox"
-                    checked={isSelected}
-                    onChange={() => {}} // handled by parent onClick
-                    className="w-4 h-4 accent-[#FF8C32] pointer-events-none"
-                  />
-                </div>
-              );
-            })}
-          </div>
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => {}} // handled by parent onClick
+                      className="w-4 h-4 accent-[#FF8C32] pointer-events-none"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Save Bar */}

@@ -10,13 +10,20 @@ import {
   Award,
   Zap,
   ShieldCheck,
-  Send
+  Send,
+  RefreshCw
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { Test } from '../../types/quiz';
+import {
+  calculateTestTotalMarks,
+  DEFAULT_QUESTION_MARKS,
+  formatMarksBadge
+} from '../../lib/questionMarks';
+import { evaluateEducatorTestHealth } from '../../lib/testEligibility';
 
 export const TestApprovalsView: React.FC = () => {
-  const { tests, approveTest, rejectTest } = useQuiz();
+  const { tests, approveTest, rejectTest, dataLoading, dataError, retryLoadData } = useQuiz();
   const [expandedTestId, setExpandedTestId] = useState<string | null>(null);
   const [rejectingTestId, setRejectingTestId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
@@ -67,7 +74,25 @@ export const TestApprovalsView: React.FC = () => {
       </div>
 
       {/* Pending Tests List */}
-      {pendingTests.length === 0 ? (
+      {dataLoading && tests.length === 0 ? (
+        <div className="glass-panel p-12 rounded-3xl border border-white/10 text-center text-xs text-slate-400">
+          Loading educator test submissions…
+        </div>
+      ) : dataError && tests.length === 0 ? (
+        <div className="glass-panel p-12 rounded-3xl border border-rose-500/30 bg-rose-950/10 text-center space-y-3">
+          <AlertTriangle className="w-10 h-10 text-rose-400 mx-auto" />
+          <h3 className="font-heading font-bold text-lg text-white">Unable to Load Test Queue</h3>
+          <p className="text-xs text-rose-200/80 max-w-md mx-auto">{dataError}</p>
+          <button
+            type="button"
+            onClick={retryLoadData}
+            className="px-4 py-2 rounded-xl bg-[#FF8C32] text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+        </div>
+      ) : pendingTests.length === 0 ? (
         <div className="glass-panel p-12 rounded-3xl border border-white/10 text-center space-y-3">
           <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto" />
           <h3 className="font-heading font-bold text-lg text-white">
@@ -82,6 +107,8 @@ export const TestApprovalsView: React.FC = () => {
           {pendingTests.map(test => {
             const isExpanded = expandedTestId === test.id;
             const isRejecting = rejectingTestId === test.id;
+            const health = evaluateEducatorTestHealth(test);
+            const hasEmptyQuestions = !Array.isArray(test.questions) || test.questions.length === 0;
 
             return (
               <div
@@ -91,11 +118,19 @@ export const TestApprovalsView: React.FC = () => {
                 {/* Test Summary Bar */}
                 <div className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900/50">
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[10px] font-bold uppercase text-amber-300 bg-amber-500/20 px-2 py-0.5 rounded">
                         {test.category}
                       </span>
                       <span className="text-xs text-slate-400 font-medium">{test.subject}</span>
+                      {health.code !== 'unpublished' && health.code !== 'ready' && (
+                        <span
+                          title={health.actionableHint}
+                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                        >
+                          {health.label}
+                        </span>
+                      )}
                     </div>
 
                     <h3 className="font-heading font-bold text-base text-white">
@@ -105,11 +140,11 @@ export const TestApprovalsView: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
                       <span>By: <strong className="text-slate-200">{test.teacherName || test.createdBy}</strong></span>
                       <span>•</span>
-                      <span>{test.questions.length} Questions</span>
+                      <span>{test.questions.length} {test.questions.length === 1 ? 'Question' : 'Questions'}</span>
                       <span>•</span>
                       <span>{test.durationMinutes} mins</span>
                       <span>•</span>
-                      <span>{test.maxMarks} Max Marks</span>
+                      <span>{calculateTestTotalMarks(test.questions, test.maxMarks || DEFAULT_QUESTION_MARKS)} Max Marks</span>
                       <span>•</span>
                       <span>{test.negativeMarkingEnabled ? `-${test.negativeMarks} Negative` : 'No Negative'}</span>
                     </div>
@@ -134,7 +169,9 @@ export const TestApprovalsView: React.FC = () => {
 
                     <button
                       onClick={() => approveTest(test.id)}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-lg transition flex items-center gap-1.5 cursor-pointer"
+                      disabled={hasEmptyQuestions}
+                      title={hasEmptyQuestions ? 'Cannot publish an assessment with 0 questions.' : 'Approve & Publish'}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg transition flex items-center gap-1.5 cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
                       <span>Approve & Publish</span>
@@ -196,7 +233,7 @@ export const TestApprovalsView: React.FC = () => {
                               {q.statement}
                             </div>
                             <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 text-[10px] font-mono shrink-0">
-                              {q.marks} Marks
+                              {formatMarksBadge(q.marks)}
                             </span>
                           </div>
 

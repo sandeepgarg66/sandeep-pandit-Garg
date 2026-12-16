@@ -1,4 +1,5 @@
 import React from 'react';
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 import { QuizProvider, useQuiz } from './context/QuizContext';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
@@ -9,27 +10,32 @@ import { SearchModal } from './components/SearchModal';
 import { Footer } from './components/Footer';
 
 // Student Panel Components
-import { StudentLayout } from './components/StudentPanel/StudentLayout';
-import { StudentDashboardHome } from './components/StudentPanel/StudentDashboardHome';
-import { StudentPractice } from './components/StudentPanel/StudentPractice';
-import { StudentPerformance } from './components/StudentPanel/StudentPerformance';
-import { StudentPreviousRank } from './components/StudentPanel/StudentPreviousRank';
-import { StudentBookmarks } from './components/StudentPanel/StudentBookmarks';
-import { StudentProfileSettings } from './components/StudentPanel/StudentProfileSettings';
+const StudentLayout = React.lazy(() => import('./components/StudentPanel/StudentLayout').then(({ StudentLayout }) => ({ default: StudentLayout }))); 
+const StudentDashboardHome = React.lazy(() => import('./components/StudentPanel/StudentDashboardHome').then(({ StudentDashboardHome }) => ({ default: StudentDashboardHome }))); 
+const StudentPractice = React.lazy(() => import('./components/StudentPanel/StudentPractice').then(({ StudentPractice }) => ({ default: StudentPractice }))); 
+const StudentPerformance = React.lazy(() => import('./components/StudentPanel/StudentPerformance').then(({ StudentPerformance }) => ({ default: StudentPerformance }))); 
+const StudentPreviousRank = React.lazy(() => import('./components/StudentPanel/StudentPreviousRank').then(({ StudentPreviousRank }) => ({ default: StudentPreviousRank }))); 
+const StudentBookmarks = React.lazy(() => import('./components/StudentPanel/StudentBookmarks').then(({ StudentBookmarks }) => ({ default: StudentBookmarks }))); 
+const StudentProfileSettings = React.lazy(() => import('./components/StudentPanel/StudentProfileSettings').then(({ StudentProfileSettings }) => ({ default: StudentProfileSettings }))); 
 
 // Exam Engine Components
-import { TestInstructions } from './components/ExamEngine/TestInstructions';
-import { ExaminationScreen } from './components/ExamEngine/ExaminationScreen';
-import { TestResultScreen } from './components/ExamEngine/TestResultScreen';
+const TestInstructions = React.lazy(() => import('./components/ExamEngine/TestInstructions').then(({ TestInstructions }) => ({ default: TestInstructions }))); 
+const ExaminationScreen = React.lazy(() => import('./components/ExamEngine/ExaminationScreen').then(({ ExaminationScreen }) => ({ default: ExaminationScreen }))); 
+const TestResultScreen = React.lazy(() => import('./components/ExamEngine/TestResultScreen').then(({ TestResultScreen }) => ({ default: TestResultScreen }))); 
 
 // Teacher & Admin Panels + Auth Guards
-import { TeacherDashboard } from './components/TeacherPanel/TeacherDashboard';
-import { AdminDashboard } from './components/AdminPanel/AdminDashboard';
+const TeacherDashboard = React.lazy(() => import('./components/TeacherPanel/TeacherDashboard').then(({ TeacherDashboard }) => ({ default: TeacherDashboard }))); 
+const AdminDashboard = React.lazy(() => import('./components/AdminPanel/AdminDashboard').then(({ AdminDashboard }) => ({ default: AdminDashboard }))); 
 import { AuthModal } from './components/Auth/AuthModal';
-import { TeacherPendingScreen } from './components/Auth/TeacherPendingScreen';
+const TeacherPendingScreen = React.lazy(() => import('./components/Auth/TeacherPendingScreen').then(({ TeacherPendingScreen }) => ({ default: TeacherPendingScreen }))); 
 import { RoleSelectionModal } from './components/Auth/RoleSelectionModal';
-import { AccessDeniedPage } from './components/Auth/AccessDeniedPage';
-import { SuspendedAccountScreen } from './components/Auth/SuspendedAccountScreen';
+const AccessDeniedPage = React.lazy(() => import('./components/Auth/AccessDeniedPage').then(({ AccessDeniedPage }) => ({ default: AccessDeniedPage }))); 
+const SuspendedAccountScreen = React.lazy(() => import('./components/Auth/SuspendedAccountScreen').then(({ SuspendedAccountScreen }) => ({ default: SuspendedAccountScreen }))); 
+const AboutUsPage = React.lazy(() => import('./components/Pages/AboutUsPage').then(({ AboutUsPage }) => ({ default: AboutUsPage }))); 
+const ContactUsPage = React.lazy(() => import('./components/Pages/ContactUsPage').then(({ ContactUsPage }) => ({ default: ContactUsPage }))); 
+const PrivacyPolicyPage = React.lazy(() => import('./components/Pages/PrivacyPolicyPage').then(({ PrivacyPolicyPage }) => ({ default: PrivacyPolicyPage }))); 
+const NotFoundPage = React.lazy(() => import('./components/Pages/NotFoundPage').then(({ NotFoundPage }) => ({ default: NotFoundPage }))); 
+import { applyPageSeo } from './lib/seo';
 
 const PROTECTED_PRIVATE_STUDENT_SECTIONS = new Set([
   'student-dashboard',
@@ -65,8 +71,14 @@ function MainAppContent() {
     verifiedRole,
     accountStatus,
     teacherStatus,
-    authLoading
+    authLoading,
+    actionBanner,
+    dismissActionBanner
   } = useQuiz();
+
+  React.useEffect(() => {
+    applyPageSeo(activeSection);
+  }, [activeSection]);
 
   const isSuspended = !!firebaseUser && accountStatus === 'Suspended';
 
@@ -240,6 +252,35 @@ function MainAppContent() {
     );
   }
 
+  // Public Informational Pages (About Us, Contact Us, Privacy Policy)
+  if (activeSection === 'about' || activeSection === 'contact' || activeSection === 'privacy-policy') {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#0B0F19]">
+        <Navbar />
+        <main className="flex-1">
+          {activeSection === 'about' && <AboutUsPage />}
+          {activeSection === 'contact' && <ContactUsPage />}
+          {activeSection === 'privacy-policy' && <PrivacyPolicyPage />}
+        </main>
+        <Footer />
+        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+      </div>
+    );
+  }
+
+  if (activeSection === 'not-found') {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#0B0F19]">
+        <Navbar />
+        <main className="flex-1">
+          <NotFoundPage />
+        </main>
+        <Footer />
+        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+      </div>
+    );
+  }
+
   // Standard Landing / Homepage
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F19]">
@@ -251,16 +292,52 @@ function MainAppContent() {
         <LeaderboardSection />
       </main>
       <Footer />
-      <SearchModal />
       <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
     </div>
   );
 }
 
+const GlobalActionBanner: React.FC = () => {
+  const { actionBanner, dismissActionBanner } = useQuiz();
+  if (!actionBanner) return null;
+
+  const styleMap = {
+    error: 'bg-rose-950/95 border-rose-500/50 text-rose-100',
+    warning: 'bg-amber-950/95 border-amber-500/50 text-amber-100',
+    info: 'bg-sky-950/95 border-sky-500/50 text-sky-100',
+    success: 'bg-emerald-950/95 border-emerald-500/50 text-emerald-100'
+  } as const;
+
+  return (
+    <div
+      role="alert"
+      className={`fixed bottom-4 right-4 z-[80] max-w-md w-[calc(100%-2rem)] p-4 rounded-2xl border shadow-2xl backdrop-blur-md flex items-start gap-3 ${styleMap[actionBanner.type]}`}
+    >
+      {actionBanner.type === 'success' ? (
+        <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400 mt-0.5" />
+      ) : actionBanner.type === 'info' ? (
+        <Info className="w-5 h-5 shrink-0 text-sky-400 mt-0.5" />
+      ) : (
+        <AlertCircle className="w-5 h-5 shrink-0 text-amber-400 mt-0.5" />
+      )}
+      <p className="text-xs leading-relaxed flex-1 font-medium">{actionBanner.message}</p>
+      <button
+        type="button"
+        onClick={dismissActionBanner}
+        className="p-1 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
+        aria-label="Dismiss notification"
+      >
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  );
+};
+
 export function App() {
   return (
     <QuizProvider>
-      <MainAppContent />
+      <React.Suspense fallback={<div role="status">Loading page…</div>}><MainAppContent /></React.Suspense>
+      <GlobalActionBanner />
       <SearchModal />
       <RoleSelectionModal />
     </QuizProvider>

@@ -9,3 +9,7 @@
   <a href="https://aistudio.google.com/apps">Start building</a>
 
 </div>
+
+## Gemini question generation
+
+Server-side AI question generation is disabled by default. It returns a bilingual 503 response until GEMINI_QUESTION_GENERATION_ENABLED=true is explicitly configured in the server environment. Keep it disabled until the project owner confirms that the intended audience is eligible under the current provider terms. Manual question entry and file import remain available.

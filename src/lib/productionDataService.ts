@@ -3,12 +3,18 @@ import {
   doc,
   getDoc,
   getDocs,
+  getDocsFromCache,
+  getDocsFromServer,
   query,
   where,
   orderBy,
   limit
 } from 'firebase/firestore';
 import { db } from './firebase';
+import {
+  fetchQueryWithCacheFallbackWithMeta,
+  isFirestorePermissionOrAuthError
+} from './firestoreResilience';
 import {
   Test,
   Question,
@@ -22,14 +28,141 @@ import {
   UserAccount,
   SubjectItem,
   PYQSet,
-  PlatformSettings
+  PlatformSettings,
+  TestAnswerKeyDoc
 } from '../types/quiz';
 import { AdminStudentItem } from '../context/QuizContext';
+import {
+  DEFAULT_QUESTION_MARKS,
+  resolveQuestionMarks,
+  calculateTestTotalMarks,
+  summarizeTestMarkingScheme
+} from './questionMarks';
+import {
+  aggregateStudentMetrics,
+  type RankStandingEntry,
+  type StudentProfileDoc
+} from './studentMetrics';
+import {
+  assembleQuestionsFromChunks,
+  sanitizeQuestionsForCandidatePure
+} from './testAnswerKeys';
+import { filterEligibleCandidatePublishedTests } from './testEligibility';
+
+export function normalizeQuestionRecord(q: Question): Question {
+  return {
+    ...q,
+    marks: resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS)
+  };
+}
+
+export function normalizeTestRecord(
+  t: Test,
+  options?: { preserveStoredTotals?: boolean }
+): Test {
+  const normalizedQuestions = Array.isArray(t.questions)
+    ? t.questions.map(q => normalizeQuestionRecord(q))
+    : [];
+  const preserveStoredTotals = options?.preserveStoredTotals === true;
+  const hasStoredTotalQuestions =
+    typeof t.totalQuestions === 'number' && Number.isFinite(t.totalQuestions);
+  const totalQuestions =
+    preserveStoredTotals && hasStoredTotalQuestions
+      ? t.totalQuestions
+      : normalizedQuestions.length > 0
+      ? normalizedQuestions.length
+      : Number(t.totalQuestions) || 0;
+  const hasStoredMaxMarks = typeof t.maxMarks === 'number' && Number.isFinite(t.maxMarks);
+  const maxMarks =
+    preserveStoredTotals && hasStoredMaxMarks
+      ? t.maxMarks
+      : normalizedQuestions.length > 0
+      ? calculateTestTotalMarks(normalizedQuestions)
+      : Number(t.maxMarks) > 0
+      ? Number(t.maxMarks)
+      : totalQuestions * resolveQuestionMarks(t.marksPerCorrect, DEFAULT_QUESTION_MARKS);
+  const scheme = summarizeTestMarkingScheme(
+    normalizedQuestions,
+    resolveQuestionMarks(t.marksPerCorrect, DEFAULT_QUESTION_MARKS)
+  );
+
+  return {
+    ...t,
+    questions: normalizedQuestions,
+    totalQuestions,
+    maxMarks,
+    marksPerCorrect:
+      normalizedQuestions.length > 0
+        ? scheme.minMark
+        : resolveQuestionMarks(t.marksPerCorrect, DEFAULT_QUESTION_MARKS)
+  };
+}
+
+export async function fetchTestCandidateChunks(
+  testId: string,
+  options?: { allowCacheFallback?: boolean }
+): Promise<Question[]> {
+  if (!testId) return [];
+  const q = query(
+    collection(db, 'tests', testId, 'candidateChunks'),
+    orderBy('chunkIndex', 'asc'),
+    limit(10)
+  );
+  const snap = options?.allowCacheFallback
+    ? (
+        await fetchQueryWithCacheFallbackWithMeta(
+          () => getDocsFromServer(q),
+          () => getDocsFromCache(q)
+        )
+      ).snapshot
+    : await getDocsFromServer(q);
+  const chunks = snap.docs.map(d => d.data() as { chunkIndex?: number; questions?: Question[] });
+  return assembleQuestionsFromChunks<Question>([], chunks).map(normalizeQuestionRecord);
+}
+
+async function hydrateChunkedTests(
+  rawTests: Test[],
+  options?: { allowCacheFallback?: boolean; sanitizePublic?: boolean; preserveStoredTotals?: boolean }
+): Promise<Test[]> {
+  return Promise.all(
+    rawTests.map(async t => {
+      const existingQuestions = Array.isArray(t.questions) ? t.questions : [];
+      const needsChunks =
+        t.questionStorage === 'chunks' ||
+        (existingQuestions.length === 0 && Number(t.totalQuestions) > 0 && t.hasPrivateAnswerKeys === true);
+      let effectiveQuestions = existingQuestions;
+      if (needsChunks) {
+        try {
+          effectiveQuestions = await fetchTestCandidateChunks(t.id, {
+            allowCacheFallback: Boolean(options?.allowCacheFallback)
+          });
+        } catch (err) {
+          if (isFirestorePermissionOrAuthError(err)) {
+            throw err;
+          }
+          effectiveQuestions = existingQuestions;
+        }
+      }
+      const safeQuestions = options?.sanitizePublic
+        ? (sanitizeQuestionsForCandidatePure(effectiveQuestions) as unknown as Question[])
+        : effectiveQuestions;
+      return normalizeTestRecord(
+        {
+          ...t,
+          questions: safeQuestions
+        },
+        { preserveStoredTotals: options?.preserveStoredTotals }
+      );
+    })
+  );
+}
 
 /**
  * PRODUCTION FIRESTORE DATA SERVICE
  * Single source of truth for all production collections:
  * - tests
+ * - tests/{testId}/candidateChunks
+ * - testAnswerKeys
  * - questions
  * - testAttempts
  * - users
@@ -44,13 +177,56 @@ import { AdminStudentItem } from '../context/QuizContext';
  * - bookmarks
  */
 
-export async function fetchPublishedTests(): Promise<Test[]> {
-  const q = query(collection(db, 'tests'), where('status', '==', 'Published'));
-  const snap = await getDocs(q);
-  const tests: Test[] = [];
+export async function fetchPublishedTestsWithMeta(): Promise<{ tests: Test[]; fromCache: boolean }> {
+  const q = query(
+    collection(db, 'tests'),
+    where('status', '==', 'Published'),
+    where('hasPrivateAnswerKeys', '==', true)
+  );
+  const { snapshot: snap, fromCache } = await fetchQueryWithCacheFallbackWithMeta(
+    () => getDocsFromServer(q),
+    () => getDocsFromCache(q)
+  );
+  const rawRecords: Test[] = [];
   snap.forEach(d => {
-    tests.push({ id: d.id, ...d.data() } as Test);
+    rawRecords.push({ id: d.id, ...d.data() } as Test);
   });
+
+  // Hydrate chunked questions cleanly BEFORE strict eligibility validation so stored
+  // count/marks mismatches and 0-question records are caught accurately instead of masked.
+  const assembledRaw = await Promise.all(
+    rawRecords.map(async raw => {
+      const inlineQuestions = Array.isArray(raw.questions) ? raw.questions : [];
+      const needsChunks =
+        raw.questionStorage === 'chunks' ||
+        (inlineQuestions.length === 0 && Number(raw.totalQuestions) > 0 && raw.hasPrivateAnswerKeys === true);
+      if (!needsChunks) {
+        return raw;
+      }
+      try {
+        const chunkQuestions = await fetchTestCandidateChunks(raw.id, { allowCacheFallback: fromCache });
+        return { ...raw, questions: chunkQuestions };
+      } catch (err) {
+        if (isFirestorePermissionOrAuthError(err)) {
+          throw err;
+        }
+        return { ...raw, questions: [] };
+      }
+    })
+  );
+
+  const eligibleRaw = filterEligibleCandidatePublishedTests(assembledRaw);
+  const sanitizedEligible = eligibleRaw.map(t =>
+    normalizeTestRecord({
+      ...t,
+      questions: sanitizeQuestionsForCandidatePure(t.questions || []) as unknown as Question[]
+    })
+  );
+  return { tests: sanitizedEligible, fromCache };
+}
+
+export async function fetchPublishedTests(): Promise<Test[]> {
+  const { tests } = await fetchPublishedTestsWithMeta();
   return tests;
 }
 
@@ -60,9 +236,11 @@ export async function fetchTeacherTests(uid: string): Promise<Test[]> {
   const snap = await getDocs(q);
   const tests: Test[] = [];
   snap.forEach(d => {
-    tests.push({ id: d.id, ...d.data() } as Test);
+    tests.push(
+      normalizeTestRecord({ id: d.id, ...d.data() } as Test, { preserveStoredTotals: true })
+    );
   });
-  return tests;
+  return hydrateChunkedTests(tests, { preserveStoredTotals: true });
 }
 
 export async function fetchRealTests(): Promise<Test[]> {
@@ -70,9 +248,31 @@ export async function fetchRealTests(): Promise<Test[]> {
   const snap = await getDocs(q);
   const tests: Test[] = [];
   snap.forEach(d => {
-    tests.push({ id: d.id, ...d.data() } as Test);
+    tests.push(
+      normalizeTestRecord({ id: d.id, ...d.data() } as Test, { preserveStoredTotals: true })
+    );
   });
-  return tests;
+  return hydrateChunkedTests(tests, { preserveStoredTotals: true });
+}
+
+export async function fetchTeacherTestAnswerKeys(uid: string): Promise<TestAnswerKeyDoc[]> {
+  if (!uid) return [];
+  const q = query(collection(db, 'testAnswerKeys'), where('createdBy', '==', uid));
+  const snap = await getDocs(q);
+  const keyDocs: TestAnswerKeyDoc[] = [];
+  snap.forEach(d => {
+    keyDocs.push({ testId: d.id, ...d.data() } as TestAnswerKeyDoc);
+  });
+  return keyDocs;
+}
+
+export async function fetchAllTestAnswerKeys(): Promise<TestAnswerKeyDoc[]> {
+  const snap = await getDocs(collection(db, 'testAnswerKeys'));
+  const keyDocs: TestAnswerKeyDoc[] = [];
+  snap.forEach(d => {
+    keyDocs.push({ testId: d.id, ...d.data() } as TestAnswerKeyDoc);
+  });
+  return keyDocs;
 }
 
 export async function fetchTeacherQuestions(uid: string): Promise<Question[]> {
@@ -81,7 +281,7 @@ export async function fetchTeacherQuestions(uid: string): Promise<Question[]> {
   const snap = await getDocs(q);
   const questions: Question[] = [];
   snap.forEach(d => {
-    questions.push({ id: d.id, ...d.data() } as Question);
+    questions.push(normalizeQuestionRecord({ id: d.id, ...d.data() } as Question));
   });
   return questions;
 }
@@ -91,7 +291,7 @@ export async function fetchRealQuestions(): Promise<Question[]> {
   const snap = await getDocs(q);
   const questions: Question[] = [];
   snap.forEach(d => {
-    questions.push({ id: d.id, ...d.data() } as Question);
+    questions.push(normalizeQuestionRecord({ id: d.id, ...d.data() } as Question));
   });
   return questions;
 }
@@ -106,25 +306,64 @@ export async function fetchRealTeachers(): Promise<TeacherProfile[]> {
   return teachers;
 }
 
-export async function fetchRealStudents(): Promise<AdminStudentItem[]> {
-  const q = query(collection(db, 'users'), where('role', '==', 'student'));
-  const snap = await getDocs(q);
-  const students: AdminStudentItem[] = [];
+export async function fetchStudentProfileDoc(uid: string): Promise<StudentProfileDoc | null> {
+  if (!uid) return null;
+  const snap = await getDoc(doc(db, 'studentProfiles', uid));
+  if (!snap.exists()) return null;
+  return snap.data() as StudentProfileDoc;
+}
 
-  snap.forEach(d => {
+export async function fetchRealStudents(options?: {
+  attempts?: TestAttempt[];
+  rankByStudentId?: Record<string, RankStandingEntry>;
+  leaderboardDocs?: LeaderboardEntryDoc[];
+}): Promise<AdminStudentItem[]> {
+  const usersQuery = query(collection(db, 'users'), where('role', '==', 'student'));
+  const [usersSnap, profilesSnap] = await Promise.all([
+    getDocs(usersQuery),
+    getDocs(collection(db, 'studentProfiles')).catch(() => null)
+  ]);
+
+  const studentUsers: Array<
+    Pick<UserAccount, 'uid' | 'name' | 'displayName' | 'email' | 'accountStatus'> & { status?: string }
+  > = [];
+
+  usersSnap.forEach(d => {
     const u = d.data();
-    students.push({
-      id: d.id,
+    studentUsers.push({
+      uid: d.id,
       name: u.displayName || u.name || 'Candidate',
+      displayName: u.displayName || u.name || 'Candidate',
       email: u.email || '',
-      attempts: 0,
-      points: 0,
-      rank: 0,
-      status: u.accountStatus === 'Suspended' || u.status === 'Suspended' ? 'Suspended' : 'Active'
+      accountStatus: u.accountStatus === 'Suspended' ? 'Suspended' : 'Active',
+      status: typeof u.status === 'string' ? u.status : undefined
     });
   });
 
-  return students;
+  const studentProfiles: Record<string, StudentProfileDoc> = {};
+  if (profilesSnap) {
+    profilesSnap.forEach(d => {
+      studentProfiles[d.id] = d.data() as StudentProfileDoc;
+    });
+  }
+
+  const leaderboardPointsByStudentId: Record<string, { lifetimePoints: number; testsAttempted: number }> = {};
+  (options?.leaderboardDocs || []).forEach(lb => {
+    const sid = lb.studentId || lb.id;
+    if (!sid) return;
+    leaderboardPointsByStudentId[sid] = {
+      lifetimePoints: Number(lb.lifetimePoints) || 0,
+      testsAttempted: Number(lb.testsAttempted) || 0
+    };
+  });
+
+  return aggregateStudentMetrics({
+    studentUsers,
+    studentProfiles,
+    attempts: options?.attempts || [],
+    rankByStudentId: options?.rankByStudentId || {},
+    leaderboardPointsByStudentId
+  });
 }
 
 export async function fetchAllTestAttempts(): Promise<TestAttempt[]> {
@@ -234,13 +473,15 @@ export function computeLeaderboardsFromDocs(
 } {
   const ONE_DAY_MS = 24 * 60 * 60 * 1000;
   const ONE_WEEK_MS = 7 * ONE_DAY_MS;
+  const parsedDailyReset = settings?.dailyResetAt ? Date.parse(settings.dailyResetAt) : 0;
+  const parsedWeeklyReset = settings?.weeklyResetAt ? Date.parse(settings.weeklyResetAt) : 0;
   const dailyCutoff = Math.max(
     nowMs - ONE_DAY_MS,
-    settings?.dailyResetAt ? new Date(settings.dailyResetAt).getTime() : 0
+    Number.isFinite(parsedDailyReset) ? parsedDailyReset : 0
   );
   const weeklyCutoff = Math.max(
     nowMs - ONE_WEEK_MS,
-    settings?.weeklyResetAt ? new Date(settings.weeklyResetAt).getTime() : 0
+    Number.isFinite(parsedWeeklyReset) ? parsedWeeklyReset : 0
   );
 
   const normalized = docs.map(d => {
@@ -248,12 +489,10 @@ export function computeLeaderboardsFromDocs(
       d.totalAttemptedQuestions > 0
         ? Math.round((d.totalCorrect / d.totalAttemptedQuestions) * 1000) / 10
         : 0;
-    const dailyValid =
-      typeof d.lastDailyUpdatedAt === 'string' &&
-      new Date(d.lastDailyUpdatedAt).getTime() >= dailyCutoff;
-    const weeklyValid =
-      typeof d.lastWeeklyUpdatedAt === 'string' &&
-      new Date(d.lastWeeklyUpdatedAt).getTime() >= weeklyCutoff;
+    const dailyUpdatedMs = typeof d.lastDailyUpdatedAt === 'string' ? Date.parse(d.lastDailyUpdatedAt) : NaN;
+    const weeklyUpdatedMs = typeof d.lastWeeklyUpdatedAt === 'string' ? Date.parse(d.lastWeeklyUpdatedAt) : NaN;
+    const dailyValid = Number.isFinite(dailyUpdatedMs) && dailyUpdatedMs >= dailyCutoff;
+    const weeklyValid = Number.isFinite(weeklyUpdatedMs) && weeklyUpdatedMs >= weeklyCutoff;
 
     return {
       studentId: d.studentId || d.id,
@@ -330,13 +569,15 @@ export function computeRealLeaderboards(
   const now = Date.now();
   const ONE_DAY_MS = 24 * 60 * 60 * 1000;
   const ONE_WEEK_MS = 7 * ONE_DAY_MS;
+  const parsedDailyReset = settings?.dailyResetAt ? Date.parse(settings.dailyResetAt) : 0;
+  const parsedWeeklyReset = settings?.weeklyResetAt ? Date.parse(settings.weeklyResetAt) : 0;
   const dailyStart = Math.max(
     now - ONE_DAY_MS,
-    settings?.dailyResetAt ? new Date(settings.dailyResetAt).getTime() : 0
+    Number.isFinite(parsedDailyReset) ? parsedDailyReset : 0
   );
   const weeklyStart = Math.max(
     now - ONE_WEEK_MS,
-    settings?.weeklyResetAt ? new Date(settings.weeklyResetAt).getTime() : 0
+    Number.isFinite(parsedWeeklyReset) ? parsedWeeklyReset : 0
   );
 
   const validAttempts = attempts.filter(

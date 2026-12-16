@@ -28,53 +28,292 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isOwnerEmailToken() {
+      return request.auth.token.get('email', '') == "sandeepgarg6375494692@gmail.com" &&
+        request.auth.token.get('email_verified', false) == true;
+    }
+
     function isOwnerEmail() {
-      return isSignedIn() &&
-        request.auth.token.email == "sandeepgarg6375494692@gmail.com" &&
-        request.auth.token.email_verified == true;
+      return isSignedIn() && isOwnerEmailToken();
+    }
+
+    function isUserDocActive(uid) {
+      let uDoc = get(/databases/$(database)/documents/users/$(uid));
+      return uDoc == null || uDoc.data.get('accountStatus', 'Active') != 'Suspended';
     }
 
     function isCallerActive() {
-      return isOwnerEmail() || (
-        isSignedIn() && (
-          !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
-          !('accountStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus != 'Suspended'
-        )
+      return isSignedIn() && (isOwnerEmailToken() || isUserDocActive(request.auth.uid));
+    }
+
+    function hasTokenAdminClaim() {
+      return request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('role', '') == 'admin';
+    }
+
+    function isAdminUid(uid) {
+      let uDoc = get(/databases/$(database)/documents/users/$(uid));
+      return uDoc == null ? hasTokenAdminClaim() : (
+        uDoc.data.get('accountStatus', 'Active') != 'Suspended' &&
+        (hasTokenAdminClaim() || uDoc.data.get('role', '') == 'admin')
       );
     }
 
     function isAdmin() {
-      return isSignedIn() && isCallerActive() && (
-        isOwnerEmail() ||
-        (request.auth.token.admin == true) ||
-        (request.auth.token.role == 'admin') ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      return isSignedIn() && (isOwnerEmailToken() || isAdminUid(request.auth.uid));
+    }
+
+    function isTeacherUid(uid) {
+      let uDoc = get(/databases/$(database)/documents/users/$(uid));
+      return uDoc == null ? hasTokenAdminClaim() : (
+        uDoc.data.get('accountStatus', 'Active') != 'Suspended' && (
+          hasTokenAdminClaim() ||
+          uDoc.data.get('role', '') == 'admin' ||
+          uDoc.data.get('role', '') == 'teacher'
+        )
       );
     }
 
     function isTeacher() {
-      return isSignedIn() && isCallerActive() && (
-        isAdmin() ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher')
+      return isSignedIn() && (isOwnerEmailToken() || isTeacherUid(request.auth.uid));
+    }
+
+    function isTeacherProfileApproved(uData, uid) {
+      let tDoc = get(/databases/$(database)/documents/teacherProfiles/$(uid));
+      return tDoc != null
+        ? (tDoc.data.get('status', '') == 'Approved' &&
+           uData.get('teacherApprovalStatus', 'Approved') == 'Approved')
+        : uData.get('teacherApprovalStatus', '') == 'Approved';
+    }
+
+    function isApprovedTeacherUid(uid) {
+      let uDoc = get(/databases/$(database)/documents/users/$(uid));
+      return uDoc == null ? hasTokenAdminClaim() : (
+        uDoc.data.get('accountStatus', 'Active') != 'Suspended' && (
+          hasTokenAdminClaim() ||
+          uDoc.data.get('role', '') == 'admin' || (
+            uDoc.data.get('role', '') == 'teacher' &&
+            isTeacherProfileApproved(uDoc.data, uid)
+          )
+        )
       );
     }
 
     function isApprovedTeacher() {
-      return isSignedIn() && isCallerActive() && (
-        isAdmin() ||
-        (
-          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher' &&
-          (
-            (exists(/databases/$(database)/documents/teacherProfiles/$(request.auth.uid)) &&
-             get(/databases/$(database)/documents/teacherProfiles/$(request.auth.uid)).data.status == 'Approved') ||
-            (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.teacherApprovalStatus == 'Approved')
-          )
+      return isSignedIn() && (isOwnerEmailToken() || isApprovedTeacherUid(request.auth.uid));
+    }
+
+    function hasNoInlineSecretsRange0To9(qs, allowed) {
+      return qs[0].keys().hasOnly(allowed) &&
+             qs[1].keys().hasOnly(allowed) &&
+             qs[2].keys().hasOnly(allowed) &&
+             qs[3].keys().hasOnly(allowed) &&
+             qs[4].keys().hasOnly(allowed) &&
+             qs[5].keys().hasOnly(allowed) &&
+             qs[6].keys().hasOnly(allowed) &&
+             qs[7].keys().hasOnly(allowed) &&
+             qs[8].keys().hasOnly(allowed) &&
+             qs[9].keys().hasOnly(allowed);
+    }
+
+    function hasNoInlineSecretsRange10To19(qs, allowed) {
+      return qs[10].keys().hasOnly(allowed) &&
+             qs[11].keys().hasOnly(allowed) &&
+             qs[12].keys().hasOnly(allowed) &&
+             qs[13].keys().hasOnly(allowed) &&
+             qs[14].keys().hasOnly(allowed) &&
+             qs[15].keys().hasOnly(allowed) &&
+             qs[16].keys().hasOnly(allowed) &&
+             qs[17].keys().hasOnly(allowed) &&
+             qs[18].keys().hasOnly(allowed) &&
+             qs[19].keys().hasOnly(allowed);
+    }
+
+    function hasNoInlineSecretsRange20To29(qs, allowed) {
+      return qs[20].keys().hasOnly(allowed) &&
+             qs[21].keys().hasOnly(allowed) &&
+             qs[22].keys().hasOnly(allowed) &&
+             qs[23].keys().hasOnly(allowed) &&
+             qs[24].keys().hasOnly(allowed) &&
+             qs[25].keys().hasOnly(allowed) &&
+             qs[26].keys().hasOnly(allowed) &&
+             qs[27].keys().hasOnly(allowed) &&
+             qs[28].keys().hasOnly(allowed) &&
+             qs[29].keys().hasOnly(allowed);
+    }
+
+    function hasNoInlineSecretsRange30To39(qs, allowed) {
+      return qs[30].keys().hasOnly(allowed) &&
+             qs[31].keys().hasOnly(allowed) &&
+             qs[32].keys().hasOnly(allowed) &&
+             qs[33].keys().hasOnly(allowed) &&
+             qs[34].keys().hasOnly(allowed) &&
+             qs[35].keys().hasOnly(allowed) &&
+             qs[36].keys().hasOnly(allowed) &&
+             qs[37].keys().hasOnly(allowed) &&
+             qs[38].keys().hasOnly(allowed) &&
+             qs[39].keys().hasOnly(allowed);
+    }
+
+    function hasNoInlineSecretsTail4(qs, base, n, allowed) {
+      return (n <= base || qs[base].keys().hasOnly(allowed)) &&
+             (n <= base + 1 || qs[base + 1].keys().hasOnly(allowed)) &&
+             (n <= base + 2 || qs[base + 2].keys().hasOnly(allowed)) &&
+             (n <= base + 3 || qs[base + 3].keys().hasOnly(allowed));
+    }
+
+    function hasNoInlineSecretsRange5(qs, base, allowed) {
+      return qs[base].keys().hasOnly(allowed) &&
+             qs[base + 1].keys().hasOnly(allowed) &&
+             qs[base + 2].keys().hasOnly(allowed) &&
+             qs[base + 3].keys().hasOnly(allowed) &&
+             qs[base + 4].keys().hasOnly(allowed);
+    }
+
+    function hasNoInlineSecretsPartial10(qs, base, n, allowed) {
+      return n < base + 5
+        ? hasNoInlineSecretsTail4(qs, base, n, allowed)
+        : (hasNoInlineSecretsRange5(qs, base, allowed) && hasNoInlineSecretsTail4(qs, base + 5, n, allowed));
+    }
+
+    // Firestore CEL has no list iteration and caps evaluations at 1,000 runtime expressions.
+    // Caching the allowlist once via `let` and checking literal-indexed 10-element blocks
+    // (with 5+4 split tails) up to 40 items keeps both inline tests (<= 40) and
+    // candidateChunks (<= 40 each, 5 chunks = 200 max) well below the 1,000-expression limit
+    // while guaranteeing 100% element coverage (0..39). Non-map elements fail closed.
+    function hasNoInlineSecretsInQuestions(qs) {
+      let allowed = [
+        'id', 'testId', 'statement', 'statementHindi', 'imageURL',
+        'options', 'subject', 'topic', 'difficulty', 'marks',
+        'createdBy', 'createdByName'
+      ];
+      let n = qs is list ? qs.size() : -1;
+      return n >= 0 && n <= 40 &&
+        (n < 10 ? hasNoInlineSecretsPartial10(qs, 0, n, allowed) : hasNoInlineSecretsRange0To9(qs, allowed)) &&
+        (n <= 10 || (n < 20 ? hasNoInlineSecretsPartial10(qs, 10, n, allowed) : hasNoInlineSecretsRange10To19(qs, allowed))) &&
+        (n <= 20 || (n < 30 ? hasNoInlineSecretsPartial10(qs, 20, n, allowed) : hasNoInlineSecretsRange20To29(qs, allowed))) &&
+        (n <= 30 || (n < 40 ? hasNoInlineSecretsPartial10(qs, 30, n, allowed) : hasNoInlineSecretsRange30To39(qs, allowed)));
+    }
+
+    function isValidChunkId(chunkId) {
+      return chunkId == '0' || chunkId == '1' || chunkId == '2' || chunkId == '3' || chunkId == '4';
+    }
+
+    function isChunkedTestStorage(data) {
+      return 'questionStorage' in data && data.questionStorage == 'chunks';
+    }
+
+    function expectedTestQuestionCount(data) {
+      return isChunkedTestStorage(data) ? data.totalQuestions : data.questions.size();
+    }
+
+    function hasValidCandidateChunksAfter(testId, data) {
+      let c0 = getAfter(/databases/$(database)/documents/tests/$(testId)/candidateChunks/0);
+      let c1 = getAfter(/databases/$(database)/documents/tests/$(testId)/candidateChunks/1);
+      let c2 = getAfter(/databases/$(database)/documents/tests/$(testId)/candidateChunks/2);
+      let c3 = getAfter(/databases/$(database)/documents/tests/$(testId)/candidateChunks/3);
+      let c4 = getAfter(/databases/$(database)/documents/tests/$(testId)/candidateChunks/4);
+      let cc = data.chunkCount;
+      let tq = data.totalQuestions;
+      return isChunkedTestStorage(data) &&
+             data.questions.size() == 0 &&
+             tq is int && tq >= 1 && tq <= 200 &&
+             cc is int && cc >= 1 && cc <= 5 &&
+             tq <= cc * 40 &&
+             tq > (cc - 1) * 40 &&
+             (
+               (c0 != null ? c0.data.questions.size() : -9999) +
+               (cc >= 2 ? (c1 != null ? c1.data.questions.size() : -9999) : (c1 == null ? 0 : -9999)) +
+               (cc >= 3 ? (c2 != null ? c2.data.questions.size() : -9999) : (c2 == null ? 0 : -9999)) +
+               (cc >= 4 ? (c3 != null ? c3.data.questions.size() : -9999) : (c3 == null ? 0 : -9999)) +
+               (cc >= 5 ? (c4 != null ? c4.data.questions.size() : -9999) : (c4 == null ? 0 : -9999))
+             ) == tq;
+    }
+
+    function isCallerAuthorizedForUserDoc(uData, afterTest, afterKeys, checkDraftMeta, requireExistingOwnerUid) {
+      let uRole = uData.get('role', '');
+      return uData.get('accountStatus', 'Active') != 'Suspended' && (
+        hasTokenAdminClaim() ||
+        uRole == 'admin' || (
+          uRole == 'teacher' &&
+          (requireExistingOwnerUid == '' || requireExistingOwnerUid == request.auth.uid) &&
+          isTeacherProfileApproved(uData, request.auth.uid) &&
+          afterTest.createdBy == request.auth.uid &&
+          afterKeys.createdBy == request.auth.uid &&
+          (afterTest.status == 'Draft' || afterTest.status == 'Pending Approval') &&
+          (!checkDraftMeta || (
+            afterTest.get('approvedBy', null) == null &&
+            afterTest.get('approvedAt', null) == null &&
+            afterTest.get('approvalStatus', 'Pending') == 'Pending'
+          ))
         )
       );
+    }
+
+    function isCallerAuthorizedViaUserDoc(afterTest, afterKeys, checkDraftMeta, requireExistingOwnerUid) {
+      let uDoc = get(/databases/$(database)/documents/users/$(request.auth.uid));
+      return uDoc == null
+        ? hasTokenAdminClaim()
+        : isCallerAuthorizedForUserDoc(uDoc.data, afterTest, afterKeys, checkDraftMeta, requireExistingOwnerUid);
+    }
+
+    function isCallerAuthorizedForTestAndKeys(afterTest, afterKeys, checkDraftMeta, requireExistingOwnerUid) {
+      return isOwnerEmailToken() ||
+             isCallerAuthorizedViaUserDoc(afterTest, afterKeys, checkDraftMeta, requireExistingOwnerUid);
+    }
+
+    function hasValidChunkWriteAfterInner(testId, afterTestDoc, afterKeyDoc) {
+      let afterTest = afterTestDoc.data;
+      let afterKeys = afterKeyDoc.data;
+      return afterTest.get('hasPrivateAnswerKeys', false) == true &&
+             hasValidCandidateChunksAfter(testId, afterTest) &&
+             afterKeys.testId == testId &&
+             afterKeys.questionCount == afterTest.totalQuestions &&
+             isCallerAuthorizedForTestAndKeys(afterTest, afterKeys, false, '');
+    }
+
+    function hasValidChunkWriteAfter(testId) {
+      let afterTestDoc = getAfter(/databases/$(database)/documents/tests/$(testId));
+      let afterKeyDoc = getAfter(/databases/$(database)/documents/testAnswerKeys/$(testId));
+      return afterTestDoc != null &&
+             afterKeyDoc != null &&
+             hasValidChunkWriteAfterInner(testId, afterTestDoc, afterKeyDoc);
+    }
+
+    function canTeacherDeleteChunk(testId) {
+      let preTestDoc = get(/databases/$(database)/documents/tests/$(testId));
+      let postTestDoc = getAfter(/databases/$(database)/documents/tests/$(testId));
+      return preTestDoc != null &&
+             preTestDoc.data.createdBy == request.auth.uid &&
+             (
+               postTestDoc == null ||
+               (
+                 postTestDoc.data.createdBy == request.auth.uid &&
+                 postTestDoc.data.status != 'Published' &&
+                 (!isChunkedTestStorage(postTestDoc.data) || hasValidCandidateChunksAfter(testId, postTestDoc.data))
+               )
+             );
+    }
+
+    function hasMatchingTestAfterForAnswerKey(testId, incomingCount) {
+      let afterTestDoc = getAfter(/databases/$(database)/documents/tests/$(testId));
+      return afterTestDoc != null &&
+             afterTestDoc.data.get('hasPrivateAnswerKeys', false) == true &&
+             (isChunkedTestStorage(afterTestDoc.data)
+               ? ('totalQuestions' in afterTestDoc.data && afterTestDoc.data.totalQuestions is int && afterTestDoc.data.totalQuestions == incomingCount)
+               : ('questions' in afterTestDoc.data && afterTestDoc.data.questions is list && afterTestDoc.data.questions.size() == incomingCount));
+    }
+
+    function isValidCandidateChunk(data, testId, chunkId) {
+      return data.testId == testId &&
+             data.chunkIndex is int &&
+             data.chunkIndex >= 0 &&
+             data.chunkIndex <= 4 &&
+             ['0', '1', '2', '3', '4'][data.chunkIndex] == chunkId &&
+             (data.size() == 3 || (data.size() == 4 && data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+             data.questions is list &&
+             data.questions.size() >= 1 &&
+             hasNoInlineSecretsInQuestions(data.questions);
     }
 
     // Entity validation helpers
@@ -100,12 +339,60 @@ service cloud.firestore {
     }
 
     function isValidTest(data) {
-      return data.keys().hasAll(['id', 'title', 'category', 'subject', 'durationMinutes', 'maxMarks', 'status', 'createdBy']) &&
-             data.id is string && data.id.size() <= 128 &&
+      return data.id is string && data.id.size() <= 128 &&
              data.title is string && data.title.size() <= 200 &&
+             data.category is string && data.category.size() <= 80 &&
+             data.subject is string && data.subject.size() <= 120 &&
+             data.status is string &&
              data.durationMinutes is number && data.durationMinutes > 0 &&
              data.maxMarks is number && data.maxMarks > 0 &&
-             data.createdBy is string && data.createdBy.size() <= 128;
+             data.createdBy is string && data.createdBy.size() <= 128 &&
+             (!('hasPrivateAnswerKeys' in data) || data.hasPrivateAnswerKeys is bool) &&
+             (!('questionStorage' in data) || data.questionStorage == 'inline' || data.questionStorage == 'chunks') &&
+             (
+               (data.get('hasPrivateAnswerKeys', false) != true &&
+                data.status != 'Published' &&
+                (!('chunkCount' in data) || (data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 5)) &&
+                (!('questions' in data) || (data.questions is list && data.questions.size() <= 200))) ||
+               (
+                 data.get('hasPrivateAnswerKeys', false) == true &&
+                 data.questions is list &&
+                 (
+                   isChunkedTestStorage(data)
+                     ? (data.questions.size() == 0 && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 5)
+                     : (data.questions.size() <= 40 && data.get('chunkCount', 0) is int && data.get('chunkCount', 0) == 0)
+                 )
+               )
+             );
+    }
+
+    function hasValidSanitizedTestWriteInner(testId, data, afterKeyDoc, requireExistingOwnerUid) {
+      let afterKeys = afterKeyDoc.data;
+      return afterKeys.testId == testId &&
+             afterKeys.questionCount == expectedTestQuestionCount(data) &&
+             isCallerAuthorizedForTestAndKeys(data, afterKeys, true, requireExistingOwnerUid) &&
+             (
+               isChunkedTestStorage(data)
+                 ? hasValidCandidateChunksAfter(testId, data)
+                 : ('questions' in data && hasNoInlineSecretsInQuestions(data.questions))
+             );
+    }
+
+    function hasValidSanitizedTestWrite(testId, data, requireExistingOwnerUid) {
+      let afterKeyDoc = getAfter(/databases/$(database)/documents/testAnswerKeys/$(testId));
+      return data.get('hasPrivateAnswerKeys', false) == true &&
+             afterKeyDoc != null &&
+             hasValidSanitizedTestWriteInner(testId, data, afterKeyDoc, requireExistingOwnerUid);
+    }
+
+    function isValidTestAnswerKey(data) {
+      return data.keys().hasAll(['testId', 'createdBy', 'questionKeys', 'questionCount', 'updatedAt']) &&
+             data.testId is string && data.testId.size() <= 128 &&
+             data.createdBy is string && data.createdBy.size() <= 128 &&
+             data.questionKeys is map &&
+             data.questionCount is int && data.questionCount >= 0 &&
+             data.questionKeys.size() == data.questionCount &&
+             data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
     function isValidQuestion(data) {
@@ -118,7 +405,7 @@ service cloud.firestore {
              data.options.C is string && data.options.C.size() <= 500 &&
              data.options.D is string && data.options.D.size() <= 500 &&
              (data.correctAnswer == 'A' || data.correctAnswer == 'B' || data.correctAnswer == 'C' || data.correctAnswer == 'D') &&
-             data.marks is number;
+             data.marks is number && data.marks > 0 && data.marks <= 1000;
     }
 
     function isValidAttempt(data) {
@@ -159,9 +446,56 @@ service cloud.firestore {
              data.target is string && data.target.size() <= 200;
     }
 
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll(['id', 'studentId', 'name', 'lifetimePoints', 'dailyPoints', 'weeklyPoints', 'testsAttempted', 'updatedAt']) &&
+             data.id is string && data.id.size() <= 128 &&
+             data.studentId is string && data.studentId.size() <= 128 &&
+             data.name is string && data.name.size() <= 120 &&
+             data.lifetimePoints is number && data.lifetimePoints >= 0 &&
+             data.dailyPoints is number && data.dailyPoints >= 0 &&
+             data.weeklyPoints is number && data.weeklyPoints >= 0 &&
+             data.testsAttempted is number && data.testsAttempted >= 0 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidPYQ(data) {
+      return data.keys().hasAll(['id', 'examName', 'year', 'subject', 'totalQuestions', 'difficulty']) &&
+             data.id is string && data.id.size() <= 128 &&
+             data.examName is string && data.examName.size() <= 200 &&
+             data.year is number && data.year >= 1950 && data.year <= 2100 &&
+             data.subject is string && data.subject.size() <= 120 &&
+             data.totalQuestions is number && data.totalQuestions >= 0 &&
+             (data.difficulty == 'Moderate' || data.difficulty == 'Hard' || data.difficulty == 'Tough');
+    }
+
+    function isValidPlatformSettings(data) {
+      return data.keys().hasAll(['enforceOneAttempt', 'enforceOptionE', 'enableNegativeMarkingDefault', 'defaultNegativeMarkPenalty']) &&
+             data.enforceOneAttempt is bool &&
+             data.enforceOptionE is bool &&
+             data.enableNegativeMarkingDefault is bool &&
+             data.defaultNegativeMarkPenalty is number &&
+             data.defaultNegativeMarkPenalty >= 0 && data.defaultNegativeMarkPenalty <= 5 &&
+             (!('bannerAnnouncement' in data) || (data.bannerAnnouncement is string && data.bannerAnnouncement.size() <= 500)) &&
+             (!('isBannerActive' in data) || data.isBannerActive is bool);
+    }
+
+    function isValidContactMessage(data) {
+      return data.keys().hasAll(['id', 'fullName', 'email', 'subject', 'message', 'status', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'fullName', 'email', 'subject', 'message', 'status', 'createdAt', 'callerUid', 'source']) &&
+             data.id is string && data.id.size() >= 3 && data.id.size() <= 128 &&
+             data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+             data.email is string && data.email.size() >= 5 && data.email.size() <= 254 &&
+             data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 180 &&
+             data.message is string && data.message.size() >= 10 && data.message.size() <= 2000 &&
+             data.status == 'New' &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             (!('source' in data) || (data.source is string && data.source.size() <= 40)) &&
+             (!('callerUid' in data) || (isSignedIn() && data.callerUid == request.auth.uid));
+    }
+
     // 1. Users Collection (No client self-escalation; Admin-only role mutations; Root owner recovery protected)
     match /users/{userId} {
-      allow get: if isOwner(userId) || isAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
       allow create: if isValidId(userId) && isOwner(userId) && isValidUser(incoming()) &&
                    (incoming().role == 'student' || isOwnerEmail()) &&
@@ -176,6 +510,8 @@ service cloud.firestore {
         (
           isOwner(userId) &&
           isCallerActive() &&
+          (!('uid' in existing()) || incoming().uid == existing().uid) &&
+          (!('id' in existing()) || incoming().id == existing().id) &&
           (
             (!('role' in existing()) || existing().role == null || existing().role == '')
               ? incoming().role == 'student'
@@ -197,19 +533,41 @@ service cloud.firestore {
       );
     }
 
-    // 2. Student Profiles
+    // 2. Student Profiles (Private academic progression — server-controlled scores, owner can only initialize zeroed doc)
     match /studentProfiles/{studentId} {
-      allow get: if isSignedIn();
-      allow list: if isSignedIn();
-      allow create: if isValidId(studentId) && isOwner(studentId) && isCallerActive() && isValidStudentProfile(incoming());
-      allow update: if isValidId(studentId) && ((isOwner(studentId) && isCallerActive()) || isAdmin()) && isValidStudentProfile(incoming());
+      allow get: if isValidId(studentId) && (isOwner(studentId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(studentId) && isOwner(studentId) && isCallerActive() && isValidStudentProfile(incoming()) &&
+                   incoming().uid == request.auth.uid &&
+                   incoming().totalTestsAttempted == 0 &&
+                   incoming().lifetimePoints == 0 &&
+                   (!('totalQuestionsSolved' in incoming()) || incoming().totalQuestionsSolved == 0) &&
+                   (!('averageAccuracy' in incoming()) || incoming().averageAccuracy == 0) &&
+                   (!('currentDailyPoints' in incoming()) || incoming().currentDailyPoints == 0) &&
+                   (!('currentWeeklyPoints' in incoming()) || incoming().currentWeeklyPoints == 0) &&
+                   (!('currentGlobalRank' in incoming()) || incoming().currentGlobalRank == 0);
+      allow update: if isValidId(studentId) && isValidStudentProfile(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(studentId) &&
+          isCallerActive() &&
+          incoming().uid == existing().uid &&
+          incoming().totalTestsAttempted == existing().totalTestsAttempted &&
+          incoming().lifetimePoints == existing().lifetimePoints &&
+          (!('totalQuestionsSolved' in incoming()) || ('totalQuestionsSolved' in existing() && incoming().totalQuestionsSolved == existing().totalQuestionsSolved)) &&
+          (!('averageAccuracy' in incoming()) || ('averageAccuracy' in existing() && incoming().averageAccuracy == existing().averageAccuracy)) &&
+          (!('currentDailyPoints' in incoming()) || ('currentDailyPoints' in existing() && incoming().currentDailyPoints == existing().currentDailyPoints)) &&
+          (!('currentWeeklyPoints' in incoming()) || ('currentWeeklyPoints' in existing() && incoming().currentWeeklyPoints == existing().currentWeeklyPoints)) &&
+          (!('currentGlobalRank' in incoming()) || ('currentGlobalRank' in existing() && incoming().currentGlobalRank == existing().currentGlobalRank))
+        )
+      );
       allow delete: if isValidId(studentId) && isAdmin();
     }
 
-    // 3. Teacher Profiles
+    // 3. Teacher Profiles (Private faculty email/application details — owner & admin only)
     match /teacherProfiles/{teacherId} {
-      allow get: if isSignedIn();
-      allow list: if isSignedIn();
+      allow get: if isValidId(teacherId) && (isOwner(teacherId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(teacherId) && isOwner(teacherId) && isCallerActive() && isValidTeacherProfile(incoming()) &&
                    (incoming().status == 'Pending' || isAdmin());
       allow update: if isValidId(teacherId) &&
@@ -218,28 +576,24 @@ service cloud.firestore {
       allow delete: if isValidId(teacherId) && isAdmin();
     }
 
-    // 4. Tests Collection (Strict Teacher Ownership & Admin-Only Review Lifecycle)
+    // 4. Tests Collection (Public/Students may ONLY read Published tests that have migrated private answer keys)
     match /tests/{testId} {
-      allow get: if existing().status == 'Published' || (isSignedIn() && (isAdmin() || (isTeacher() && existing().createdBy == request.auth.uid)));
-      allow list: if resource.data.status == 'Published' || (isSignedIn() && (isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid)));
-      allow create: if isValidId(testId) && isApprovedTeacher() && isValidTest(incoming()) &&
-                   (isAdmin() || (
-                     incoming().createdBy == request.auth.uid &&
-                     (incoming().status == 'Pending Approval' || incoming().status == 'Draft') &&
-                     (!('approvedBy' in incoming()) || incoming().approvedBy == null) &&
-                     (!('approvedAt' in incoming()) || incoming().approvedAt == null) &&
-                     (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'Pending')
-                   ));
-      allow update: if isValidId(testId) && isValidTest(incoming()) && (
-        isAdmin() ||
-        (isApprovedTeacher() &&
-         existing().createdBy == request.auth.uid &&
-         incoming().createdBy == existing().createdBy &&
-         existing().status != 'Published' &&
-         (incoming().status == 'Draft' || incoming().status == 'Pending Approval') &&
-         (!('approvedBy' in incoming()) || incoming().approvedBy == null || incoming().approvedBy == existing().approvedBy) &&
-         (!('approvalStatus' in incoming()) || incoming().approvalStatus == 'Pending' || incoming().approvalStatus == existing().approvalStatus)
-        )
+      allow get: if isValidId(testId) && (
+        (existing().status == 'Published' && 'hasPrivateAnswerKeys' in existing() && existing().hasPrivateAnswerKeys == true) ||
+        (isSignedIn() && (isAdmin() || (isApprovedTeacher() && existing().createdBy == request.auth.uid)))
+      );
+      allow list: if (resource.data.status == 'Published' && 'hasPrivateAnswerKeys' in resource.data && resource.data.hasPrivateAnswerKeys == true) ||
+                  (isSignedIn() && (isAdmin() || (isApprovedTeacher() && resource.data.createdBy == request.auth.uid)));
+      allow create: if isValidId(testId) && isSignedIn() && isValidTest(incoming()) &&
+                   incoming().id == testId &&
+                   hasValidSanitizedTestWrite(testId, incoming(), '');
+      allow update: if isValidId(testId) && isSignedIn() && isValidTest(incoming()) && incoming().id == testId && (
+        (
+          incoming().get('hasPrivateAnswerKeys', false) != true &&
+          (incoming().status == 'Archived' || incoming().status == 'Rejected' || incoming().status == 'Draft') &&
+          isAdmin()
+        ) ||
+        hasValidSanitizedTestWrite(testId, incoming(), existing().get('createdBy', ''))
       );
       allow delete: if isValidId(testId) && (
         isAdmin() ||
@@ -249,18 +603,90 @@ service cloud.firestore {
       );
     }
 
-    // 5. Questions Collection (Strict Teacher Ownership Isolation)
+    function canReadCandidateChunksOfTest(testId) {
+      let tDoc = get(/databases/$(database)/documents/tests/$(testId));
+      return tDoc != null && (
+        (tDoc.data.status == 'Published' &&
+         'hasPrivateAnswerKeys' in tDoc.data &&
+         tDoc.data.hasPrivateAnswerKeys == true) ||
+        (isSignedIn() && (
+          isAdmin() ||
+          (isApprovedTeacher() && tDoc.data.createdBy == request.auth.uid)
+        ))
+      );
+    }
+
+    function isAuthorizedAnswerKeyTestAfter(testId, incomingData, isUpdate, existingCreatedBy) {
+      let afterTestDoc = getAfter(/databases/$(database)/documents/tests/$(testId));
+      return afterTestDoc != null &&
+             (!isUpdate || (existingCreatedBy == request.auth.uid && incomingData.createdBy == existingCreatedBy)) &&
+             (isUpdate || incomingData.createdBy == request.auth.uid) &&
+             afterTestDoc.data.createdBy == request.auth.uid &&
+             (afterTestDoc.data.status == 'Draft' || afterTestDoc.data.status == 'Pending Approval');
+    }
+
+    function canTeacherDeleteAnswerKey(testId) {
+      let testDoc = get(/databases/$(database)/documents/tests/$(testId));
+      return (resource == null &&
+              testDoc != null &&
+              testDoc.data.createdBy == request.auth.uid &&
+              testDoc.data.status != 'Published') ||
+             (resource != null &&
+              existing().createdBy == request.auth.uid &&
+              (testDoc == null || testDoc.data.status != 'Published'));
+    }
+
+    // 4a. Public Sanitized Candidate Question Chunks (Used for 41..200 question tests; <= 40 items per chunk x 5 chunks, 100% verified)
+    match /tests/{testId}/candidateChunks/{chunkId} {
+      allow get: if isValidId(testId) && isValidChunkId(chunkId) && canReadCandidateChunksOfTest(testId);
+      allow list: if isValidId(testId) && canReadCandidateChunksOfTest(testId);
+      allow create, update: if isValidId(testId) &&
+                               isSignedIn() &&
+                               isValidCandidateChunk(incoming(), testId, chunkId) &&
+                               hasValidChunkWriteAfter(testId);
+      allow delete: if isValidId(testId) && isValidChunkId(chunkId) && (
+        isAdmin() ||
+        (isApprovedTeacher() && canTeacherDeleteChunk(testId))
+      );
+    }
+
+    // 4b. Private Test Answer Keys (NEVER readable by students or public; Admin + Owning Approved Teacher only)
+    match /testAnswerKeys/{testId} {
+      allow get: if isValidId(testId) && isSignedIn() && (isAdmin() || (isApprovedTeacher() && existing().createdBy == request.auth.uid));
+      allow list: if isSignedIn() && (isAdmin() || (isApprovedTeacher() && resource.data.createdBy == request.auth.uid));
+      allow create: if isValidId(testId) && isApprovedTeacher() && isValidTestAnswerKey(incoming()) &&
+                   incoming().testId == testId &&
+                   hasMatchingTestAfterForAnswerKey(testId, incoming().questionCount) &&
+                   (isAdmin() || isAuthorizedAnswerKeyTestAfter(testId, incoming(), false, ''));
+      allow update: if isValidId(testId) && isValidTestAnswerKey(incoming()) &&
+                   incoming().testId == testId &&
+                   hasMatchingTestAfterForAnswerKey(testId, incoming().questionCount) &&
+                   (isAdmin() || (
+                     isApprovedTeacher() &&
+                     isAuthorizedAnswerKeyTestAfter(testId, incoming(), true, existing().createdBy)
+                   ));
+      allow delete: if isValidId(testId) && (
+        isAdmin() ||
+        (isApprovedTeacher() && canTeacherDeleteAnswerKey(testId))
+      );
+    }
+
+    // 4c. Server-Authoritative Exam Sessions (Server Admin SDK only — never client-readable or writable)
+    match /examSessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    // 5. Questions Collection (Strict Approved Teacher Ownership & Admin Isolation)
     match /questions/{questionId} {
-      allow get: if isSignedIn() && (isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid));
-      allow list: if isSignedIn() && (isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid));
+      allow get: if isValidId(questionId) && isSignedIn() && (isAdmin() || (isApprovedTeacher() && existing().createdBy == request.auth.uid));
+      allow list: if isSignedIn() && (isAdmin() || (isApprovedTeacher() && resource.data.createdBy == request.auth.uid));
       allow create: if isValidId(questionId) && isApprovedTeacher() && isValidQuestion(incoming()) &&
                    (isAdmin() || (incoming().createdBy == request.auth.uid));
-      allow update: if isValidId(questionId) && (
+      allow update: if isValidId(questionId) && isValidQuestion(incoming()) && (
         isAdmin() ||
         (isApprovedTeacher() &&
          existing().createdBy == request.auth.uid &&
-         incoming().createdBy == existing().createdBy &&
-         isValidQuestion(incoming()))
+         incoming().createdBy == existing().createdBy)
       );
       allow delete: if isValidId(questionId) && (
         isAdmin() ||
@@ -268,18 +694,18 @@ service cloud.firestore {
       );
     }
 
-    // 6. Test Attempts (One Attempt Policy)
+    // 6. Test Attempts (Strict Candidate Privacy + Server Admin SDK Creation Only)
     match /testAttempts/{attemptId} {
-      allow get: if isSignedIn() && (existing().studentId == request.auth.uid || isAdmin() || isTeacher());
+      allow get: if isValidId(attemptId) && isSignedIn() && (existing().studentId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || isAdmin());
-      allow create: if isValidId(attemptId) && isSignedIn() && isCallerActive() && incoming().studentId == request.auth.uid && isValidAttempt(incoming());
+      allow create: if false; // Official attempts can only be created via server transactional grading
       allow update: if isValidId(attemptId) && isAdmin();
       allow delete: if isValidId(attemptId) && isAdmin();
     }
 
     // 7. Bookmarks Collection
     match /bookmarks/{bookmarkId} {
-      allow get: if isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isValidId(bookmarkId) && isSignedIn() && existing().userId == request.auth.uid;
       allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow create: if isValidId(bookmarkId) && isSignedIn() && isCallerActive() && incoming().userId == request.auth.uid && isValidBookmark(incoming());
       allow delete: if isValidId(bookmarkId) && isSignedIn() && isCallerActive() && existing().userId == request.auth.uid;
@@ -287,19 +713,60 @@ service cloud.firestore {
 
     // 8. Notifications Collection
     match /notifications/{notificationId} {
-      allow get, list: if isSignedIn();
+      allow get: if isValidId(notificationId) && isSignedIn();
+      allow list: if isSignedIn();
       allow write: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
     }
 
-    // 9. Subjects Collection
+    // 9. Subjects Collection (Public curriculum catalog, Admin-managed writes)
     match /subjects/{subjectId} {
-      allow get, list: if isSignedIn();
+      allow get: if isValidId(subjectId);
+      allow list: if true;
       allow write: if isValidId(subjectId) && isAdmin() && isValidSubject(incoming());
     }
 
-    // 10. Audit Logs Collection
+    // 10. Public Non-PII Leaderboard Entries (Server-controlled standings; client cannot inflate scores)
+    match /leaderboardEntries/{entryId} {
+      allow get: if isValidId(entryId);
+      allow list: if true;
+      allow create: if isValidId(entryId) && isAdmin() && isValidLeaderboardEntry(incoming());
+      allow update: if isValidId(entryId) && isValidLeaderboardEntry(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(entryId) &&
+          isCallerActive() &&
+          incoming().id == existing().id &&
+          incoming().studentId == existing().studentId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatar', 'updatedAt']) &&
+          incoming().lifetimePoints == existing().lifetimePoints &&
+          incoming().dailyPoints == existing().dailyPoints &&
+          incoming().weeklyPoints == existing().weeklyPoints &&
+          incoming().testsAttempted == existing().testsAttempted &&
+          (!('totalCorrect' in incoming()) || ('totalCorrect' in existing() && incoming().totalCorrect == existing().totalCorrect)) &&
+          (!('totalAttemptedQuestions' in incoming()) || ('totalAttemptedQuestions' in existing() && incoming().totalAttemptedQuestions == existing().totalAttemptedQuestions))
+        )
+      );
+      allow delete: if isValidId(entryId) && isAdmin();
+    }
+
+    // 11. PYQ Archives Collection (Public read, Admin-managed writes)
+    match /pyqs/{pyqId} {
+      allow get: if isValidId(pyqId);
+      allow list: if true;
+      allow write: if isValidId(pyqId) && isAdmin() && isValidPYQ(incoming());
+    }
+
+    // 12. Platform Settings Collection (Single global doc readable for banner/reset cycles, Admin-managed writes)
+    match /platformSettings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if isAdmin();
+      allow write: if isValidId(settingId) && isAdmin() && isValidPlatformSettings(incoming());
+    }
+
+    // 13. Audit Logs Collection
     match /auditLogs/{logId} {
-      allow get, list: if isAdmin();
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
       allow create: if isValidId(logId) && isSignedIn() && isCallerActive() && isValidAuditLog(incoming()) &&
                    (!('category' in incoming()) ||
                     (incoming().category != 'role_management' &&
@@ -307,6 +774,13 @@ service cloud.firestore {
                      incoming().category != 'teacher_approval') ||
                     isAdmin());
       allow update, delete: if false; // Audit logs are immutable!
+    }
+
+    // 14. Contact Us Messages (Validated public submissions, Admin-only reads & moderation)
+    match /contactMessages/{messageId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(messageId) && isValidContactMessage(incoming());
+      allow update, delete: if isValidId(messageId) && isAdmin();
     }
   }
 }

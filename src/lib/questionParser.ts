@@ -1,10 +1,16 @@
-import type { QuestionOptionKey } from '../types/quiz';
+import type { QuestionOptionKey } from '../types/quiz.ts';
+import {
+  DEFAULT_QUESTION_MARKS,
+  parsePositiveMarks,
+  resolveQuestionMarks
+} from './questionMarks.ts';
 
 export interface QuestionValidationFlags {
   missingAnswer?: boolean;
   missingOption?: boolean;
   duplicate?: boolean;
   uncertainAnswer?: boolean;
+  invalidMarks?: boolean;
 }
 
 export interface StagedQuestionItem {
@@ -61,6 +67,7 @@ export function applyQuestionBankFlags(
       !item.options?.D?.trim();
     const missingAnswer = !['A', 'B', 'C', 'D'].includes(item.correctAnswer);
     const uncertainAnswer = Boolean(item.validationFlags?.uncertainAnswer);
+    const invalidMarks = parsePositiveMarks(item.marks) === null;
     const duplicate = isDupInBank || isDupInBatch;
 
     return {
@@ -70,6 +77,7 @@ export function applyQuestionBankFlags(
         missingAnswer,
         missingOption,
         uncertainAnswer,
+        invalidMarks,
         duplicate
       }
     };
@@ -128,9 +136,11 @@ export function parseBulkTextToQuestionsPure(
   defaultSubject: string = 'General Studies',
   defaultTopic: string = 'General Topic',
   defaultDifficulty: 'Easy' | 'Medium' | 'Hard' = 'Medium',
-  source: 'file' | 'bulk_paste' = 'bulk_paste'
+  source: 'file' | 'bulk_paste' = 'bulk_paste',
+  defaultMarks: number = DEFAULT_QUESTION_MARKS
 ): StagedQuestionItem[] {
   if (!rawText || !rawText.trim()) return [];
+  const resolvedDefaultMarks = resolveQuestionMarks(defaultMarks, DEFAULT_QUESTION_MARKS);
 
   const normalizedText = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const lines = normalizedText.split('\n').map(l => l.trimEnd());
@@ -139,15 +149,19 @@ export function parseBulkTextToQuestionsPure(
 
   const questionStartRegex = /^(?:(?:Q(?:uestion)?\s*\.?\s*[\d]+|प्र(?:श्न)?\s*\.?\s*[\d]+|[\d]{1,3})[\.\:\-\)]|\(?[\d]{1,3}\))/i;
 
+  let foundNumberedStart = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
-    if (questionStartRegex.test(line) && currentChunk.length > 0) {
-      chunks.push(currentChunk);
-      currentChunk = [line];
-    } else {
-      if (line.length > 0 || currentChunk.length > 0) {
-        currentChunk.push(line);
+    if (questionStartRegex.test(line)) {
+      foundNumberedStart = true;
+      if (currentChunk.length > 0) {
+        chunks.push(currentChunk);
+        currentChunk = [line];
+        continue;
       }
+    }
+    if (line.length > 0 || currentChunk.length > 0) {
+      currentChunk.push(line);
     }
   }
   if (currentChunk.length > 0) {
@@ -155,7 +169,7 @@ export function parseBulkTextToQuestionsPure(
   }
 
   const finalChunks =
-    chunks.length > 1
+    chunks.length > 1 || (foundNumberedStart && chunks.length === 1)
       ? chunks
       : normalizedText
           .split(/\n\s*\n/)
@@ -172,6 +186,7 @@ export function parseBulkTextToQuestionsPure(
     let correctAnswer: QuestionOptionKey | '' = '';
     let uncertainAnswer = false;
     let explanation = '';
+    let questionMarks: number | null = null;
 
     let parsingState: 'statement' | 'options' | 'explanation' = 'statement';
     let currentOptKey: 'A' | 'B' | 'C' | 'D' | null = null;
@@ -179,10 +194,21 @@ export function parseBulkTextToQuestionsPure(
     const optRegex = /^\s*[\(\[]?([A-Da-d])[\.\:\)\-\]]\s*(.*)$/;
     const answerRegex = /^\s*(?:Ans(?:wer)?|Correct(?:\s*(?:Answer|Option))?|Key|उत्तर)\s*[\:\-\=]?\s*(.+)$/i;
     const expRegex = /^\s*(?:Exp(?:lanation)?|Solution|Description|Hint|व्याख्या)\s*[\:\-\=]?\s*(.*)$/i;
+    const marksRegex = /^\s*(?:Marks?|Score|Points|अंक)\s*[\:\-\=]?\s*(.+)$/i;
 
     chunkLines.forEach(line => {
       const trimmed = line.trim();
       if (!trimmed) return;
+
+      const marksMatch = trimmed.match(marksRegex);
+      if (marksMatch) {
+        const cleanedMark = marksMatch[1].replace(/\s*(?:marks?|pts?|अंक)$/i, '').trim();
+        const parsedLineMarks = parsePositiveMarks(cleanedMark);
+        if (parsedLineMarks !== null) {
+          questionMarks = parsedLineMarks;
+        }
+        return;
+      }
 
       const ansMatch = trimmed.match(answerRegex);
       if (ansMatch) {
@@ -241,7 +267,7 @@ export function parseBulkTextToQuestionsPure(
         subject: defaultSubject,
         topic: defaultTopic,
         difficulty: defaultDifficulty,
-        marks: 2,
+        marks: questionMarks ?? resolvedDefaultMarks,
         selected: !missingAnswer && !missingOption && !uncertainAnswer,
         source,
         validationFlags: {
@@ -264,9 +290,11 @@ export function parseSpreadsheetRowsToQuestions(
   rows: Record<string, unknown>[],
   defaultSubject: string = 'General Studies',
   defaultTopic: string = 'Uploaded Sheet',
-  defaultDifficulty: 'Easy' | 'Medium' | 'Hard' = 'Medium'
+  defaultDifficulty: 'Easy' | 'Medium' | 'Hard' = 'Medium',
+  defaultMarks: number = DEFAULT_QUESTION_MARKS
 ): StagedQuestionItem[] {
   if (!Array.isArray(rows) || rows.length === 0) return [];
+  const resolvedDefaultMarks = resolveQuestionMarks(defaultMarks, DEFAULT_QUESTION_MARKS);
 
   const findField = (row: Record<string, unknown>, candidates: string[]): unknown => {
     const entries = Object.entries(row);
@@ -309,8 +337,7 @@ export function parseSpreadsheetRowsToQuestions(
     const subject = String(findField(row, ['subject', 'category']) || defaultSubject).trim();
     const topic = String(findField(row, ['topic', 'chapter', 'unit']) || defaultTopic).trim();
     const difficulty = normalizeDifficulty(findField(row, ['difficulty', 'level']), defaultDifficulty);
-    const rawMarks = Number(findField(row, ['marks', 'score', 'points']));
-    const marks = Number.isFinite(rawMarks) && rawMarks > 0 ? rawMarks : 2;
+    const marks = resolveQuestionMarks(findField(row, ['marks', 'score', 'points', 'mark']), resolvedDefaultMarks);
 
     const missingOption = !options.A || !options.B || !options.C || !options.D;
     const missingAnswer = !resolved.key;

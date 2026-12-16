@@ -103,6 +103,40 @@ export interface Test {
   submittedAt?: string;
   createdAt: string;
   questions: Question[];
+  isDemo?: boolean;
+  hasPrivateAnswerKeys?: boolean;
+  questionStorage?: 'inline' | 'chunks';
+  chunkCount?: number;
+  answerKeyMigratedAt?: string;
+}
+
+export interface CandidateQuestionChunkDoc {
+  testId: string;
+  chunkIndex: number;
+  questions: SanitizedExamQuestion[];
+  updatedAt?: string;
+}
+
+export interface PrivateQuestionKey {
+  correctAnswer: QuestionOptionKey;
+  explanation: string;
+  marks: number;
+}
+
+export interface TestAnswerKeyDoc {
+  testId: string;
+  createdBy: string;
+  questionKeys: Record<string, PrivateQuestionKey>;
+  questionCount: number;
+  updatedAt: string;
+}
+
+export interface ExamSessionMetadata {
+  sessionId: string;
+  testId: string;
+  studentId: string;
+  startedAt: string;
+  serverDeadlineMs: number;
 }
 
 export interface TestAttempt {
@@ -126,6 +160,7 @@ export interface TestAttempt {
   submittedAt: string;
   rank?: number;
   totalParticipants?: number;
+  isDemo?: boolean;
 }
 
 export interface StudentProfile {
@@ -241,6 +276,7 @@ export interface PlatformSettings {
   enforceOptionE: boolean; // 5-option OMR standard
   enableNegativeMarkingDefault: boolean;
   defaultNegativeMarkPenalty: number;
+  sessionTimeoutMinutes?: number;
   dailyChallengeTestId: string;
   featuredTestIds: string[];
   bannerAnnouncement: string;
@@ -265,6 +301,8 @@ export interface SanitizedExamQuestion {
   topic: string;
   difficulty?: 'Easy' | 'Medium' | 'Hard';
   marks: number;
+  createdBy?: string;
+  createdByName?: string;
 }
 
 export type ActiveExamTest = Omit<Test, 'questions'> & {

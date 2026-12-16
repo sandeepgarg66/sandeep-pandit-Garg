@@ -1,0 +1,193 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createApiApp } from './apiApp.ts';
+
+async function withTestServer(fn: (baseUrl: string) => Promise<void>) {
+  const app = createApiApp();
+  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address() as AddressInfo;
+    await fn(`http://127.0.0.1:${addr.port}`);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close(err => (err ? reject(err) : resolve()));
+    });
+  }
+}
+
+test('GET /api/health returns ok status and non-secret project/database metadata without requiring secrets', async () => {
+  await withTestServer(async baseUrl => {
+    const res = await fetch(`${baseUrl}/api/health`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      ok?: boolean;
+      service?: string;
+      adminSdkConfigured?: boolean;
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
+    assert.equal(body.ok, true);
+    assert.equal(typeof body.service, 'string');
+    assert.equal(typeof body.adminSdkConfigured, 'boolean');
+    assert.equal(body.projectId, 'strange-world-2lkcn');
+    assert.equal(
+      body.firestoreDatabaseId,
+      'ai-studio-sandeeppanditgar-abad322c-f12b-43dc-8a17-314a7962941a'
+    );
+  });
+});
+
+test('Authentication rejects internal cert-fetch failures with browser-safe 401 wording', async () => {
+  const app = createApiApp({
+    verifyIdToken: async () => {
+      throw new Error('Failed to fetch Google Firebase public keys (503)');
+    },
+    createRoleStore: () => {
+      throw new Error('should not be reached');
+    },
+    createExamStore: () => null,
+    isAdminSdkConfigured: async () => false
+  });
+  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/exams/test-1/start`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer some-token' }
+    });
+    assert.equal(res.status, 401);
+    const json = (await res.json()) as { error?: string };
+    assert.doesNotMatch(json.error || '', /public keys|googleapis|firebase/i);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});
+
+test('POST /api/contact rejects invalid JSON array and malformed form payloads with 400', async () => {
+  await withTestServer(async baseUrl => {
+    const arrRes = await fetch(`${baseUrl}/api/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(['not-an-object'])
+    });
+    assert.equal(arrRes.status, 400);
+    const arrJson = (await arrRes.json()) as { error?: string };
+    assert.match(arrJson.error || '', /JSON object/i);
+
+    const invalidRes = await fetch(`${baseUrl}/api/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fullName: 'A', email: 'bad-email', subject: 'hi', message: 'short' })
+    });
+    assert.equal(invalidRes.status, 400);
+    const invalidJson = (await invalidRes.json()) as { error?: string };
+    assert.ok(invalidJson.error && invalidJson.error.length > 0);
+  });
+});
+
+test('Authenticated educator and admin API routes fail closed with 401 when token is missing or malformed', async () => {
+  await withTestServer(async baseUrl => {
+    const protectedEndpoints: Array<{ method: 'GET' | 'POST'; path: string }> = [
+      { method: 'POST', path: '/api/ai/generate-questions' },
+      { method: 'POST', path: '/api/questions/parse-file' },
+      { method: 'GET', path: '/api/admin/users/auth-metadata' },
+      { method: 'POST', path: '/api/admin/users/change-role' },
+      { method: 'POST', path: '/api/admin/users/change-status' },
+      { method: 'POST', path: '/api/admin/users/review-teacher-request' },
+      { method: 'POST', path: '/api/admin/users/delete-account' },
+      { method: 'POST', path: '/api/exams/test-1/start' },
+      { method: 'POST', path: '/api/exams/test-1/submit' },
+      { method: 'GET', path: '/api/exams/test-1/review' }
+    ];
+
+    for (const ep of protectedEndpoints) {
+      const missingRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(ep.method === 'POST' ? { body: JSON.stringify({}) } : {})
+      });
+      assert.equal(missingRes.status, 401, `Expected 401 without token for ${ep.path}`);
+
+      const forgedRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer forged.invalid.token'
+        },
+        ...(ep.method === 'POST' ? { body: JSON.stringify({}) } : {})
+      });
+      assert.equal(forgedRes.status, 401, `Expected 401 for malformed token on ${ep.path}`);
+    }
+  });
+});
+
+test('Unknown /api/* routes return JSON 404 instead of HTML', async () => {
+  await withTestServer(async baseUrl => {
+    const res = await fetch(`${baseUrl}/api/non-existent-route`);
+    assert.equal(res.status, 404);
+    const json = (await res.json()) as { error?: string };
+    assert.match(json.error || '', /not found/i);
+  });
+});
+
+test('vercel.json uses native api/[...all].ts catch-all without stripping /api/* sub-paths and includes firebase-applet-config.json', async () => {
+  const vercelPath = path.resolve(process.cwd(), 'vercel.json');
+  const parsed = JSON.parse(fs.readFileSync(vercelPath, 'utf-8')) as {
+    functions?: Record<string, { includeFiles?: string }>;
+    rewrites?: Array<{ source: string; destination: string }>;
+  };
+
+  assert.equal(parsed.functions?.['api/[...all].ts']?.includeFiles, 'firebase-applet-config.json');
+  assert.equal(parsed.functions?.['api/index.ts']?.includeFiles, 'firebase-applet-config.json');
+  assert.ok(Array.isArray(parsed.rewrites) && parsed.rewrites.length >= 1);
+
+  // Ensure no rewrite rewrites /api/* to static /api (which strips sub-paths on Vercel)
+  const apiRewrite = parsed.rewrites.find(r => r.source.includes('/api'));
+  assert.equal(apiRewrite, undefined);
+
+  // SPA rewrite matches client routes while excluding /api/* and /assets/*
+  const spaRewrite = parsed.rewrites.find(r => r.destination === '/index.html');
+  assert.ok(spaRewrite);
+  const spaMatcher = new RegExp(`^${spaRewrite.source}$`);
+  assert.equal(spaMatcher.test('/practice'), true);
+  assert.equal(spaMatcher.test('/student/performance'), true);
+  assert.equal(spaMatcher.test('/api/health'), false);
+  assert.equal(spaMatcher.test('/api/exams/test-1/start'), false);
+
+  // Verify api/[...all].ts preserves sub-paths when invoked as Express/serverless handler
+  const { default: catchAllApp } = await import('../api/[...all].ts');
+  const server = await new Promise<ReturnType<typeof catchAllApp.listen>>(resolve => {
+    const s = catchAllApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    const healthRes = await fetch(`${base}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const examStartRes = await fetch(`${base}/api/exams/test-200/start`, { method: 'POST' });
+    assert.equal(examStartRes.status, 401);
+    const examSubmitRes = await fetch(`${base}/api/exams/test-200/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    assert.equal(examSubmitRes.status, 401);
+    const examReviewRes = await fetch(`${base}/api/exams/test-200/review`);
+    assert.equal(examReviewRes.status, 401);
+    const contactBadRes = await fetch(`${base}/api/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    assert.equal(contactBadRes.status, 400);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});

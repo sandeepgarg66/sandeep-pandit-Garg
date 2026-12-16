@@ -14,7 +14,7 @@ import { useQuiz } from '../../context/QuizContext';
 import { AdminStudentItem } from '../../context/QuizContext';
 
 export const StudentManagementView: React.FC = () => {
-  const { allStudents, updateStudentStatus, completedAttempts } = useQuiz();
+  const { allStudents, updateStudentStatus, dataLoading, dataError } = useQuiz();
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState<'All' | 'Active' | 'Suspended'>('All');
   const [selectedStudent, setSelectedStudent] = useState<AdminStudentItem | null>(null);
@@ -95,7 +95,19 @@ export const StudentManagementView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5 font-medium">
-              {filteredStudents.length === 0 ? (
+              {dataLoading && allStudents.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-12 text-center text-slate-400">
+                    Loading registered candidates…
+                  </td>
+                </tr>
+              ) : dataError && allStudents.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-12 text-center text-rose-200">
+                    {dataError}
+                  </td>
+                </tr>
+              ) : filteredStudents.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-5 py-12 text-center text-slate-400">
                     <Users className="w-10 h-10 text-slate-600 mx-auto mb-2" />
@@ -131,7 +143,7 @@ export const StudentManagementView: React.FC = () => {
                       {student.points} pts
                     </td>
                     <td className="px-5 py-3.5 text-center font-mono font-bold text-amber-300">
-                      #{student.rank}
+                      {student.rank > 0 ? `#${student.rank}` : '—'}
                     </td>
                     <td className="px-5 py-3.5 text-center">
                       <span
@@ -217,7 +229,9 @@ export const StudentManagementView: React.FC = () => {
                 </div>
                 <div className="p-3 rounded-xl bg-white/5">
                   <div className="text-[10px] text-slate-400 uppercase">Rank</div>
-                  <div className="text-lg font-mono font-bold text-amber-300">#{selectedStudent.rank}</div>
+                  <div className="text-lg font-mono font-bold text-amber-300">
+                    {selectedStudent.rank > 0 ? `#${selectedStudent.rank}` : '—'}
+                  </div>
                 </div>
               </div>
 

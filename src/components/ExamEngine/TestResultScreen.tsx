@@ -13,6 +13,14 @@ import {
   Home
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { Question } from '../../types/quiz';
+import {
+  DEFAULT_QUESTION_MARKS,
+  resolveQuestionMarks,
+  roundMarks
+} from '../../lib/questionMarks';
+import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
+import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 
 export const TestResultScreen: React.FC = () => {
   const { activeExam, cancelExam, setActiveSection, toggleBookmark, isBookmarked } = useQuiz();
@@ -21,21 +29,48 @@ export const TestResultScreen: React.FC = () => {
   const result = activeExam.lastAttemptResult;
   const test = activeExam.test;
   if (!result || !test) return null;
+  const isDemo = isDemoTestRecord(test) || Boolean(result.isDemo);
 
   const durationMin = Math.floor(result.timeTakenSeconds / 60);
   const durationSec = result.timeTakenSeconds % 60;
+  const totalCorrectMarks = roundMarks(
+    test.questions.reduce((acc, rawQ) => {
+      const q = rawQ as Question;
+      if (q.correctAnswer && result.answers[q.id] === q.correctAnswer) {
+        return acc + resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS);
+      }
+      return acc;
+    }, 0)
+  );
 
   return (
     <div className="w-full max-w-4xl mx-auto py-6 sm:py-8 px-3 sm:px-6 space-y-6 sm:space-y-8 overflow-x-hidden">
       {/* Top Victory / Score Summary Card */}
       <div className="glass-panel p-4 sm:p-10 rounded-2xl sm:rounded-3xl border border-white/10 relative overflow-hidden shadow-2xl space-y-6">
+        {isDemo && (
+          <div className="rounded-2xl border border-amber-400/40 bg-amber-500/15 px-4 py-3 text-xs font-semibold text-amber-200 flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{DEMO_SCORE_NOTICE}</span>
+          </div>
+        )}
+
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-white/10 pb-6">
           <div className="space-y-1 min-w-0">
-            <span className="text-[10px] sm:text-xs uppercase font-bold tracking-widest text-[#FF8C32] bg-[#FF8C32]/10 px-2.5 sm:px-3 py-1 rounded-full border border-[#FF8C32]/20">
-              Official Assessment Result
+            <span
+              className={`text-[10px] sm:text-xs uppercase font-bold tracking-widest px-2.5 sm:px-3 py-1 rounded-full border ${
+                isDemo
+                  ? 'text-amber-300 bg-amber-500/20 border-amber-400/30'
+                  : 'text-[#FF8C32] bg-[#FF8C32]/10 border-[#FF8C32]/20'
+              }`}
+            >
+              {isDemo ? 'DEMO Practice Result' : 'Official Assessment Result'}
             </span>
             <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white mt-2 truncate">
-              {result.testTitle}
+              {getStudentFacingTestTitle({
+                title: result.testTitle,
+                subject: result.subject || test.subject,
+                topic: test.topic
+              })}
             </h2>
             <p className="text-xs text-slate-400">
               Candidate: <strong className="text-slate-200">{result.studentName}</strong> • Category: <strong className="text-[#FF8C32]">{result.category}</strong>
@@ -59,7 +94,7 @@ export const TestResultScreen: React.FC = () => {
             <CheckCircle2 className="w-5 h-5 text-emerald-400 mx-auto" />
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Correct</span>
             <span className="font-mono text-2xl font-extrabold text-white">{result.correctCount}</span>
-            <span className="text-[10px] text-emerald-400 block font-semibold">+{result.correctCount * test.marksPerCorrect} marks</span>
+            <span className="text-[10px] text-emerald-400 block font-semibold">+{totalCorrectMarks} marks</span>
           </div>
 
           <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 space-y-1">
@@ -67,7 +102,7 @@ export const TestResultScreen: React.FC = () => {
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Wrong</span>
             <span className="font-mono text-2xl font-extrabold text-rose-400">{result.wrongCount}</span>
             <span className="text-[10px] text-rose-400 block font-semibold">
-              {test.negativeMarkingEnabled ? `-${Math.round(result.wrongCount * test.negativeMarks * 100) / 100} deduction` : '0 penalty'}
+              {test.negativeMarkingEnabled ? `-${roundMarks(result.wrongCount * test.negativeMarks)} deduction` : '0 penalty'}
             </span>
           </div>
 
@@ -97,26 +132,28 @@ export const TestResultScreen: React.FC = () => {
           </button>
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
-            <button
-              onClick={() => {
-                cancelExam();
-                setActiveSection('student-leaderboard');
-              }}
-              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Trophy className="w-4 h-4 text-[#FF8C32]" />
-              <span>Leaderboard</span>
-            </button>
+            {!isDemo && (
+              <button
+                onClick={() => {
+                  cancelExam();
+                  setActiveSection('student-leaderboard');
+                }}
+                className="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Trophy className="w-4 h-4 text-[#FF8C32]" />
+                <span>Leaderboard</span>
+              </button>
+            )}
 
             <button
               onClick={() => {
                 cancelExam();
-                setActiveSection('student-dashboard');
+                setActiveSection(isDemo ? 'student-new-tests' : 'student-dashboard');
               }}
               className="w-full sm:w-auto px-6 py-3 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Home className="w-4 h-4 fill-slate-950" />
-              <span>Return to Dashboard</span>
+              <span>{isDemo ? 'Back to Demo Tests' : 'Return to Dashboard'}</span>
             </button>
           </div>
         </div>
@@ -135,9 +172,11 @@ export const TestResultScreen: React.FC = () => {
           </div>
 
           <div className="space-y-4">
-            {test.questions.map((q, idx) => {
+            {test.questions.map((rawQ, idx) => {
+              const q = rawQ as Question;
+              const qMarks = resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS);
               const studentAnswer = result.answers[q.id];
-              const isCorrect = studentAnswer === q.correctAnswer;
+              const isCorrect = Boolean(q.correctAnswer && studentAnswer === q.correctAnswer);
               const isOptionE = studentAnswer === 'E';
               const isUnanswered = !studentAnswer || isOptionE;
 
@@ -168,18 +207,26 @@ export const TestResultScreen: React.FC = () => {
                           ? 'bg-amber-500/20 text-amber-300'
                           : 'bg-rose-500/20 text-rose-300'
                       }`}>
-                        {isCorrect ? `+${test.marksPerCorrect} Marks (Correct)` : isUnanswered ? '0 Marks (Unattempted)' : test.negativeMarkingEnabled ? `-${test.negativeMarks} Marks (Wrong)` : '0 Marks (Wrong)'}
+                        {isCorrect
+                          ? `+${qMarks} ${qMarks === 1 ? 'Mark' : 'Marks'} (Correct)`
+                          : isUnanswered
+                          ? '0 Marks (Unattempted)'
+                          : test.negativeMarkingEnabled
+                          ? `-${test.negativeMarks} Marks (Wrong)`
+                          : '0 Marks (Wrong)'}
                       </span>
 
-                      <button
-                        onClick={() => toggleBookmark(q)}
-                        className={`p-1 rounded-lg transition ${
-                          isBookmarked(q.id) ? 'text-[#FF8C32]' : 'text-slate-400 hover:text-white'
-                        }`}
-                        title="Bookmark question"
-                      >
-                        <Bookmark className="w-4 h-4" />
-                      </button>
+                      {!isDemo && (
+                        <button
+                          onClick={() => toggleBookmark(q)}
+                          className={`p-1 rounded-lg transition ${
+                            isBookmarked(q.id) ? 'text-[#FF8C32]' : 'text-slate-400 hover:text-white'
+                          }`}
+                          title="Bookmark question"
+                        >
+                          <Bookmark className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -240,7 +287,7 @@ export const TestResultScreen: React.FC = () => {
                       Authoritative Explanation:
                     </span>
                     <p className="text-slate-300 leading-relaxed">
-                      {q.explanation}
+                      {q.explanation || 'Explanation unavailable.'}
                     </p>
                   </div>
                 </div>

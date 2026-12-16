@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   LayoutDashboard,
   FileCheck,
@@ -24,6 +24,15 @@ interface StudentLayoutProps {
 export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
   const { activeSection, setActiveSection, studentProfile, verifiedRole, teacherStatus, setCurrentRole } = useQuiz();
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isMobileDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMobileDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isMobileDrawerOpen]);
 
   const canAccessTeacherPanel = verifiedRole === 'teacher' || verifiedRole === 'admin';
   const handleGoTeacherWorkspace = () => {
@@ -66,7 +75,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
           <div className="min-w-0">
             <div className="text-xs font-bold text-white truncate">{currentTab.label}</div>
             <div className="text-[10px] text-slate-400 truncate">
-              {studentProfile.name} • #{studentProfile.currentGlobalRank || 1}
+              {studentProfile.name} • {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
             </div>
           </div>
         </div>
@@ -117,7 +126,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
                     {studentProfile.rankTitle}
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono">
-                    Global Rank #{studentProfile.currentGlobalRank}
+                    Global Rank {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
                   </div>
                 </div>
               </div>
@@ -224,7 +233,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
               {studentProfile.rankTitle}
             </div>
             <div className="text-[10px] text-slate-400 font-mono">
-              Global Rank #{studentProfile.currentGlobalRank}
+              Global Rank {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
             </div>
           </div>
         </div>

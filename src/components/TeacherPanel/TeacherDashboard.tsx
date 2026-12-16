@@ -25,9 +25,28 @@ import {
 import { useQuiz } from '../../context/QuizContext';
 import { Test, Question, TestCategory, QuestionOptionKey } from '../../types/quiz';
 import { AIBulkQuestionManager } from './AIBulkQuestionManager';
+import {
+  DEFAULT_QUESTION_MARKS,
+  formatMarksBadge,
+  resolveQuestionMarks,
+  summarizeTestMarkingScheme,
+  validatePositiveMarks
+} from '../../lib/questionMarks';
+import { MAX_TOTAL_TEST_QUESTIONS } from '../../lib/testAnswerKeys';
+import { evaluateEducatorTestHealth } from '../../lib/testEligibility';
 
 export const TeacherDashboard: React.FC = () => {
-  const { tests, createTest, deleteTest, questions, addQuestion, setActiveSection, firebaseUser } = useQuiz();
+  const {
+    tests,
+    createTest,
+    deleteTest,
+    questions,
+    addQuestion,
+    updateQuestion,
+    deleteQuestion,
+    setActiveSection,
+    firebaseUser
+  } = useQuiz();
   const [activeTab, setActiveTab] = useState<'tests' | 'create-test' | 'question-bank' | 'ai-bulk-import'>('tests');
 
   // Test creation form state
@@ -58,7 +77,17 @@ export const TeacherDashboard: React.FC = () => {
   const [qExplanation, setQExplanation] = useState('');
   const [qSubject, setQSubject] = useState('Indian Polity & Governance');
   const [qDifficulty, setQDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
+  const [qMarks, setQMarks] = useState('1');
   const [qSavedNotice, setQSavedNotice] = useState(false);
+  const [qBuilderError, setQBuilderError] = useState<string | null>(null);
+
+  // Question Bank management & deletion confirmation modals
+  const [bankSearch, setBankSearch] = useState('');
+  const [editingBankQuestion, setEditingBankQuestion] = useState<Question | null>(null);
+  const [editMarksInput, setEditMarksInput] = useState('1');
+  const [editQuestionError, setEditQuestionError] = useState<string | null>(null);
+  const [deleteTestTarget, setDeleteTestTarget] = useState<Test | null>(null);
+  const [deleteQuestionTarget, setDeleteQuestionTarget] = useState<Question | null>(null);
 
   // STRICT TEACHER ISOLATION:
   // 1. My Tests: only tests where createdBy === current authenticated teacher's UID
@@ -103,10 +132,11 @@ export const TeacherDashboard: React.FC = () => {
     return selectedQuestionIds.map(id => map.get(id)).filter((q): q is Question => Boolean(q));
   }, [myQuestions, selectedQuestionIds]);
 
-  // Automatic calculations according to existing project rules
+  // Automatic calculations using teacher-controlled per-question marks
   const calculatedTotalQuestions = selectedQuestionObjects.length;
-  const marksPerCorrect = 2; // Standard competitive exam unit
-  const calculatedMaxMarks = calculatedTotalQuestions * marksPerCorrect;
+  const markingSummary = summarizeTestMarkingScheme(selectedQuestionObjects, DEFAULT_QUESTION_MARKS);
+  const marksPerCorrect = markingSummary.minMark;
+  const calculatedMaxMarks = markingSummary.totalMarks;
   const calculatedNegativeMarks = negativeMarking ? 0.5 : 0; // -0.5 per wrong answer (1/4th penalty)
 
   // Toggle selection for an individual question
@@ -136,7 +166,7 @@ export const TeacherDashboard: React.FC = () => {
     setSelectedQuestionIds(prev => prev.filter(id => id !== qId));
   };
 
-  const handleCreateTestSubmit = (e: React.FormEvent) => {
+  const handleCreateTestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setValidationError(null);
 
@@ -152,6 +182,11 @@ export const TeacherDashboard: React.FC = () => {
 
     if (selectedQuestionObjects.length === 0) {
       setValidationError('Question Bank Selection Required: You must select at least 1 question from your Question Bank to create a test.');
+      return;
+    }
+
+    if (selectedQuestionObjects.length > MAX_TOTAL_TEST_QUESTIONS) {
+      setValidationError(`एक टेस्ट में अधिकतम ${MAX_TOTAL_TEST_QUESTIONS} प्रश्न ही शामिल किए जा सकते हैं। (Maximum ${MAX_TOTAL_TEST_QUESTIONS} questions allowed per test.)`);
       return;
     }
 
@@ -172,62 +207,84 @@ export const TeacherDashboard: React.FC = () => {
       qIdsSet.add(q.id);
     }
 
-    createTest({
-      title: testTitle.trim(),
-      description: testDescription.trim(),
-      category: testCategory,
-      subject: testSubject.trim(),
-      topic: testTopic.trim(),
-      durationMinutes: Number(testDuration),
-      totalQuestions: calculatedTotalQuestions,
-      maxMarks: calculatedMaxMarks,
-      marksPerCorrect: marksPerCorrect,
-      negativeMarkingEnabled: negativeMarking,
-      negativeMarks: calculatedNegativeMarks,
-      createdBy: currentTeacherUid,
-      teacherName: firebaseUser?.displayName || 'Faculty Educator',
-      questions: selectedQuestionObjects,
-      status: 'Pending Approval'
-    });
+    try {
+      await createTest({
+        title: testTitle.trim(),
+        description: testDescription.trim(),
+        category: testCategory,
+        subject: testSubject.trim(),
+        topic: testTopic.trim(),
+        durationMinutes: Number(testDuration),
+        totalQuestions: calculatedTotalQuestions,
+        maxMarks: calculatedMaxMarks,
+        marksPerCorrect: marksPerCorrect,
+        negativeMarkingEnabled: negativeMarking,
+        negativeMarks: calculatedNegativeMarks,
+        createdBy: currentTeacherUid,
+        teacherName: firebaseUser?.displayName || 'Faculty Educator',
+        questions: selectedQuestionObjects,
+        status: 'Pending Approval'
+      });
 
-    setTestCreatedNotice(true);
-    // Reset selection and form
-    setTestTitle('');
-    setTestDescription('');
-    setSelectedQuestionIds([]);
-    setTimeout(() => {
-      setTestCreatedNotice(false);
-      setActiveTab('tests');
-    }, 2200);
+      setTestCreatedNotice(true);
+      // Reset selection and form only after confirmed save
+      setTestTitle('');
+      setTestDescription('');
+      setSelectedQuestionIds([]);
+      setTimeout(() => {
+        setTestCreatedNotice(false);
+        setActiveTab('tests');
+      }, 2200);
+    } catch (err) {
+      setValidationError(
+        err instanceof Error ? err.message : 'टेस्ट सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
+      );
+    }
   };
 
-  const handleAddQuestionSubmit = (e: React.FormEvent) => {
+  const handleAddQuestionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setQBuilderError(null);
     if (!currentTeacherUid) {
-      alert('Authentication required: You must be signed in as an educator.');
+      setQBuilderError('Authentication required: You must be signed in as an educator.');
       return;
     }
 
-    addQuestion({
-      statement: qStatement.trim(),
-      options: { A: optA.trim(), B: optB.trim(), C: optC.trim(), D: optD.trim() },
-      correctAnswer: correctKey,
-      explanation: qExplanation.trim(),
-      subject: qSubject.trim(),
-      topic: 'General Topic',
-      difficulty: qDifficulty,
-      marks: 2,
-      createdBy: currentTeacherUid,
-      createdByName: firebaseUser?.displayName || 'Faculty Educator'
-    });
-    setQSavedNotice(true);
-    setQStatement('');
-    setOptA('');
-    setOptB('');
-    setOptC('');
-    setOptD('');
-    setQExplanation('');
-    setTimeout(() => setQSavedNotice(false), 2500);
+    const marksCheck = validatePositiveMarks(qMarks);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      setQBuilderError(
+        marksCheck.error || 'कृपया प्रश्न के लिए 0 से बड़ा मान्य अंक (positive number) दर्ज करें।'
+      );
+      return;
+    }
+
+    try {
+      await addQuestion({
+        statement: qStatement.trim(),
+        options: { A: optA.trim(), B: optB.trim(), C: optC.trim(), D: optD.trim() },
+        correctAnswer: correctKey,
+        explanation: qExplanation.trim(),
+        subject: qSubject.trim(),
+        topic: 'General Topic',
+        difficulty: qDifficulty,
+        marks: marksCheck.value,
+        createdBy: currentTeacherUid,
+        createdByName: firebaseUser?.displayName || 'Faculty Educator'
+      });
+      setQSavedNotice(true);
+      setQStatement('');
+      setOptA('');
+      setOptB('');
+      setOptC('');
+      setOptD('');
+      setQExplanation('');
+      setQMarks('1');
+      setTimeout(() => setQSavedNotice(false), 2500);
+    } catch (err) {
+      setQBuilderError(
+        err instanceof Error ? err.message : 'प्रश्न सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
+      );
+    }
   };
 
   return (
@@ -387,6 +444,7 @@ export const TeacherDashboard: React.FC = () => {
                       const isPublished = t.status === 'Published';
                       const isRejected = t.status === 'Rejected';
                       const hasAdminApproval = Boolean(t.approvedBy || t.approvalStatus === 'Approved');
+                      const health = evaluateEducatorTestHealth(t);
 
                       return (
                         <tr key={t.id} className="hover:bg-white/5 transition">
@@ -406,17 +464,33 @@ export const TeacherDashboard: React.FC = () => {
                             {t.questions.length} Qs <span className="text-slate-400 text-[11px]">({t.maxMarks} M)</span>
                           </td>
                           <td className="px-5 py-3.5 text-center whitespace-nowrap">
-                            <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                              isPublished
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                : isPending
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                                : isRejected
-                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                                : 'bg-slate-800 text-slate-300 border border-white/10'
-                            }`}>
-                              {t.status}
-                            </span>
+                            <div className="flex flex-col items-center gap-1">
+                              <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                                isPublished
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                  : isPending
+                                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                  : isRejected
+                                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                                  : 'bg-slate-800 text-slate-300 border border-white/10'
+                              }`}>
+                                {t.status}
+                              </span>
+                              <span
+                                title={health.actionableHint}
+                                className={`inline-block px-2 py-0.5 rounded text-[9px] font-bold border ${
+                                  health.severity === 'success'
+                                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                                    : health.severity === 'warning'
+                                    ? 'bg-amber-500/10 text-amber-300 border-amber-500/25'
+                                    : health.severity === 'error'
+                                    ? 'bg-rose-500/10 text-rose-300 border-rose-500/25'
+                                    : 'bg-white/5 text-slate-400 border-white/10'
+                                }`}
+                              >
+                                {health.label}
+                              </span>
+                            </div>
                           </td>
                           <td className="px-5 py-3.5 text-left">
                             {isPending && (
@@ -459,11 +533,7 @@ export const TeacherDashboard: React.FC = () => {
                           <td className="px-5 py-3.5 text-right whitespace-nowrap">
                             {canDelete ? (
                               <button
-                                onClick={() => {
-                                  if (confirm(`Are you sure you want to delete "${t.title}"?`)) {
-                                    deleteTest(t.id);
-                                  }
-                                }}
+                                onClick={() => setDeleteTestTarget(t)}
                                 className="p-1.5 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition cursor-pointer"
                                 title="Delete Test"
                               >
@@ -776,6 +846,9 @@ export const TeacherDashboard: React.FC = () => {
                             }`}>
                               {q.difficulty}
                             </span>
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 font-mono font-bold">
+                              {formatMarksBadge(q.marks)}
+                            </span>
                             <span className="text-[10px] text-emerald-400 font-mono font-bold">
                               Key: {q.correctAnswer}
                             </span>
@@ -868,8 +941,15 @@ export const TeacherDashboard: React.FC = () => {
                   <span className="text-base sm:text-xl font-extrabold font-mono text-white">{calculatedTotalQuestions}</span>
                 </div>
                 <div className="p-2.5 sm:p-3 rounded-2xl bg-white/5 border border-white/10 min-w-[75px]">
-                  <span className="text-[10px] text-slate-400 block font-semibold uppercase">Marks</span>
+                  <span className="text-[10px] text-slate-400 block font-semibold uppercase">Total Marks</span>
                   <span className="text-base sm:text-xl font-extrabold font-mono text-emerald-400">{calculatedMaxMarks}</span>
+                  {calculatedTotalQuestions > 0 && (
+                    <span className="block text-[9px] text-slate-400 font-mono mt-0.5">
+                      {markingSummary.isUniform
+                        ? `+${markingSummary.minMark}/Q`
+                        : `+${markingSummary.minMark}–${markingSummary.maxMark}/Q`}
+                    </span>
+                  )}
                 </div>
                 <div className="p-2.5 sm:p-3 rounded-2xl bg-white/5 border border-white/10 min-w-[75px]">
                   <span className="text-[10px] text-slate-400 block font-semibold uppercase">Negative</span>
@@ -895,7 +975,10 @@ export const TeacherDashboard: React.FC = () => {
                       <span className="w-5 h-5 rounded-full bg-[#FF8C32]/20 text-[#FF8C32] font-mono text-[10px] font-bold flex items-center justify-center shrink-0">
                         {idx + 1}
                       </span>
-                      <span className="max-w-[200px] sm:max-w-xs truncate">{q.statement}</span>
+                      <span className="max-w-[180px] sm:max-w-xs truncate">{q.statement}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold shrink-0">
+                        +{resolveQuestionMarks(q.marks)}
+                      </span>
                       <button
                         type="button"
                         onClick={() => handleRemoveSelectedQuestion(q.id)}
@@ -955,6 +1038,13 @@ export const TeacherDashboard: React.FC = () => {
             <div className="p-4 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center gap-2">
               <CheckCircle className="w-5 h-5 shrink-0" />
               <span>Question saved to your verified Question Bank! It is now selectable in the Create Assessment Form.</span>
+            </div>
+          )}
+
+          {qBuilderError && (
+            <div className="p-4 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold flex items-center gap-2">
+              <AlertCircle className="w-5 h-5 shrink-0" />
+              <span>{qBuilderError}</span>
             </div>
           )}
 
@@ -1023,7 +1113,7 @@ export const TeacherDashboard: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">
                   Correct Answer Key *
@@ -1062,6 +1152,24 @@ export const TeacherDashboard: React.FC = () => {
                   <option value="Hard">Hard</option>
                 </select>
               </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1">
+                  Marks (Default 1) *
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={qMarks}
+                  onChange={(e) => {
+                    setQMarks(e.target.value);
+                    setQBuilderError(null);
+                  }}
+                  placeholder="1"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-emerald-300 font-mono font-bold text-xs focus:border-[#FF8C32] outline-none"
+                />
+              </div>
             </div>
 
             <div>
@@ -1091,8 +1199,335 @@ export const TeacherDashboard: React.FC = () => {
         </form>
       )}
 
+      {/* Manage Saved Question Bank Section */}
+      {activeTab === 'question-bank' && (
+        <div className="glass-card p-6 sm:p-8 rounded-3xl border border-white/10 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5 pb-4">
+            <div>
+              <h3 className="font-heading font-bold text-lg text-white">
+                My Question Bank ({myQuestions.length})
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Edit or remove questions created by you. All changes sync directly with Firestore.
+              </p>
+            </div>
+            <div className="relative w-full sm:w-64 text-xs">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={bankSearch}
+                onChange={e => setBankSearch(e.target.value)}
+                placeholder="Search my questions..."
+                className="w-full pl-9 pr-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
+              />
+            </div>
+          </div>
+
+          {myQuestions.length === 0 ? (
+            <p className="text-xs text-slate-400 text-center py-6">
+              No questions in your Question Bank yet. Use the form above or AI Generator to add MCQs.
+            </p>
+          ) : (
+            <div className="space-y-3 max-h-[460px] overflow-y-auto pr-1 custom-scrollbar">
+              {myQuestions
+                .filter(q =>
+                  !bankSearch.trim() ||
+                  q.statement.toLowerCase().includes(bankSearch.toLowerCase()) ||
+                  q.subject.toLowerCase().includes(bankSearch.toLowerCase()) ||
+                  q.topic?.toLowerCase().includes(bankSearch.toLowerCase())
+                )
+                .map((q, idx) => (
+                  <div
+                    key={q.id}
+                    className="p-4 rounded-2xl bg-white/[0.02] border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1 flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                        <span className="font-mono text-slate-400 font-bold">#{idx + 1}</span>
+                        <span className="px-2 py-0.5 rounded bg-[#FF8C32]/10 text-[#FF8C32] font-semibold">
+                          {q.subject}
+                        </span>
+                        <span className="text-slate-400">{q.difficulty}</span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 font-mono font-bold">
+                          {formatMarksBadge(q.marks)}
+                        </span>
+                        <span className="text-emerald-400 font-mono font-bold">Key: {q.correctAnswer}</span>
+                      </div>
+                      <p className="text-xs sm:text-sm font-medium text-white break-words">
+                        {q.statement}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingBankQuestion({ ...q, options: { ...q.options } });
+                          setEditMarksInput(String(resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS)));
+                          setEditQuestionError(null);
+                        }}
+                        className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10 transition cursor-pointer"
+                        title="Edit Question"
+                      >
+                        <Edit className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteQuestionTarget(q)}
+                        className="p-2 rounded-xl bg-rose-950/30 hover:bg-rose-900/60 text-rose-300 border border-rose-500/20 transition cursor-pointer"
+                        title="Delete Question"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Tab 4: AI Question Generator & Bulk Import */}
       {activeTab === 'ai-bulk-import' && <AIBulkQuestionManager />}
+
+      {/* Delete Test Confirmation Modal */}
+      {deleteTestTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div className="glass-panel p-6 rounded-3xl border border-rose-500/30 max-w-md w-full space-y-4">
+            <h3 className="font-heading font-bold text-lg text-white">Delete Assessment?</h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Are you sure you want to permanently delete <strong>"{deleteTestTarget.title}"</strong>? This action cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTestTarget(null)}
+                className="px-4 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = deleteTestTarget;
+                  setDeleteTestTarget(null);
+                  deleteTest(target.id);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Delete Permanently
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Question Confirmation Modal */}
+      {deleteQuestionTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <div className="glass-panel p-6 rounded-3xl border border-rose-500/30 max-w-md w-full space-y-4">
+            <h3 className="font-heading font-bold text-lg text-white">Delete Question?</h3>
+            <p className="text-xs text-slate-300 leading-relaxed line-clamp-3">
+              Delete "{deleteQuestionTarget.statement}" from your Question Bank?
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteQuestionTarget(null)}
+                className="px-4 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteQuestion(deleteQuestionTarget.id);
+                  setSelectedQuestionIds(prev => prev.filter(id => id !== deleteQuestionTarget.id));
+                  setDeleteQuestionTarget(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Delete Question
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Question Modal */}
+      {editingBankQuestion && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setEditQuestionError(null);
+              const marksCheck = validatePositiveMarks(editMarksInput);
+              if (!marksCheck.valid || marksCheck.value === undefined) {
+                setEditQuestionError(
+                  marksCheck.error ||
+                    'कृपया प्रश्न के लिए 0 से बड़ा मान्य अंक (positive number) दर्ज करें।'
+                );
+                return;
+              }
+              try {
+                await updateQuestion(editingBankQuestion.id, {
+                  statement: editingBankQuestion.statement.trim(),
+                  options: editingBankQuestion.options,
+                  correctAnswer: editingBankQuestion.correctAnswer,
+                  explanation: editingBankQuestion.explanation.trim(),
+                  subject: editingBankQuestion.subject.trim(),
+                  difficulty: editingBankQuestion.difficulty,
+                  marks: marksCheck.value
+                });
+                setEditingBankQuestion(null);
+              } catch (err) {
+                setEditQuestionError(
+                  err instanceof Error ? err.message : 'प्रश्न अपडेट करने में त्रुटि हुई।'
+                );
+              }
+            }}
+            className="glass-panel p-6 sm:p-8 rounded-3xl border border-white/20 max-w-xl w-full space-y-4 max-h-[90vh] overflow-y-auto custom-scrollbar text-xs"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <h3 className="font-heading font-bold text-lg text-white">Edit Bank Question</h3>
+              <button
+                type="button"
+                onClick={() => setEditingBankQuestion(null)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editQuestionError && (
+              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{editQuestionError}</span>
+              </div>
+            )}
+
+            <div>
+              <label className="block font-bold text-slate-300 mb-1">Statement *</label>
+              <textarea
+                rows={3}
+                required
+                value={editingBankQuestion.statement}
+                onChange={e =>
+                  setEditingBankQuestion(prev => (prev ? { ...prev, statement: e.target.value } : prev))
+                }
+                className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {(['A', 'B', 'C', 'D'] as const).map(k => (
+                <div key={k}>
+                  <label className="block font-bold text-slate-300 mb-1">Option {k} *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editingBankQuestion.options[k]}
+                    onChange={e =>
+                      setEditingBankQuestion(prev =>
+                        prev ? { ...prev, options: { ...prev.options, [k]: e.target.value } } : prev
+                      )
+                    }
+                    className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block font-bold text-slate-300 mb-1">Correct Answer *</label>
+                <select
+                  value={editingBankQuestion.correctAnswer}
+                  onChange={e =>
+                    setEditingBankQuestion(prev =>
+                      prev ? { ...prev, correctAnswer: e.target.value as QuestionOptionKey } : prev
+                    )
+                  }
+                  className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+                >
+                  <option value="A">Option A</option>
+                  <option value="B">Option B</option>
+                  <option value="C">Option C</option>
+                  <option value="D">Option D</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-300 mb-1">Subject</label>
+                <input
+                  type="text"
+                  value={editingBankQuestion.subject}
+                  onChange={e =>
+                    setEditingBankQuestion(prev => (prev ? { ...prev, subject: e.target.value } : prev))
+                  }
+                  className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-300 mb-1">Difficulty</label>
+                <select
+                  value={editingBankQuestion.difficulty}
+                  onChange={e =>
+                    setEditingBankQuestion(prev =>
+                      prev ? { ...prev, difficulty: e.target.value as 'Easy' | 'Medium' | 'Hard' } : prev
+                    )
+                  }
+                  className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+                >
+                  <option value="Easy">Easy</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Hard">Hard</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-300 mb-1">Marks *</label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={editMarksInput}
+                  onChange={e => {
+                    setEditMarksInput(e.target.value);
+                    setEditQuestionError(null);
+                  }}
+                  className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-bold text-slate-300 mb-1">Explanation</label>
+              <textarea
+                rows={2}
+                value={editingBankQuestion.explanation}
+                onChange={e =>
+                  setEditingBankQuestion(prev => (prev ? { ...prev, explanation: e.target.value } : prev))
+                }
+                className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setEditingBankQuestion(null)}
+                className="px-4 py-2 rounded-xl bg-white/10 text-white font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold cursor-pointer"
+              >
+                Save Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

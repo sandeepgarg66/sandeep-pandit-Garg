@@ -26,6 +26,7 @@ import {
   DirectoryStatusFilter,
   computeUserManagementStats
 } from '../../lib/roleManagementRules';
+import { calculateTestTotalMarks } from '../../lib/questionMarks';
 
 interface AdminDashboardOverviewProps {
   setActiveTab: (tab: AdminTab) => void;
@@ -43,7 +44,10 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
     allStudents,
     allUsers,
     auditLogs,
-    completedAttempts,
+    adminAllAttempts,
+    dataLoading,
+    dataError,
+    isCatalogFromCache,
     approveTest,
     rejectTest,
     firebaseUser
@@ -218,7 +222,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
           <div className="text-2xl font-mono font-extrabold text-white">{allStudents.length}</div>
           <div className="text-[10px] text-emerald-400 flex items-center gap-1">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            100% Verified
+            {allStudents.filter(s => s.status === 'Active').length} Active
           </div>
         </div>
 
@@ -270,9 +274,11 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <Award className="w-4 h-4 text-[#FF8C32]" />
           </div>
           <div className="text-2xl font-mono font-extrabold text-[#FF8C32]">
-            {completedAttempts.length}
+            {adminAllAttempts.length}
           </div>
-          <div className="text-[10px] text-emerald-400">One attempt enforced</div>
+          <div className="text-[10px] text-emerald-400">
+            {adminAllAttempts.length >= 100 ? 'Latest 100 attempts • One attempt enforced' : 'One attempt enforced'}
+          </div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1 hover:border-[#FF8C32]/30 transition">
@@ -280,8 +286,12 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <span className="text-[11px] font-semibold text-slate-400 uppercase">System Engine</span>
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
           </div>
-          <div className="text-xl font-bold text-emerald-400 font-mono">ONLINE</div>
-          <div className="text-[10px] text-slate-400">Zero Update-Gap Active</div>
+          <div className={`text-xl font-bold font-mono ${dataError ? 'text-rose-400' : dataLoading ? 'text-amber-300' : isCatalogFromCache ? 'text-amber-300' : 'text-emerald-400'}`}>
+            {dataError ? 'DEGRADED' : dataLoading ? 'SYNCING' : isCatalogFromCache ? 'CACHED' : 'CONNECTED'}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            {dataError ? 'Firestore sync failed' : dataLoading ? 'Syncing Firestore collections' : isCatalogFromCache ? 'Showing offline cached snapshot' : 'Live Firestore synced'}
+          </div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1 hover:border-[#FF8C32]/30 transition">
@@ -314,7 +324,15 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
               </button>
             </div>
 
-            {pendingTests.length === 0 ? (
+            {dataLoading && tests.length === 0 ? (
+              <div className="p-8 text-center rounded-2xl bg-white/5 border border-white/5 text-xs text-slate-400">
+                Loading pending approvals…
+              </div>
+            ) : dataError && tests.length === 0 ? (
+              <div className="p-8 text-center rounded-2xl bg-rose-950/20 border border-rose-500/30 text-xs text-rose-200">
+                {dataError}
+              </div>
+            ) : pendingTests.length === 0 ? (
               <div className="p-8 text-center rounded-2xl bg-white/5 border border-white/5 space-y-2">
                 <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
                 <div className="text-xs font-semibold text-white">Approvals Queue is Clear!</div>
@@ -338,7 +356,7 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
                         {test.title}
                       </h4>
                       <p className="text-[11px] text-slate-400">
-                        By {test.teacherName || test.createdBy} • {test.durationMinutes} mins • {test.maxMarks} marks
+                        By {test.teacherName || test.createdBy} • {test.durationMinutes} mins • {calculateTestTotalMarks(test.questions, test.maxMarks)} marks
                       </p>
                     </div>
 
@@ -383,22 +401,36 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             </div>
 
             <div className="space-y-3">
-              {auditLogs.slice(0, 4).map(log => (
-                <div
-                  key={log.id}
-                  className="p-3.5 rounded-2xl bg-white/5 border border-white/5 flex items-start justify-between gap-3 text-xs"
-                >
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-white">{log.actor}</span>
-                      <span className="text-[10px] text-slate-400 font-mono">({log.actorRole})</span>
-                    </div>
-                    <div className="text-slate-300">{log.action}</div>
-                    <div className="text-[10px] text-slate-400 font-mono">{log.target}</div>
-                  </div>
-                  <span className="text-[10px] text-slate-400 font-mono shrink-0">{log.timestamp}</span>
+              {dataLoading && auditLogs.length === 0 ? (
+                <div className="p-6 text-center rounded-2xl bg-white/5 border border-white/5 text-xs text-slate-400">
+                  Loading audit logs…
                 </div>
-              ))}
+              ) : dataError && auditLogs.length === 0 ? (
+                <div className="p-6 text-center rounded-2xl bg-rose-950/20 border border-rose-500/30 text-xs text-rose-200">
+                  {dataError}
+                </div>
+              ) : auditLogs.length === 0 ? (
+                <div className="p-6 text-center rounded-2xl bg-white/5 border border-white/5 text-xs text-slate-400">
+                  No administrative audit events recorded yet.
+                </div>
+              ) : (
+                auditLogs.slice(0, 4).map(log => (
+                  <div
+                    key={log.id}
+                    className="p-3.5 rounded-2xl bg-white/5 border border-white/5 flex items-start justify-between gap-3 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-white">{log.actor}</span>
+                        <span className="text-[10px] text-slate-400 font-mono">({log.actorRole})</span>
+                      </div>
+                      <div className="text-slate-300">{log.action}</div>
+                      <div className="text-[10px] text-slate-400 font-mono">{log.target}</div>
+                    </div>
+                    <span className="text-[10px] text-slate-400 font-mono shrink-0">{log.timestamp}</span>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

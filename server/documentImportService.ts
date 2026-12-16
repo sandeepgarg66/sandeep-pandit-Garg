@@ -1,8 +1,10 @@
 import path from 'node:path';
 import mammoth from 'mammoth';
-import * as XLSX from 'xlsx';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import type { RoleStoreAdapter, VerifiedCallerToken } from './firebaseAdmin.ts';
+
+(globalThis as { pdfjsWorker?: unknown }).pdfjsWorker ??= pdfjsWorker;
 import { RoleServiceHttpError, resolveVerifiedEducator } from './roleService.ts';
 import {
   parseBulkTextToQuestionsPure,
@@ -10,8 +12,21 @@ import {
   applyQuestionBankFlags,
   type StagedQuestionItem
 } from '../src/lib/questionParser.ts';
+import {
+  DEFAULT_QUESTION_MARKS,
+  resolveQuestionMarks,
+  validatePositiveMarks
+} from '../src/lib/questionMarks.ts';
+import {
+  MAX_SPREADSHEET_ROWS,
+  parseCsvBufferSafely,
+  parseXlsxBufferSafely,
+  verifySafeDocxZipArchive
+} from './safeSpreadsheetParser.ts';
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB in-memory limit
+export const MAX_PDF_PAGES = 150;
+export const MAX_EXTRACTED_TEXT_CHARS = 2_000_000;
 const SUPPORTED_EXTENSIONS = new Set(['.pdf', '.docx', '.xlsx', '.csv', '.json', '.txt']);
 
 export interface ParseQuestionFileInput {
@@ -21,6 +36,7 @@ export interface ParseQuestionFileInput {
   defaultSubject?: string;
   defaultTopic?: string;
   defaultDifficulty?: 'Easy' | 'Medium' | 'Hard';
+  defaultMarks?: number;
 }
 
 export interface ParseQuestionFileResult {
@@ -36,15 +52,23 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<{ text: string;
     data: new Uint8Array(buffer),
     useSystemFonts: true,
     disableFontFace: true,
-    isEvalSupported: false,
     verbosity: 0
   });
 
-  const pdfDoc = await loadingTask.promise;
-  const numPages = pdfDoc.numPages || 0;
+  let pdfDoc: Awaited<typeof loadingTask.promise> | null = null;
+  let numPages = 0;
   const pageTexts: string[] = [];
+  let totalChars = 0;
 
   try {
+    pdfDoc = await loadingTask.promise;
+    numPages = pdfDoc.numPages || 0;
+    if (numPages > MAX_PDF_PAGES) {
+      throw new RoleServiceHttpError(
+        422,
+        `PDF page count (${numPages}) exceeds the maximum supported limit of ${MAX_PDF_PAGES} pages.`
+      );
+    }
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
       const page = await pdfDoc.getPage(pageNum);
       const textContent = await page.getTextContent();
@@ -64,10 +88,19 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<{ text: string;
       if (currentLine.trim()) {
         lines.push(currentLine.trim());
       }
-      pageTexts.push(lines.filter(Boolean).join('\n'));
+      const pageJoined = lines.filter(Boolean).join('\n');
+      totalChars += pageJoined.length;
+      if (totalChars > MAX_EXTRACTED_TEXT_CHARS) {
+        throw new RoleServiceHttpError(
+          422,
+          'Extracted PDF text exceeds maximum supported character limit.'
+        );
+      }
+      pageTexts.push(pageJoined);
     }
   } finally {
-    await pdfDoc.destroy().catch(() => {});
+    await pdfDoc?.cleanup().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
   }
 
   return {
@@ -80,7 +113,8 @@ function parseJsonQuestionBuffer(
   text: string,
   defaultSubject: string,
   defaultTopic: string,
-  defaultDifficulty: 'Easy' | 'Medium' | 'Hard'
+  defaultDifficulty: 'Easy' | 'Medium' | 'Hard',
+  defaultMarks: number = DEFAULT_QUESTION_MARKS
 ): StagedQuestionItem[] {
   let parsed: unknown;
   try {
@@ -102,6 +136,12 @@ function parseJsonQuestionBuffer(
     throw new RoleServiceHttpError(
       400,
       'JSON must be an array of question objects or { "questions": [...] }. / JSON में प्रश्नों की array होनी चाहिए।'
+    );
+  }
+  if (rawList.length > MAX_SPREADSHEET_ROWS) {
+    throw new RoleServiceHttpError(
+      422,
+      `JSON question list exceeds maximum limit of ${MAX_SPREADSHEET_ROWS} entries.`
     );
   }
 
@@ -136,7 +176,7 @@ function parseJsonQuestionBuffer(
       subject: String(item.subject || defaultSubject).trim(),
       topic: String(item.topic || defaultTopic).trim(),
       difficulty,
-      marks: Number(item.marks) > 0 ? Number(item.marks) : 2,
+      marks: resolveQuestionMarks(item.marks, defaultMarks),
       selected: !missingAnswer && !missingOption,
       source: 'file',
       validationFlags: {
@@ -186,6 +226,14 @@ export async function parseUploadedQuestionFile(
   const defaultSubject = (input.defaultSubject || 'Uploaded Document').trim();
   const defaultTopic = (input.defaultTopic || safeFileName.replace(/\.[^/.]+$/, '') || 'General Topic').trim();
   const defaultDifficulty = input.defaultDifficulty || 'Medium';
+  let defaultMarks = DEFAULT_QUESTION_MARKS;
+  if (input.defaultMarks !== undefined) {
+    const marksCheck = validatePositiveMarks(input.defaultMarks);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      throw new RoleServiceHttpError(400, marksCheck.error || 'Marks must be a positive number.');
+    }
+    defaultMarks = marksCheck.value;
+  }
   const warnings: string[] = [];
   let questions: StagedQuestionItem[] = [];
 
@@ -193,7 +241,8 @@ export async function parseUploadedQuestionFile(
     let pdfData: { text: string; numPages: number };
     try {
       pdfData = await extractTextFromPdfBuffer(input.buffer);
-    } catch {
+    } catch (err) {
+      if (err instanceof RoleServiceHttpError) throw err;
       throw new RoleServiceHttpError(
         422,
         'Could not read this PDF file. It may be corrupted or password-protected. / यह PDF पढ़ी नहीं जा सकी। संभवतः फ़ाइल खराब या पासवर्ड-सुरक्षित है।'
@@ -213,9 +262,11 @@ export async function parseUploadedQuestionFile(
       defaultSubject,
       defaultTopic,
       defaultDifficulty,
-      'file'
+      'file',
+      defaultMarks
     );
   } else if (ext === '.docx') {
+    verifySafeDocxZipArchive(input.buffer);
     let rawText = '';
     try {
       const result = await mammoth.extractRawText({ buffer: input.buffer });
@@ -224,6 +275,13 @@ export async function parseUploadedQuestionFile(
       throw new RoleServiceHttpError(
         422,
         'Could not parse DOCX document. Please check that the file is a valid Word (.docx) document. / यह DOCX फ़ाइल पढ़ी नहीं जा सकी।'
+      );
+    }
+
+    if (rawText.length > MAX_EXTRACTED_TEXT_CHARS) {
+      throw new RoleServiceHttpError(
+        422,
+        'Extracted DOCX text exceeds maximum supported character limit.'
       );
     }
 
@@ -239,32 +297,39 @@ export async function parseUploadedQuestionFile(
       defaultSubject,
       defaultTopic,
       defaultDifficulty,
-      'file'
+      'file',
+      defaultMarks
     );
   } else if (ext === '.xlsx' || ext === '.csv') {
-    let workbook: XLSX.WorkBook;
+    let parsedSheet: { rows: Record<string, unknown>[]; matrix: string[][] };
     try {
-      workbook = XLSX.read(input.buffer, { type: 'buffer' });
-    } catch {
+      parsedSheet =
+        ext === '.xlsx'
+          ? parseXlsxBufferSafely(input.buffer)
+          : parseCsvBufferSafely(input.buffer);
+    } catch (err) {
+      if (err instanceof RoleServiceHttpError) throw err;
       throw new RoleServiceHttpError(
         422,
         'Could not read spreadsheet file. Please verify the XLSX/CSV structure. / स्प्रेडशीट फ़ाइल पढ़ी नहीं जा सकी।'
       );
     }
 
-    const firstSheetName = workbook.SheetNames[0];
-    if (!firstSheetName) {
+    if (parsedSheet.matrix.length === 0) {
       throw new RoleServiceHttpError(422, 'Spreadsheet contains no worksheets. / शीट खाली है।');
     }
 
-    const sheet = workbook.Sheets[firstSheetName];
-    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
-    questions = parseSpreadsheetRowsToQuestions(rows, defaultSubject, defaultTopic, defaultDifficulty);
+    questions = parseSpreadsheetRowsToQuestions(
+      parsedSheet.rows,
+      defaultSubject,
+      defaultTopic,
+      defaultDifficulty,
+      defaultMarks
+    );
 
     // Fallback: if single-column unstructured MCQ text was pasted into spreadsheet rows
     if (questions.length === 0) {
-      const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-      const flattened = matrix
+      const flattened = parsedSheet.matrix
         .map(r => (Array.isArray(r) ? r.map(c => String(c ?? '').trim()).filter(Boolean).join(' ') : ''))
         .filter(Boolean)
         .join('\n');
@@ -273,7 +338,8 @@ export async function parseUploadedQuestionFile(
         defaultSubject,
         defaultTopic,
         defaultDifficulty,
-        'file'
+        'file',
+        defaultMarks
       );
     }
   } else if (ext === '.json') {
@@ -281,17 +347,22 @@ export async function parseUploadedQuestionFile(
       input.buffer.toString('utf-8'),
       defaultSubject,
       defaultTopic,
-      defaultDifficulty
+      defaultDifficulty,
+      defaultMarks
     );
   } else {
     // .txt
     const text = input.buffer.toString('utf-8');
+    if (text.length > MAX_EXTRACTED_TEXT_CHARS) {
+      throw new RoleServiceHttpError(422, 'Text file exceeds maximum supported character limit.');
+    }
     questions = parseBulkTextToQuestionsPure(
       text,
       defaultSubject,
       defaultTopic,
       defaultDifficulty,
-      'file'
+      'file',
+      defaultMarks
     );
   }
 
@@ -327,22 +398,46 @@ export async function executeParseQuestionFile(params: {
     fileName?: unknown;
     mimeType?: unknown;
     contentBase64?: unknown;
+    fileDataBase64?: unknown;
     defaultSubject?: unknown;
     defaultTopic?: unknown;
     defaultDifficulty?: unknown;
+    defaultMarks?: unknown;
   };
-}): Promise<{ success: true } & ParseQuestionFileResult> {
+}): Promise<{ success: true; totalExtracted: number } & ParseQuestionFileResult> {
   await resolveVerifiedEducator(params.callerToken, params.store);
 
   const fileName = typeof params.body.fileName === 'string' ? params.body.fileName : '';
   const mimeType = typeof params.body.mimeType === 'string' ? params.body.mimeType : undefined;
-  const contentBase64 = typeof params.body.contentBase64 === 'string' ? params.body.contentBase64.trim() : '';
+  const rawContent =
+    typeof params.body.contentBase64 === 'string'
+      ? params.body.contentBase64
+      : typeof params.body.fileDataBase64 === 'string'
+      ? params.body.fileDataBase64
+      : '';
+  const contentBase64 = rawContent.trim();
 
   if (!contentBase64) {
     throw new RoleServiceHttpError(400, 'File payload is missing. / फ़ाइल डेटा प्राप्त नहीं हुआ।');
   }
 
+  let defaultMarks = DEFAULT_QUESTION_MARKS;
+  if (params.body.defaultMarks !== undefined && params.body.defaultMarks !== '') {
+    const marksCheck = validatePositiveMarks(params.body.defaultMarks);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      throw new RoleServiceHttpError(400, marksCheck.error || 'Marks must be a positive number.');
+    }
+    defaultMarks = marksCheck.value;
+  }
+
   const pureBase64 = contentBase64.includes(',') ? contentBase64.split(',').pop() || '' : contentBase64;
+  // Base64 expands bytes by ~4/3; 11.5M chars safely caps 8 MB binary payloads before decoding
+  if (pureBase64.length > 11_500_000) {
+    throw new RoleServiceHttpError(
+      413,
+      'File exceeds the 8 MB maximum upload limit. / फ़ाइल का आकार 8 MB की अधिकतम सीमा से अधिक है।'
+    );
+  }
   const buffer = Buffer.from(pureBase64, 'base64');
 
   const diffRaw = params.body.defaultDifficulty;
@@ -355,11 +450,13 @@ export async function executeParseQuestionFile(params: {
     buffer,
     defaultSubject: typeof params.body.defaultSubject === 'string' ? params.body.defaultSubject : undefined,
     defaultTopic: typeof params.body.defaultTopic === 'string' ? params.body.defaultTopic : undefined,
-    defaultDifficulty
+    defaultDifficulty,
+    defaultMarks
   });
 
   return {
     success: true,
+    totalExtracted: result.extractedCount,
     ...result
   };
 }

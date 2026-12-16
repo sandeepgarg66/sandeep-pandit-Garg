@@ -16,6 +16,13 @@ import {
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { Test, TestCategory, TestStatus } from '../../types/quiz';
+import {
+  calculateTestTotalMarks,
+  summarizeTestMarkingScheme,
+  validatePositiveMarks
+} from '../../lib/questionMarks';
+import { MAX_TOTAL_TEST_QUESTIONS } from '../../lib/testAnswerKeys';
+import { evaluateEducatorTestHealth } from '../../lib/testEligibility';
 
 export const TestManagementView: React.FC = () => {
   const {
@@ -27,7 +34,10 @@ export const TestManagementView: React.FC = () => {
     scheduleTest,
     createTest,
     questions,
-    subjects
+    subjects,
+    firebaseUser,
+    dataLoading,
+    dataError
   } = useQuiz();
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -43,9 +53,10 @@ export const TestManagementView: React.FC = () => {
   const [newCategory, setNewCategory] = useState<TestCategory>('Daily Test');
   const [newSubject, setNewSubject] = useState(subjects[0]?.name || 'Indian Polity & Governance');
   const [newDuration, setNewDuration] = useState(15);
-  const [newMarksPerCorrect, setNewMarksPerCorrect] = useState(2);
+  const [newMarksPerCorrect, setNewMarksPerCorrect] = useState('1');
   const [newNegativeMarking, setNewNegativeMarking] = useState(true);
-  const [newNegativeMarks, setNewNegativeMarks] = useState(0.66);
+  const [newNegativeMarks, setNewNegativeMarks] = useState(0.5);
+  const [createTestError, setCreateTestError] = useState<string | null>(null);
 
   const filteredTests = tests.filter(test => {
     const matchesSearch =
@@ -56,32 +67,63 @@ export const TestManagementView: React.FC = () => {
     return matchesSearch && matchesCategory && matchesStatus;
   });
 
-  const handleCreateTestSubmit = (e: React.FormEvent) => {
+  const handleCreateTestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateTestError(null);
     if (!newTitle.trim()) return;
 
-    // Pick available questions matching subject or slice general questions
+    const marksCheck = validatePositiveMarks(newMarksPerCorrect);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      setCreateTestError(
+        marksCheck.error || 'कृपया 0 से बड़ा मान्य सकारात्मक अंक (positive marks) दर्ज करें।'
+      );
+      return;
+    }
+
     const relevantQuestions = questions.filter(q => q.subject === newSubject);
-    const testQuestions = relevantQuestions.length > 0 ? relevantQuestions : questions.slice(0, 5);
+    if (relevantQuestions.length === 0) {
+      setCreateTestError(`No questions available for "${newSubject}" in Question Bank yet. Please add questions for this subject first.`);
+      return;
+    }
+    if (relevantQuestions.length > MAX_TOTAL_TEST_QUESTIONS) {
+      setCreateTestError(
+        `"${newSubject}" has ${relevantQuestions.length} questions in the Question Bank, exceeding the per-test limit of ${MAX_TOTAL_TEST_QUESTIONS}. Please assign at most ${MAX_TOTAL_TEST_QUESTIONS} questions per assessment.`
+      );
+      return;
+    }
+    const testQuestions = relevantQuestions;
+    const summary = summarizeTestMarkingScheme(testQuestions, marksCheck.value);
+    const computedMaxMarks = calculateTestTotalMarks(
+      testQuestions,
+      testQuestions.length * marksCheck.value
+    );
 
-    createTest({
-      title: newTitle.trim(),
-      description: `Institutional assessment for ${newSubject} curated under Hokage examination authority.`,
-      category: newCategory,
-      subject: newSubject,
-      topic: 'Comprehensive Assessment',
-      durationMinutes: Number(newDuration),
-      totalQuestions: testQuestions.length,
-      maxMarks: testQuestions.length * Number(newMarksPerCorrect),
-      marksPerCorrect: Number(newMarksPerCorrect),
-      negativeMarkingEnabled: newNegativeMarking,
-      negativeMarks: Number(newNegativeMarks),
-      createdBy: 'Hokage Administration',
-      questions: testQuestions
-    });
+    try {
+      await createTest({
+        title: newTitle.trim(),
+        description: `Institutional assessment for ${newSubject} curated under Hokage examination authority.`,
+        category: newCategory,
+        subject: newSubject,
+        topic: 'Comprehensive Assessment',
+        durationMinutes: Number(newDuration),
+        totalQuestions: testQuestions.length,
+        maxMarks: computedMaxMarks,
+        marksPerCorrect: testQuestions.length > 0 ? summary.minMark : marksCheck.value,
+        negativeMarkingEnabled: newNegativeMarking,
+        negativeMarks: newNegativeMarking ? Math.max(0, Number(newNegativeMarks) || 0) : 0,
+        createdBy: firebaseUser?.uid || 'admin',
+        status: 'Published',
+        questions: testQuestions
+      });
 
-    setIsCreateModalOpen(false);
-    setNewTitle('');
+      setIsCreateModalOpen(false);
+      setNewTitle('');
+      setNewMarksPerCorrect('1');
+    } catch (err) {
+      setCreateTestError(
+        err instanceof Error ? err.message : 'टेस्ट सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
+      );
+    }
   };
 
   const handleScheduleSubmit = (testId: string) => {
@@ -151,7 +193,8 @@ export const TestManagementView: React.FC = () => {
             <option value="Published">Published</option>
             <option value="Pending Approval">Pending Approval</option>
             <option value="Scheduled">Scheduled</option>
-            <option value="Unpublished">Unpublished</option>
+            <option value="Draft">Draft</option>
+            <option value="Rejected">Rejected</option>
             <option value="Archived">Archived</option>
           </select>
         </div>
@@ -172,12 +215,36 @@ export const TestManagementView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5 font-medium">
-              {filteredTests.map(test => (
+              {dataLoading && tests.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center text-slate-400">
+                    Loading test catalog…
+                  </td>
+                </tr>
+              ) : dataError && tests.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center text-rose-200">
+                    {dataError}
+                  </td>
+                </tr>
+              ) : filteredTests.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center text-slate-400">
+                    <FileSpreadsheet className="w-10 h-10 text-slate-600 mx-auto mb-2" />
+                    <p className="text-sm font-semibold text-slate-300">
+                      {tests.length > 0 ? 'No tests match your current filter.' : 'No tests created yet.'}
+                    </p>
+                  </td>
+                </tr>
+              ) : (
+                filteredTests.map(test => {
+                  const health = evaluateEducatorTestHealth(test);
+                  return (
                 <tr key={test.id} className="hover:bg-white/5 transition">
                   <td className="px-5 py-3.5">
                     <div className="font-bold text-white text-sm">{test.title}</div>
                     <div className="text-[11px] text-slate-400">
-                      Author: <span className="text-slate-300">{test.teacherName || test.createdBy}</span> • Max Marks: {test.maxMarks}
+                      Author: <span className="text-slate-300">{test.teacherName || test.createdBy}</span> • Max Marks: {calculateTestTotalMarks(test.questions, test.maxMarks)}
                     </div>
                   </td>
                   <td className="px-5 py-3.5">
@@ -193,21 +260,37 @@ export const TestManagementView: React.FC = () => {
                     {test.durationMinutes} mins
                   </td>
                   <td className="px-5 py-3.5 text-center">
-                    <span
-                      className={`text-[10px] font-bold uppercase px-2.5 py-0.5 rounded ${
-                        test.status === 'Published'
-                          ? 'text-emerald-300 bg-emerald-500/20'
-                          : test.status === 'Pending Approval'
-                          ? 'text-amber-300 bg-amber-500/20'
-                          : test.status === 'Scheduled'
-                          ? 'text-cyan-300 bg-cyan-500/20'
-                          : test.status === 'Archived'
-                          ? 'text-slate-400 bg-slate-800'
-                          : 'text-rose-300 bg-rose-500/20'
-                      }`}
-                    >
-                      {test.status}
-                    </span>
+                    <div className="flex flex-col items-center gap-1">
+                      <span
+                        className={`text-[10px] font-bold uppercase px-2.5 py-0.5 rounded ${
+                          test.status === 'Published'
+                            ? 'text-emerald-300 bg-emerald-500/20'
+                            : test.status === 'Pending Approval'
+                            ? 'text-amber-300 bg-amber-500/20'
+                            : test.status === 'Scheduled'
+                            ? 'text-cyan-300 bg-cyan-500/20'
+                            : test.status === 'Archived'
+                            ? 'text-slate-400 bg-slate-800'
+                            : 'text-rose-300 bg-rose-500/20'
+                        }`}
+                      >
+                        {test.status}
+                      </span>
+                      <span
+                        title={health.actionableHint}
+                        className={`px-2 py-0.5 rounded text-[9px] font-bold border ${
+                          health.severity === 'success'
+                            ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                            : health.severity === 'warning'
+                            ? 'bg-amber-500/10 text-amber-300 border-amber-500/25'
+                            : health.severity === 'error'
+                            ? 'bg-rose-500/10 text-rose-300 border-rose-500/25'
+                            : 'bg-white/5 text-slate-400 border-white/10'
+                        }`}
+                      >
+                        {health.label}
+                      </span>
+                    </div>
                   </td>
                   <td className="px-5 py-3.5 text-right">
                     <div className="flex items-center justify-end gap-1.5">
@@ -253,7 +336,9 @@ export const TestManagementView: React.FC = () => {
                     </div>
                   </td>
                 </tr>
-              ))}
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -331,6 +416,12 @@ export const TestManagementView: React.FC = () => {
             </div>
 
             <form onSubmit={handleCreateTestSubmit} className="space-y-4 text-xs">
+              {createTestError && (
+                <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 font-bold">
+                  {createTestError}
+                </div>
+              )}
+
               <div>
                 <label className="block text-slate-300 font-semibold mb-1">
                   Test Title (Name) *
@@ -399,15 +490,18 @@ export const TestManagementView: React.FC = () => {
 
                 <div>
                   <label className="block text-slate-300 font-semibold mb-1">
-                    Marks per Correct *
+                    Default Marks / Correct *
                   </label>
                   <input
                     type="number"
-                    step="0.5"
-                    min="1"
+                    step="any"
+                    required
                     value={newMarksPerCorrect}
-                    onChange={e => setNewMarksPerCorrect(Number(e.target.value))}
-                    className="w-full px-3 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white"
+                    onChange={e => {
+                      setNewMarksPerCorrect(e.target.value);
+                      setCreateTestError(null);
+                    }}
+                    className="w-full px-3 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold"
                   />
                 </div>
               </div>

@@ -7,29 +7,27 @@ import {
   Zap,
   CheckCircle2,
   PieChart,
-  Activity
+  Activity,
+  AlertTriangle,
+  RefreshCw
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { computeOptionEAnalytics } from '../../lib/studentMetrics';
 
 export const ReportsAnalyticsView: React.FC = () => {
-  const { tests, questions, subjects, allStudents, completedAttempts } = useQuiz();
+  const { tests, questions, subjects, adminAllAttempts, dataLoading, dataError, retryLoadData } = useQuiz();
 
-  const totalAttempts = completedAttempts.length;
-  const meanAccuracy = totalAttempts > 0
-    ? (completedAttempts.reduce((acc, a) => acc + (a.accuracy || 0), 0) / totalAttempts).toFixed(1)
-    : '0.0';
-
-  const totalQuestionsEncountered = completedAttempts.reduce((acc, a) => acc + (a.correctCount + a.wrongCount + (a.unansweredCount || 0)), 0);
-  const totalOptionEUsed = completedAttempts.reduce((acc, a) => acc + (a.unansweredCount || 0), 0);
-  const optionEAdoption = totalQuestionsEncountered > 0
-    ? ((totalOptionEUsed / totalQuestionsEncountered) * 100).toFixed(1)
-    : '0.0';
-
-  const completionRatio = totalAttempts > 0 ? '100%' : '0%';
-
-  const avgTimeTakenSeconds = totalAttempts > 0
-    ? Math.round(completedAttempts.reduce((acc, a) => acc + (a.timeTakenSeconds || 0), 0) / totalAttempts)
-    : 0;
+  const stats = computeOptionEAnalytics(adminAllAttempts);
+  const {
+    totalAttempts,
+    meanAccuracy,
+    totalOptionEUsed,
+    optionEAdoptionPercent,
+    avgTimeTakenSeconds,
+    attemptsUsingOptionE,
+    avgAccuracyWithOptionE,
+    avgAccuracyWithoutOptionE
+  } = stats;
 
   const subjectStats = subjects.map(s => {
     const sTests = tests.filter(t => t.subject === s.name);
@@ -54,30 +52,69 @@ export const ReportsAnalyticsView: React.FC = () => {
         </p>
       </div>
 
+      {dataError && (
+        <div className="p-4 rounded-2xl bg-rose-950/20 border border-rose-500/30 flex items-center justify-between gap-3 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{dataError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={retryLoadData}
+            className="px-3 py-1.5 rounded-lg bg-[#FF8C32] text-slate-950 font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
       {/* Top 4 KPI Metrics */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
           <span className="text-[10px] text-slate-400 uppercase font-semibold">Total Attempt Velocity</span>
-          <div className="text-2xl font-mono font-extrabold text-white">{totalAttempts}</div>
-          <div className="text-[10px] text-emerald-400 font-semibold">{totalAttempts > 0 ? `${totalAttempts} verified submissions` : 'Awaiting candidate submissions'}</div>
+          <div className="text-2xl font-mono font-extrabold text-white">
+            {dataLoading && totalAttempts === 0 ? '…' : totalAttempts}
+          </div>
+          <div className="text-[10px] text-emerald-400 font-semibold">
+            {dataLoading && totalAttempts === 0
+              ? 'Loading submissions…'
+              : totalAttempts > 0
+              ? `${totalAttempts} verified submissions`
+              : 'Awaiting candidate submissions'}
+          </div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
           <span className="text-[10px] text-slate-400 uppercase font-semibold">Mean Platform Accuracy</span>
-          <div className="text-2xl font-mono font-extrabold text-[#FF8C32]">{meanAccuracy}%</div>
+          <div className="text-2xl font-mono font-extrabold text-[#FF8C32]">
+            {totalAttempts > 0 ? `${meanAccuracy}%` : '—'}
+          </div>
           <div className="text-[10px] text-slate-400">{totalAttempts > 0 ? 'Dynamic student average' : 'Awaiting submissions'}</div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
           <span className="text-[10px] text-slate-400 uppercase font-semibold">Option E (OMR) Adoption</span>
-          <div className="text-2xl font-mono font-extrabold text-amber-300">{optionEAdoption}%</div>
-          <div className="text-[10px] text-emerald-400">{totalOptionEUsed} safe unattempted selections</div>
+          <div className="text-2xl font-mono font-extrabold text-amber-300">
+            {stats.totalQuestionsEncountered > 0 ? `${optionEAdoptionPercent}%` : '—'}
+          </div>
+          <div className="text-[10px] text-emerald-400">
+            {totalAttempts > 0 ? `${totalOptionEUsed} safe unattempted selections` : 'Awaiting submissions'}
+          </div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1">
-          <span className="text-[10px] text-slate-400 uppercase font-semibold">Completion Ratio</span>
-          <div className="text-2xl font-mono font-extrabold text-purple-300">{completionRatio}</div>
-          <div className="text-[10px] text-slate-400">{totalAttempts > 0 ? 'Full session submissions' : 'No drop-outs'}</div>
+          <span className="text-[10px] text-slate-400 uppercase font-semibold">Recorded Submissions</span>
+          <div className="text-2xl font-mono font-extrabold text-purple-300">
+            {dataLoading && totalAttempts === 0 ? '…' : totalAttempts > 0 ? totalAttempts : '—'}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            {totalAttempts >= 100
+              ? 'Latest 100 attempts (query limit)'
+              : totalAttempts > 0
+              ? 'Verified candidate attempts'
+              : 'No attempts submitted yet'}
+          </div>
         </div>
       </div>
 
@@ -97,24 +134,30 @@ export const ReportsAnalyticsView: React.FC = () => {
             </span>
           </div>
 
-          <div className="space-y-3 pt-2">
-            {subjectStats.map(s => (
-              <div key={s.name} className="space-y-1 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-white truncate max-w-[240px]">{s.name}</span>
-                  <span className="text-slate-400 font-mono">
-                    {s.testsCount} Tests • {s.questionsCount} Qs
-                  </span>
+          {subjectStats.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-400">
+              No subjects configured in the catalog yet.
+            </div>
+          ) : (
+            <div className="space-y-3 pt-2">
+              {subjectStats.map(s => (
+                <div key={s.name} className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-white truncate max-w-[240px]">{s.name}</span>
+                    <span className="text-slate-400 font-mono">
+                      {s.testsCount} Tests • {s.questionsCount} Qs
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#FF8C32] to-purple-500 rounded-full transition-all duration-500"
+                      style={{ width: `${s.percentage}%` }}
+                    />
+                  </div>
                 </div>
-                <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#FF8C32] to-purple-500 rounded-full transition-all duration-500"
-                    style={{ width: `${s.percentage}%` }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Examination Accuracy & Behavior Insights */}
@@ -163,7 +206,18 @@ export const ReportsAnalyticsView: React.FC = () => {
           </div>
 
           <div className="p-3.5 rounded-2xl bg-purple-950/30 border border-purple-500/20 text-purple-200 text-xs">
-            <strong>Institutional Insight:</strong> Candidates who deliberately utilize <strong>Option E</strong> for uncertain questions scored on average <strong>18% higher net marks</strong> by preventing negative deductions.
+            <strong>Option E Impact Telemetry:</strong>{' '}
+            {avgAccuracyWithOptionE !== null && avgAccuracyWithoutOptionE !== null ? (
+              <>
+                Attempts utilizing Option E averaged <strong>{avgAccuracyWithOptionE}%</strong> accuracy across {attemptsUsingOptionE} submission{attemptsUsingOptionE === 1 ? '' : 's'}, compared to <strong>{avgAccuracyWithoutOptionE}%</strong> without Option E.
+              </>
+            ) : avgAccuracyWithOptionE !== null ? (
+              <>
+                Attempts utilizing Option E averaged <strong>{avgAccuracyWithOptionE}%</strong> accuracy across {attemptsUsingOptionE} submission{attemptsUsingOptionE === 1 ? '' : 's'}.
+              </>
+            ) : (
+              'No Option E comparison data yet — telemetry will populate automatically as candidates submit assessments.'
+            )}
           </div>
         </div>
       </div>

@@ -14,6 +14,12 @@ import {
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { Question, QuestionOptionKey } from '../../types/quiz';
+import {
+  DEFAULT_QUESTION_MARKS,
+  formatMarksBadge,
+  resolveQuestionMarks,
+  validatePositiveMarks
+} from '../../lib/questionMarks';
 
 export const QuestionBankView: React.FC = () => {
   const { questions, addQuestion, updateQuestion, deleteQuestion, subjects } = useQuiz();
@@ -37,7 +43,8 @@ export const QuestionBankView: React.FC = () => {
   const [subject, setSubject] = useState(subjects[0]?.name || 'Indian Polity & Governance');
   const [topic, setTopic] = useState('');
   const [difficulty, setDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
-  const [marks, setMarks] = useState(2);
+  const [marksInput, setMarksInput] = useState('1');
+  const [formError, setFormError] = useState<string | null>(null);
 
   const filteredQuestions = questions.filter(q => {
     const matchesSearch =
@@ -62,7 +69,8 @@ export const QuestionBankView: React.FC = () => {
     setSubject(subjects[0]?.name || 'Indian Polity & Governance');
     setTopic('');
     setDifficulty('Medium');
-    setMarks(2);
+    setMarksInput('1');
+    setFormError(null);
     setIsModalOpen(true);
   };
 
@@ -79,41 +87,59 @@ export const QuestionBankView: React.FC = () => {
     setSubject(q.subject);
     setTopic(q.topic);
     setDifficulty(q.difficulty);
-    setMarks(q.marks);
+    setMarksInput(String(resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS)));
+    setFormError(null);
     setIsModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (!statement || !optA || !optB || !optC || !optD) return;
 
-    if (editingQuestionId) {
-      updateQuestion(editingQuestionId, {
-        statement,
-        statementHindi: statementHindi || undefined,
-        options: { A: optA, B: optB, C: optC, D: optD },
-        correctAnswer,
-        explanation,
-        subject,
-        topic: topic || 'Core Subject Unit',
-        difficulty,
-        marks: Number(marks)
-      });
-    } else {
-      addQuestion({
-        statement,
-        statementHindi: statementHindi || undefined,
-        options: { A: optA, B: optB, C: optC, D: optD },
-        correctAnswer,
-        explanation,
-        subject,
-        topic: topic || 'Core Subject Unit',
-        difficulty,
-        marks: Number(marks)
-      });
+    const marksCheck = validatePositiveMarks(marksInput);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      setFormError(
+        marksCheck.error || 'कृपया प्रश्न के लिए 0 से बड़ा मान्य अंक (positive number) दर्ज करें।'
+      );
+      return;
     }
 
-    setIsModalOpen(false);
+    if (editingQuestionId) {
+      try {
+        await updateQuestion(editingQuestionId, {
+          statement,
+          statementHindi: statementHindi || undefined,
+          options: { A: optA, B: optB, C: optC, D: optD },
+          correctAnswer,
+          explanation,
+          subject,
+          topic: topic || 'Core Subject Unit',
+          difficulty,
+          marks: marksCheck.value
+        });
+        setIsModalOpen(false);
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'प्रश्न अपडेट करने में त्रुटि हुई।');
+      }
+    } else {
+      try {
+        await addQuestion({
+          statement,
+          statementHindi: statementHindi || undefined,
+          options: { A: optA, B: optB, C: optC, D: optD },
+          correctAnswer,
+          explanation,
+          subject,
+          topic: topic || 'Core Subject Unit',
+          difficulty,
+          marks: marksCheck.value
+        });
+        setIsModalOpen(false);
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'प्रश्न सहेजने में त्रुटि हुई।');
+      }
+    }
   };
 
   return (
@@ -210,6 +236,9 @@ export const QuestionBankView: React.FC = () => {
                     >
                       {q.difficulty}
                     </span>
+                    <span className="text-[10px] font-mono font-bold text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded border border-emerald-500/20">
+                      {formatMarksBadge(q.marks)}
+                    </span>
                     <span className="text-[10px] text-slate-500 font-mono">
                       ID: {q.id}
                     </span>
@@ -300,6 +329,12 @@ export const QuestionBankView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+              {formError && (
+                <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 font-bold">
+                  {formError}
+                </div>
+              )}
+
               <div>
                 <label className="block text-slate-300 font-semibold mb-1">
                   Question Statement (English) *
@@ -378,7 +413,7 @@ export const QuestionBankView: React.FC = () => {
               </div>
 
               {/* Answer Key & Meta */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div>
                   <label className="block text-slate-300 font-semibold mb-1">
                     Correct Key *
@@ -437,6 +472,23 @@ export const QuestionBankView: React.FC = () => {
                     value={topic}
                     onChange={e => setTopic(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 font-semibold mb-1">
+                    Marks *
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    value={marksInput}
+                    onChange={e => {
+                      setMarksInput(e.target.value);
+                      setFormError(null);
+                    }}
+                    className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold"
                   />
                 </div>
               </div>

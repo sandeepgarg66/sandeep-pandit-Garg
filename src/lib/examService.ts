@@ -1,14 +1,11 @@
 import {
   collection,
-  doc,
-  getDoc,
   getDocs,
-  setDoc,
   query,
   where,
   limit
 } from 'firebase/firestore';
-import { db, auth, handleFirestoreError, OperationType } from './firebase';
+import { db, auth } from './firebase';
 import {
   Test,
   Question,
@@ -18,13 +15,23 @@ import {
   StudentProfile,
   SanitizedExamQuestion,
   ActiveExamTest,
-  PlatformSettings,
-  LeaderboardEntryDoc
+  ExamSessionMetadata,
+  PlatformSettings
 } from '../types/quiz';
+import {
+  DEFAULT_QUESTION_MARKS,
+  resolveQuestionMarks,
+  calculateTestTotalMarks,
+  roundMarks
+} from './questionMarks';
+import { isDemoTestRecord } from './demoMode';
+import { buildDeterministicAttemptIdPure } from './testAnswerKeys';
+import {
+  PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE,
+  sanitizeStudentFacingError
+} from './studentMetrics';
 
 const ATTEMPTS_COLLECTION = 'testAttempts';
-const PROFILES_COLLECTION = 'studentProfiles';
-const LEADERBOARD_COLLECTION = 'leaderboardEntries';
 
 export type { SanitizedExamQuestion };
 
@@ -60,7 +67,7 @@ export function sanitizeQuestionsForCandidate(questions: Question[]): SanitizedE
     subject: q.subject,
     topic: q.topic,
     difficulty: q.difficulty,
-    marks: q.marks
+    marks: resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS)
   }));
 }
 
@@ -72,8 +79,16 @@ export function sanitizeTestForCandidate(test: Test): ActiveExamTest {
 }
 
 /**
+ * Deterministic Firestore document ID enforcing One Student + One Test = One Attempt
+ * while staying within Firestore Rules `isValidId` (`^[a-zA-Z0-9_-]{1,128}$`).
+ */
+export function buildDeterministicAttemptId(testId: string, studentId: string): string {
+  return buildDeterministicAttemptIdPure(testId, studentId);
+}
+
+/**
  * Pure grading calculation obeying 5-option OMR Option E protocol.
- * Zero random ranks or fabricated participant counts.
+ * Used exclusively for local Demo Mode and unit verification — official tests are graded server-side.
  */
 export function evaluateTestAttempt(params: {
   test: Test;
@@ -109,16 +124,19 @@ export function evaluateTestAttempt(params: {
       unansweredCount++;
     } else if (userChoice === q.correctAnswer) {
       correctCount++;
-      obtainedMarks += test.marksPerCorrect;
+      obtainedMarks += resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS);
     } else {
       wrongCount++;
       if (test.negativeMarkingEnabled) {
-        obtainedMarks -= test.negativeMarks;
+        const negPenalty = Number(test.negativeMarks);
+        if (Number.isFinite(negPenalty) && negPenalty > 0) {
+          obtainedMarks -= negPenalty;
+        }
       }
     }
   });
 
-  obtainedMarks = Math.max(0, Math.round(obtainedMarks * 100) / 100);
+  obtainedMarks = Math.max(0, roundMarks(obtainedMarks));
   const totalAttempted = correctCount + wrongCount;
   const accuracy =
     totalAttempted > 0 ? Math.round((correctCount / totalAttempted) * 1000) / 10 : 0;
@@ -130,7 +148,8 @@ export function evaluateTestAttempt(params: {
     Math.min(test.durationMinutes * 60, Math.floor((nowMs - validStartMs) / 1000))
   );
 
-  const attemptId = `att_${nowMs}_${Math.floor(Math.random() * 10000)}`;
+  const attemptId = buildDeterministicAttemptId(test.id, studentId);
+  const computedMaxMarks = calculateTestTotalMarks(test.questions, test.maxMarks);
 
   return {
     id: attemptId,
@@ -146,7 +165,7 @@ export function evaluateTestAttempt(params: {
     wrongCount,
     unansweredCount,
     obtainedMarks,
-    maxMarks: test.maxMarks,
+    maxMarks: computedMaxMarks,
     accuracy,
     timeTakenSeconds: elapsedSeconds,
     startedAt: startedAt || new Date(validStartMs).toISOString(),
@@ -176,15 +195,6 @@ export async function checkStudentAttempted(testId: string, studentId: string): 
     return null;
   } catch (error) {
     console.warn('Attempt check error:', error);
-    const localAttemptKey = `attempt_completed_${testId}_${studentId}`;
-    const cached = localStorage.getItem(localAttemptKey);
-    if (cached) {
-      try {
-        return JSON.parse(cached) as TestAttempt;
-      } catch {
-        return null;
-      }
-    }
     return null;
   }
 }
@@ -209,7 +219,7 @@ export async function fetchCandidateSubmissions(studentId: string): Promise<Test
 }
 
 /**
- * Initializes a secure exam session with an authoritative server deadline.
+ * Initializes a local Demo exam session.
  * Never writes questions, correctAnswer, or explanations to localStorage.
  */
 export function initializeExamSession(
@@ -252,6 +262,61 @@ export function initializeExamSession(
 
   localStorage.setItem(sessionKey, JSON.stringify(session));
   return session;
+}
+
+/**
+ * Synchronizes local UI draft answers/states against the authoritative server exam session.
+ * Server `startedAt` and `serverDeadlineMs` are strictly immutable from the client.
+ */
+export function syncSessionWithServerMetadata(
+  test: ActiveExamTest,
+  studentId: string,
+  serverSession: ExamSessionMetadata
+): ActiveExamSession {
+  const sessionKey = `active_session_${test.id}_${studentId}`;
+  const initialStates: Record<string, QuestionState> = {};
+  test.questions.forEach((q, idx) => {
+    initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
+  });
+
+  let restoredAnswers: Record<string, StudentResponseKey> = {};
+  let restoredStates: Record<string, QuestionState> = initialStates;
+  let restoredIdx = 0;
+
+  const existing = localStorage.getItem(sessionKey);
+  if (existing) {
+    try {
+      const parsed: ActiveExamSession = JSON.parse(existing);
+      if (
+        !parsed.isSubmitted &&
+        parsed.startedAt === serverSession.startedAt &&
+        parsed.serverDeadlineMs === serverSession.serverDeadlineMs
+      ) {
+        restoredAnswers = parsed.answers || {};
+        restoredStates = { ...initialStates, ...(parsed.questionStates || {}) };
+        restoredIdx = Math.max(
+          0,
+          Math.min(test.questions.length - 1, Number(parsed.currentQuestionIndex) || 0)
+        );
+      }
+    } catch {
+      // Ignore malformed cached session
+    }
+  }
+
+  const synced: ActiveExamSession = {
+    testId: test.id,
+    studentId,
+    startedAt: serverSession.startedAt,
+    serverDeadlineMs: serverSession.serverDeadlineMs,
+    answers: restoredAnswers,
+    questionStates: restoredStates,
+    currentQuestionIndex: restoredIdx,
+    isSubmitted: false
+  };
+
+  localStorage.setItem(sessionKey, JSON.stringify(synced));
+  return synced;
 }
 
 export function persistExamSession(
@@ -306,130 +371,141 @@ export function clearExamSession(testId: string, studentId: string): void {
   localStorage.removeItem(sessionKey);
 }
 
-/**
- * Computes official test results against trusted question answer keys and persists to Firestore.
- * Propagates Firestore errors instead of recording a fake local completion lock.
- */
-export async function calculateAndPersistTestResult(
-  test: Test,
-  studentProfile: StudentProfile,
-  answers: Record<string, StudentResponseKey>,
-  questionStates: Record<string, QuestionState>,
-  startedAt: string,
-  _serverDeadlineMs: number,
-  platformSettings?: PlatformSettings
-): Promise<TestAttempt> {
+async function getVerifiedCallerIdToken(): Promise<string> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
     throw new Error(
-      'आधिकारिक परीक्षा सबमिट करने के लिए आपका लॉगिन होना आवश्यक है। (Please sign in to submit and record your official test attempt.)'
+      'आधिकारिक परीक्षा के लिए आपका लॉगिन होना आवश्यक है। (Please sign in to access official examinations.)'
     );
   }
+  return currentUser.getIdToken();
+}
 
-  const nowMs = Date.now();
-  const attemptResult = evaluateTestAttempt({
-    test,
-    studentId: currentUser.uid,
-    studentName: studentProfile.name || currentUser.displayName || 'Candidate Aspirant',
-    answers,
-    questionStates,
-    startedAt,
-    nowMs
+/**
+ * Starts or resumes an official examination session via authenticated backend route.
+ * Returns sanitized questions WITHOUT answer keys or explanations, plus server deadline.
+ */
+export async function startOfficialExamViaApi(testId: string): Promise<{
+  test: ActiveExamTest;
+  session: ExamSessionMetadata;
+}> {
+  const token = await getVerifiedCallerIdToken();
+  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/start`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    }
   });
-
-  // 1. Persist official attempt to Firestore /testAttempts/{attemptId} FIRST
-  try {
-    await setDoc(doc(db, ATTEMPTS_COLLECTION, attemptResult.id), attemptResult);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, ATTEMPTS_COLLECTION);
-  }
-
-  const pointsEarned = Math.round(attemptResult.obtainedMarks * 10);
-  const solvedCount = attemptResult.correctCount + attemptResult.wrongCount;
-  const newLifetimePoints = studentProfile.lifetimePoints + pointsEarned;
-  const newTotalTests = studentProfile.totalTestsAttempted + 1;
-  const newTotalSolved = studentProfile.totalQuestionsSolved + solvedCount;
-
-  const isDailyCycleActive = !platformSettings?.dailyResetAt || nowMs >= new Date(platformSettings.dailyResetAt).getTime();
-  const isWeeklyCycleActive = !platformSettings?.weeklyResetAt || nowMs >= new Date(platformSettings.weeklyResetAt).getTime();
-
-  const updatedDailyPoints = isDailyCycleActive
-    ? studentProfile.currentDailyPoints + (test.category === 'Daily Test' ? pointsEarned : pointsEarned)
-    : 0;
-  const updatedWeeklyPoints = isWeeklyCycleActive
-    ? studentProfile.currentWeeklyPoints + pointsEarned
-    : 0;
-
-  // 2. Persist updated Student Profile stats in Firestore
-  try {
-    await setDoc(
-      doc(db, PROFILES_COLLECTION, currentUser.uid),
-      {
-        uid: currentUser.uid,
-        totalTestsAttempted: newTotalTests,
-        totalQuestionsSolved: newTotalSolved,
-        lifetimePoints: newLifetimePoints,
-        currentDailyPoints: updatedDailyPoints,
-        currentWeeklyPoints: updatedWeeklyPoints
-      },
-      { merge: true }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.test || !data?.session) {
+    throw new Error(
+      sanitizeStudentFacingError(
+        data?.error,
+        PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE
+      )
     );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, PROFILES_COLLECTION);
   }
+  return {
+    test: data.test as ActiveExamTest,
+    session: data.session as ExamSessionMetadata
+  };
+}
 
-  // 3. Persist non-PII public leaderboard standing in /leaderboardEntries/{uid}
-  try {
-    const lbRef = doc(db, LEADERBOARD_COLLECTION, currentUser.uid);
-    const existingLb = await getDoc(lbRef);
-    const prev = existingLb.exists() ? (existingLb.data() as Partial<LeaderboardEntryDoc>) : {};
+/**
+ * Submits official candidate answers to the server for authoritative transactional grading.
+ * Returns official graded attempt + full post-submission reviewTest (with answer keys & explanations).
+ */
+export interface OfficialExamProfileSummary {
+  totalTestsAttempted: number;
+  totalQuestionsSolved: number;
+  averageAccuracy: number;
+  lifetimePoints: number;
+  currentDailyPoints: number;
+  currentWeeklyPoints: number;
+}
 
-    const dailyAnchorMs = Math.max(
-      nowMs - 24 * 60 * 60 * 1000,
-      platformSettings?.dailyResetAt ? new Date(platformSettings.dailyResetAt).getTime() : 0
-    );
-    const weeklyAnchorMs = Math.max(
-      nowMs - 7 * 24 * 60 * 60 * 1000,
-      platformSettings?.weeklyResetAt ? new Date(platformSettings.weeklyResetAt).getTime() : 0
-    );
-
-    const prevDailyValid =
-      typeof prev.lastDailyUpdatedAt === 'string' &&
-      new Date(prev.lastDailyUpdatedAt).getTime() >= dailyAnchorMs;
-    const prevWeeklyValid =
-      typeof prev.lastWeeklyUpdatedAt === 'string' &&
-      new Date(prev.lastWeeklyUpdatedAt).getTime() >= weeklyAnchorMs;
-
-    const lbPayload: LeaderboardEntryDoc = {
-      id: currentUser.uid,
-      studentId: currentUser.uid,
-      name: (studentProfile.name || currentUser.displayName || 'Candidate Aspirant').slice(0, 120),
-      avatar:
-        studentProfile.photoURL ||
-        currentUser.photoURL ||
-        `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(currentUser.uid)}`,
-      lifetimePoints: (Number(prev.lifetimePoints) || 0) + pointsEarned,
-      dailyPoints: (prevDailyValid ? Number(prev.dailyPoints) || 0 : 0) + pointsEarned,
-      weeklyPoints: (prevWeeklyValid ? Number(prev.weeklyPoints) || 0 : 0) + pointsEarned,
-      lastDailyUpdatedAt: new Date(nowMs).toISOString(),
-      lastWeeklyUpdatedAt: new Date(nowMs).toISOString(),
-      testsAttempted: (Number(prev.testsAttempted) || 0) + 1,
-      totalCorrect: (Number(prev.totalCorrect) || 0) + attemptResult.correctCount,
-      totalAttemptedQuestions: (Number(prev.totalAttemptedQuestions) || 0) + solvedCount,
-      updatedAt: new Date(nowMs).toISOString()
-    };
-
-    await setDoc(lbRef, lbPayload, { merge: true });
-  } catch (error) {
-    console.warn('Leaderboard sync warning:', error);
+export async function submitOfficialExamViaApi(
+  testId: string,
+  payload: {
+    answers: Record<string, StudentResponseKey>;
+    questionStates: Record<string, QuestionState>;
   }
+): Promise<{
+  attempt: TestAttempt;
+  reviewTest: Test;
+  profileSummary?: OfficialExamProfileSummary;
+}> {
+  const token = await getVerifiedCallerIdToken();
+  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/submit`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify(payload)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.attempt || !data?.reviewTest) {
+    throw new Error(
+      sanitizeStudentFacingError(
+        data?.error,
+        'Unable to submit official assessment right now. Please retry shortly.'
+      )
+    );
+  }
+  return {
+    attempt: data.attempt as TestAttempt,
+    reviewTest: data.reviewTest as Test,
+    profileSummary: data.profileSummary as OfficialExamProfileSummary | undefined
+  };
+}
 
-  // 4. Only after verified Firestore persistence, store completion lock locally and clear session
-  localStorage.setItem(
-    `attempt_completed_${test.id}_${currentUser.uid}`,
-    JSON.stringify(attemptResult)
+/**
+ * Retrieves full answer keys & explanations ONLY for an assessment already submitted by the caller.
+ */
+export async function fetchOfficialExamReviewViaApi(testId: string): Promise<{
+  attempt: TestAttempt;
+  test: Test;
+}> {
+  const token = await getVerifiedCallerIdToken();
+  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/review`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`
+    }
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.attempt || !data?.test) {
+    throw new Error(
+      sanitizeStudentFacingError(
+        data?.error,
+        'Assessment review is temporarily unavailable. Please try again later.'
+      )
+    );
+  }
+  return {
+    attempt: data.attempt as TestAttempt,
+    test: data.test as Test
+  };
+}
+
+/**
+ * Fail-closed guard: official client-side grading & Firestore score writes are disabled.
+ */
+export async function calculateAndPersistTestResult(
+  test: Test,
+  _studentProfile: StudentProfile,
+  _answers: Record<string, StudentResponseKey>,
+  _questionStates: Record<string, QuestionState>,
+  _startedAt: string,
+  _serverDeadlineMs: number,
+  _platformSettings?: PlatformSettings
+): Promise<TestAttempt> {
+  if (isDemoTestRecord(test)) {
+    throw new Error('DEMO — scores are not official and are not saved');
+  }
+  throw new Error(
+    'Official test grading and persistence are enforced exclusively by the authenticated server endpoint (/api/exams/:testId/submit).'
   );
-  clearExamSession(test.id, currentUser.uid);
-
-  return attemptResult;
 }

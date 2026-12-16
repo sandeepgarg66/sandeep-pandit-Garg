@@ -12,7 +12,7 @@ import {
 import { useQuiz } from '../../context/QuizContext';
 
 export const AdminLogsView: React.FC = () => {
-  const { auditLogs } = useQuiz();
+  const { auditLogs, dataLoading, dataError } = useQuiz();
   const [searchTerm, setSearchTerm] = useState('');
   const [roleFilter, setRoleFilter] = useState('All');
   const [categoryFilter, setCategoryFilter] = useState('All');
@@ -106,10 +106,24 @@ export const AdminLogsView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5 font-medium">
-              {filteredLogs.length === 0 ? (
+              {dataLoading && auditLogs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-8 text-center text-slate-400">
+                    Loading audit log entries…
+                  </td>
+                </tr>
+              ) : dataError && auditLogs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-8 text-center text-rose-200">
+                    {dataError}
+                  </td>
+                </tr>
+              ) : filteredLogs.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
-                    No matching audit log entries found.
+                    {auditLogs.length > 0
+                      ? 'No matching audit log entries found.'
+                      : 'No administrative audit events recorded yet.'}
                   </td>
                 </tr>
               ) : (

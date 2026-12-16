@@ -31,7 +31,9 @@ export const TeacherManagementView: React.FC = () => {
     approveTeacher,
     suspendTeacher,
     reviewTeacherRequestViaBackend,
-    tests
+    tests,
+    dataLoading,
+    dataError
   } = useQuiz();
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -171,6 +173,46 @@ export const TeacherManagementView: React.FC = () => {
       showToast('success', `${name} granted full Administrator authority.`);
     } catch (err: any) {
       showToast('error', err?.message || 'Failed to assign Admin role.');
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleRevokeTeacherAccess = async (tch: { id: string; name: string }) => {
+    setBusyUid(tch.id);
+    try {
+      await reviewTeacherRequestViaBackend({
+        targetUid: tch.id,
+        decision: 'assign_student',
+        reason: 'Teacher privileges revoked by Admin'
+      });
+      showToast('success', `Revoked Teacher access for ${tch.name}; account set to Student role.`);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to revoke teacher access.');
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleSuspendTeacher = async (tch: { id: string; name: string }) => {
+    setBusyUid(tch.id);
+    try {
+      await suspendTeacher(tch.id);
+      showToast('success', `Suspended educator account for ${tch.name}.`);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to suspend educator account.');
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleApproveEducator = async (tch: { id: string; name: string }) => {
+    setBusyUid(tch.id);
+    try {
+      await approveTeacher(tch.id);
+      showToast('success', `Approved educator access for ${tch.name}.`);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to approve educator.');
     } finally {
       setBusyUid(null);
     }
@@ -361,10 +403,22 @@ export const TeacherManagementView: React.FC = () => {
       </div>
 
       {/* Educator Profiles Grid */}
-      {filteredTeachers.length === 0 ? (
+      {dataLoading && teachers.length === 0 ? (
+        <div className="glass-panel p-12 rounded-3xl border border-white/10 text-center text-xs text-slate-400">
+          Loading educator profiles…
+        </div>
+      ) : dataError && teachers.length === 0 ? (
+        <div className="glass-panel p-12 rounded-3xl border border-rose-500/30 bg-rose-950/10 text-center text-xs text-rose-200">
+          {dataError}
+        </div>
+      ) : filteredTeachers.length === 0 ? (
         <div className="glass-panel p-12 rounded-3xl border border-white/10 text-center space-y-3">
           <GraduationCap className="w-12 h-12 text-slate-600 mx-auto" />
-          <h3 className="font-heading font-bold text-lg text-white">No Registered Educators Found</h3>
+          <h3 className="font-heading font-bold text-lg text-white">
+            {searchTerm || statusFilter !== 'All'
+              ? 'No Matching Educators Found'
+              : 'No Registered Educators Found'}
+          </h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
             {searchTerm || statusFilter !== 'All'
               ? 'No educators match your search criteria. Try resetting your filter or search query.'
@@ -437,20 +491,31 @@ export const TeacherManagementView: React.FC = () => {
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {tch.status === 'Approved' && (
-                      <button
-                        onClick={() => suspendTeacher(tch.id)}
-                        className="px-3 py-1 rounded-lg bg-white/5 hover:bg-rose-950/40 text-slate-400 hover:text-rose-300 text-xs font-semibold border border-white/10 hover:border-rose-500/30 transition cursor-pointer"
-                      >
-                        Revoke / Suspend
-                      </button>
+                      <>
+                        <button
+                          onClick={() => handleRevokeTeacherAccess(tch)}
+                          disabled={busyUid === tch.id}
+                          className="px-3 py-1 rounded-lg bg-amber-950/40 hover:bg-amber-900/50 disabled:opacity-50 text-amber-200 text-xs font-semibold border border-amber-500/30 transition cursor-pointer"
+                        >
+                          Revoke Teacher
+                        </button>
+                        <button
+                          onClick={() => handleSuspendTeacher(tch)}
+                          disabled={busyUid === tch.id}
+                          className="px-3 py-1 rounded-lg bg-white/5 hover:bg-rose-950/40 disabled:opacity-50 text-slate-300 hover:text-rose-300 text-xs font-semibold border border-white/10 hover:border-rose-500/30 transition cursor-pointer"
+                        >
+                          Suspend Account
+                        </button>
+                      </>
                     )}
 
                     {(tch.status === 'Suspended' || tch.status === 'Rejected') && (
                       <button
-                        onClick={() => approveTeacher(tch.id)}
-                        className="px-3 py-1 rounded-lg bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition cursor-pointer"
+                        onClick={() => handleApproveEducator(tch)}
+                        disabled={busyUid === tch.id}
+                        className="px-3 py-1 rounded-lg bg-emerald-950/40 hover:bg-emerald-900/60 disabled:opacity-50 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition cursor-pointer"
                       >
                         Approve Educator
                       </button>

@@ -9,19 +9,21 @@ import {
   Eye,
   X,
   FileCheck2,
-  ShieldCheck
+  ShieldCheck,
+  AlertTriangle,
+  RefreshCw
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { TestAttempt } from '../../types/quiz';
 
 export const ResultsAttemptsView: React.FC = () => {
-  const { completedAttempts, tests } = useQuiz();
+  const { adminAllAttempts, dataLoading, dataError, retryLoadData } = useQuiz();
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [selectedAttempt, setSelectedAttempt] = useState<TestAttempt | null>(null);
 
   // Real candidate completed attempts directly from Firestore
-  const allAttempts = completedAttempts;
+  const allAttempts = adminAllAttempts;
 
   const filteredAttempts = allAttempts.filter(att => {
     const matchesSearch =
@@ -46,7 +48,7 @@ export const ResultsAttemptsView: React.FC = () => {
 
         <div className="flex items-center gap-2">
           <span className="text-xs font-mono text-emerald-400 bg-emerald-500/10 px-3 py-1.5 rounded-xl border border-emerald-500/20">
-            Total Submissions Recorded: {allAttempts.length}
+            Total Submissions Recorded: {allAttempts.length}{allAttempts.length >= 100 ? ' (Showing latest 100)' : ''}
           </span>
         </div>
       </div>
@@ -98,13 +100,43 @@ export const ResultsAttemptsView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5 font-medium">
-              {filteredAttempts.length === 0 ? (
+              {dataLoading && allAttempts.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-12 text-center text-slate-400">
+                    Loading recorded test attempts…
+                  </td>
+                </tr>
+              ) : dataError && allAttempts.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-12 text-center text-rose-200 space-y-3">
+                    <div className="flex items-center justify-center gap-2 font-semibold text-rose-300">
+                      <AlertTriangle className="w-5 h-5" />
+                      <span>Unable to load test attempts</span>
+                    </div>
+                    <p className="text-xs text-rose-200/80 max-w-md mx-auto">{dataError}</p>
+                    <button
+                      type="button"
+                      onClick={retryLoadData}
+                      className="px-4 py-2 rounded-xl bg-[#FF8C32] text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry</span>
+                    </button>
+                  </td>
+                </tr>
+              ) : filteredAttempts.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-5 py-12 text-center text-slate-400">
                     <Award className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-                    <p className="text-sm font-semibold text-slate-300">No test attempts recorded in the database yet.</p>
+                    <p className="text-sm font-semibold text-slate-300">
+                      {allAttempts.length > 0
+                        ? 'No test attempts match your current search or category filter.'
+                        : 'No test attempts recorded in the database yet.'}
+                    </p>
                     <p className="text-xs text-slate-500 mt-1">
-                      As students take and submit tests, their audit records and evaluated scores will appear here.
+                      {allAttempts.length > 0
+                        ? 'Try clearing your search term or switching category back to All.'
+                        : 'As students take and submit tests, their audit records and evaluated scores will appear here.'}
                     </p>
                   </td>
                 </tr>

@@ -1,10 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { initializeApp, cert, getApps, type App } from 'firebase-admin/app';
+import { fileURLToPath } from 'node:url';
+import { initializeApp, applicationDefault, cert, deleteApp, getApps, type App } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
-import type { AdminAuditLog, NotificationAnnouncement, TeacherProfile, UserAccount } from '../src/types/quiz.ts';
+import type {
+  AdminAuditLog,
+  LeaderboardEntryDoc,
+  NotificationAnnouncement,
+  PlatformSettings,
+  Question,
+  TeacherProfile,
+  Test,
+  TestAnswerKeyDoc,
+  TestAttempt,
+  UserAccount
+} from '../src/types/quiz.ts';
+import { assembleQuestionsFromChunks } from '../src/lib/testAnswerKeys.ts';
+import type { ExamSessionDoc, ExamStoreAdapter, ExamTransactionContext } from './examEngineService.ts';
 
 export interface FirebaseAppletConfig {
   projectId: string;
@@ -12,7 +26,13 @@ export interface FirebaseAppletConfig {
 }
 
 export function loadFirebaseConfig(): FirebaseAppletConfig {
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const cwdPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const moduleRelativePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'firebase-applet-config.json'
+  );
+  const configPath = fs.existsSync(cwdPath) ? cwdPath : moduleRelativePath;
   const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
   return {
     projectId: String(raw.projectId || ''),
@@ -47,53 +67,247 @@ export interface RoleStoreAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// Firebase Admin SDK Initialization (when FIREBASE_SERVICE_ACCOUNT_JSON is set)
+// Firebase Admin SDK Initialization (Explicit JSON OR Verified Managed ADC)
 // ---------------------------------------------------------------------------
+export type AdminCredentialSource = 'none' | 'service_account' | 'adc';
+
+const MANAGED_ADMIN_APP_NAME = 'sanskar-managed-admin';
+const ADC_VERIFIED_TTL_MS = 60_000;
+const ADC_FAILED_TTL_MS = 15_000;
+const ADC_PROBE_TIMEOUT_MS = 3_500;
+
+export function isVercelRuntime(env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean(env.VERCEL || env.VERCEL_ENV || env.VERCEL_URL);
+}
+
+export function isTrustedGoogleServerRuntime(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if (isVercelRuntime(env)) {
+    return false;
+  }
+  return Boolean(
+    env.GOOGLE_APPLICATION_CREDENTIALS?.trim() ||
+      env.K_SERVICE?.trim() ||
+      env.CLOUD_RUN_JOB?.trim() ||
+      env.FUNCTION_TARGET?.trim() ||
+      env.GAE_ENV?.trim()
+  );
+}
+
 let adminApp: App | null = null;
 let adminAuth: Auth | null = null;
 let adminDb: Firestore | null = null;
 let adminInitAttempted = false;
+let credentialSource: AdminCredentialSource = 'none';
+let adcVerifiedCache: { verified: boolean; checkedAtMs: number } | null = null;
+let adcProbeInFlight: Promise<boolean> | null = null;
 
-function tryInitAdminSdk(): { app: App | null; auth: Auth | null; db: Firestore | null } {
+export function _resetAdminSdkStateForTests(): void {
+  adminInitAttempted = false;
+  credentialSource = 'none';
+  adcVerifiedCache = null;
+  adcProbeInFlight = null;
+  adminAuth = null;
+  adminDb = null;
+  const appToDelete = adminApp;
+  adminApp = null;
+  if (appToDelete) {
+    deleteApp(appToDelete).catch(() => {});
+  }
+}
+
+export function isPermissionOrAuthProbeFailure(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  const code = rec.code;
+  const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
+  return (
+    code === 7 ||
+    code === 16 ||
+    code === 'permission-denied' ||
+    code === 'unauthenticated' ||
+    code === 'auth/insufficient-permission' ||
+    msg.includes('permission_denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('insufficient permission') ||
+    msg.includes('could not refresh access token') ||
+    msg.includes('could not load the default credentials') ||
+    msg.includes('unauthenticated')
+  );
+}
+
+function tryInitAdminSdk(): {
+  app: App | null;
+  auth: Auth | null;
+  db: Firestore | null;
+  source: AdminCredentialSource;
+} {
   if (adminInitAttempted) {
-    return { app: adminApp, auth: adminAuth, db: adminDb };
+    return { app: adminApp, auth: adminAuth, db: adminDb, source: credentialSource };
   }
   adminInitAttempted = true;
 
   const rawCreds = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (!rawCreds) {
-    return { app: null, auth: null, db: null };
-  }
+  const config = loadFirebaseConfig();
 
-  try {
-    const config = loadFirebaseConfig();
-    const serviceAccount = rawCreds.startsWith('{')
-      ? JSON.parse(rawCreds)
-      : JSON.parse(fs.readFileSync(path.resolve(process.cwd(), rawCreds), 'utf-8'));
+  if (rawCreds) {
+    try {
+      const serviceAccount = rawCreds.startsWith('{')
+        ? JSON.parse(rawCreds)
+        : JSON.parse(fs.readFileSync(path.resolve(process.cwd(), rawCreds), 'utf-8'));
 
-    adminApp =
-      getApps().length > 0
-        ? getApps()[0]
-        : initializeApp({
+      const existing = getApps().find(a => a.name === MANAGED_ADMIN_APP_NAME) || getApps()[0];
+      adminApp =
+        existing ||
+        initializeApp(
+          {
             credential: cert(serviceAccount),
             projectId: config.projectId
-          });
+          },
+          MANAGED_ADMIN_APP_NAME
+        );
 
-    adminAuth = getAuth(adminApp);
-    adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
-    return { app: adminApp, auth: adminAuth, db: adminDb };
-  } catch (err) {
-    console.warn('FIREBASE_SERVICE_ACCOUNT_JSON present but could not initialize Admin SDK:', err);
-    adminApp = null;
-    adminAuth = null;
-    adminDb = null;
-    return { app: null, auth: null, db: null };
+      adminAuth = getAuth(adminApp);
+      adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
+      credentialSource = 'service_account';
+      return { app: adminApp, auth: adminAuth, db: adminDb, source: credentialSource };
+    } catch (err) {
+      console.warn(
+        'FIREBASE_SERVICE_ACCOUNT_JSON present but could not initialize Admin SDK:',
+        err instanceof Error ? err.message : 'Invalid credential format'
+      );
+      adminApp = null;
+      adminAuth = null;
+      adminDb = null;
+      credentialSource = 'none';
+      return { app: null, auth: null, db: null, source: 'none' };
+    }
+  }
+
+  if (isTrustedGoogleServerRuntime(process.env)) {
+    try {
+      const existing = getApps().find(a => a.name === MANAGED_ADMIN_APP_NAME);
+      adminApp =
+        existing ||
+        initializeApp(
+          {
+            credential: applicationDefault(),
+            projectId: config.projectId
+          },
+          MANAGED_ADMIN_APP_NAME
+        );
+
+      adminAuth = getAuth(adminApp);
+      adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
+      credentialSource = 'adc';
+      return { app: adminApp, auth: adminAuth, db: adminDb, source: credentialSource };
+    } catch (err) {
+      console.warn(
+        'Trusted Google server runtime detected, but ADC Admin SDK initialization failed:',
+        err instanceof Error ? err.message : 'ADC unavailable'
+      );
+      adminApp = null;
+      adminAuth = null;
+      adminDb = null;
+      credentialSource = 'none';
+      return { app: null, auth: null, db: null, source: 'none' };
+    }
+  }
+
+  credentialSource = 'none';
+  return { app: null, auth: null, db: null, source: 'none' };
+}
+
+export async function probeManagedFirestoreAccess(db: Firestore): Promise<boolean> {
+  const probePromise = db
+    .collection('platformSettings')
+    .doc('global')
+    .get()
+    .then(() => true);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Admin Firestore readiness probe timed out.')), ADC_PROBE_TIMEOUT_MS);
+  });
+
+  try {
+    return await Promise.race([probePromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
+export async function verifyAdminSdkReadiness(options?: {
+  forceRefresh?: boolean;
+  probeDb?: (db: Firestore) => Promise<boolean>;
+}): Promise<boolean> {
+  const { auth, db, source } = tryInitAdminSdk();
+  if (!auth || !db || source === 'none') {
+    return false;
+  }
+
+  if (source === 'service_account') {
+    if (options?.probeDb) {
+      try {
+        return Boolean(await options.probeDb(db));
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Managed ADC MUST pass a genuine non-mutating Firestore access check; never trust presence alone.
+  const nowMs = Date.now();
+  if (!options?.forceRefresh && adcVerifiedCache) {
+    const ttl = adcVerifiedCache.verified ? ADC_VERIFIED_TTL_MS : ADC_FAILED_TTL_MS;
+    if (nowMs - adcVerifiedCache.checkedAtMs < ttl) {
+      return adcVerifiedCache.verified;
+    }
+  }
+
+  if (adcProbeInFlight && !options?.forceRefresh) {
+    return adcProbeInFlight;
+  }
+
+  const probeFn = options?.probeDb ?? probeManagedFirestoreAccess;
+  adcProbeInFlight = (async () => {
+    try {
+      const ok = Boolean(await probeFn(db));
+      adcVerifiedCache = { verified: ok, checkedAtMs: Date.now() };
+      return ok;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message.split('\n')[0] : 'Permission denied or unreachable';
+      console.warn(`[firebaseAdmin] Managed ADC readiness probe failed closed: ${reason}`);
+      adcVerifiedCache = { verified: false, checkedAtMs: Date.now() };
+      return false;
+    } finally {
+      adcProbeInFlight = null;
+    }
+  })();
+
+  return adcProbeInFlight;
+}
+
+export function getAdminCredentialSource(): AdminCredentialSource {
+  const { source } = tryInitAdminSdk();
+  return source;
+}
+
 export function isAdminSdkConfigured(): boolean {
-  const { auth, db } = tryInitAdminSdk();
-  return Boolean(auth && db);
+  const { auth, db, source } = tryInitAdminSdk();
+  if (!auth || !db || source === 'none') return false;
+  if (source === 'service_account') return true;
+  // In managed ADC mode, only report ready after a genuine cached check succeeded.
+  return Boolean(
+    adcVerifiedCache?.verified && Date.now() - adcVerifiedCache.checkedAtMs < ADC_VERIFIED_TTL_MS
+  );
+}
+
+export function getAdminFirestoreDb(): Firestore | null {
+  const { db } = tryInitAdminSdk();
+  return isAdminSdkConfigured() ? db : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -131,9 +345,9 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
     throw new Error('Missing Firebase ID token.');
   }
 
-  // Prefer Admin SDK verifyIdToken(token, true) with revocation check when configured
-  const { auth } = tryInitAdminSdk();
-  if (auth) {
+  // Prefer Admin SDK verifyIdToken(token, true) when service-account or verified Auth Admin is active
+  const { auth, source } = tryInitAdminSdk();
+  if (auth && source === 'service_account') {
     const decoded = await auth.verifyIdToken(idToken, true);
     return {
       uid: decoded.uid,
@@ -143,6 +357,24 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
       claims: decoded as unknown as Record<string, unknown>
     };
   }
+  if (auth && source === 'adc' && isAdminSdkConfigured()) {
+    try {
+      const decoded = await auth.verifyIdToken(idToken, true);
+      return {
+        uid: decoded.uid,
+        email: decoded.email || null,
+        emailVerified: decoded.email_verified === true,
+        name: (decoded.name as string) || null,
+        claims: decoded as unknown as Record<string, unknown>
+      };
+    } catch (err) {
+      // If ADC only has Firestore IAM (roles/datastore.user) without Identity Toolkit Auth Admin IAM,
+      // fall through strictly to full RS256 Google public cert verification (never for expired/invalid tokens).
+      if (!isPermissionOrAuthProbeFailure(err)) {
+        throw err;
+      }
+    }
+  }
 
   // Zero-secret fallback: full RS256 signature verification against Google's official Firebase certs
   const parts = idToken.split('.');
@@ -151,13 +383,19 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
   }
 
   const [headerB64, payloadB64, signatureB64] = parts;
-  const header = JSON.parse(decodeBase64Url(headerB64).toString('utf-8')) as {
-    alg?: string;
-    kid?: string;
-  };
-  const payload = JSON.parse(decodeBase64Url(payloadB64).toString('utf-8')) as Record<string, unknown>;
+  let header: { alg?: string; kid?: string };
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(decodeBase64Url(headerB64).toString('utf-8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    payload = JSON.parse(decodeBase64Url(payloadB64).toString('utf-8')) as Record<string, unknown>;
+  } catch {
+    throw new Error('Malformed Firebase ID token.');
+  }
 
-  if (header.alg !== 'RS256' || !header.kid) {
+  if (!header || typeof header !== 'object' || !payload || typeof payload !== 'object' || header.alg !== 'RS256' || !header.kid) {
     throw new Error('Invalid token algorithm or key identifier.');
   }
 
@@ -239,11 +477,19 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
   }
 
   async setCustomClaims(uid: string, claims: Record<string, unknown>, revokeTokens = false): Promise<boolean> {
-    await this.auth.setCustomUserClaims(uid, claims);
-    if (revokeTokens) {
-      await this.auth.revokeRefreshTokens(uid);
+    try {
+      await this.auth.setCustomUserClaims(uid, claims);
+      if (revokeTokens) {
+        await this.auth.revokeRefreshTokens(uid);
+      }
+      return true;
+    } catch (err) {
+      if (credentialSource === 'adc' && isPermissionOrAuthProbeFailure(err)) {
+        console.warn('[firebaseAdmin] Managed ADC lacks Auth Admin IAM for custom claims; skipping claims sync.');
+        return false;
+      }
+      throw err;
     }
-    return true;
   }
 
   async commitChanges(params: {
@@ -307,17 +553,25 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
   async listAuthMetadata(): Promise<Record<string, { lastSignInTime?: string; creationTime?: string }>> {
     const metadataMap: Record<string, { lastSignInTime?: string; creationTime?: string }> = {};
     let pageToken: string | undefined;
-    do {
-      const result = await this.auth.listUsers(1000, pageToken);
-      for (const u of result.users) {
-        metadataMap[u.uid] = {
-          lastSignInTime: u.metadata.lastSignInTime,
-          creationTime: u.metadata.creationTime
-        };
+    try {
+      do {
+        const result = await this.auth.listUsers(1000, pageToken);
+        for (const u of result.users) {
+          metadataMap[u.uid] = {
+            lastSignInTime: u.metadata.lastSignInTime,
+            creationTime: u.metadata.creationTime
+          };
+        }
+        pageToken = result.pageToken;
+      } while (pageToken);
+      return metadataMap;
+    } catch (err) {
+      if (credentialSource === 'adc' && isPermissionOrAuthProbeFailure(err)) {
+        console.warn('[firebaseAdmin] Managed ADC lacks Auth Admin IAM for user listing.');
+        return {};
       }
-      pageToken = result.pageToken;
-    } while (pageToken);
-    return metadataMap;
+      throw err;
+    }
   }
 }
 
@@ -584,16 +838,166 @@ class VerifiedTokenFirestoreRestStore implements RoleStoreAdapter {
 
 export function createRoleStoreForCaller(callerIdToken: string): RoleStoreAdapter {
   const { auth, db } = tryInitAdminSdk();
-  if (auth && db) {
+  if (auth && db && isAdminSdkConfigured()) {
     return new AdminSdkRoleStore(auth, db);
   }
   return new VerifiedTokenFirestoreRestStore(callerIdToken, loadFirebaseConfig());
 }
 
+export async function createVerifiedRoleStoreForCaller(callerIdToken: string): Promise<RoleStoreAdapter> {
+  const ready = await verifyAdminSdkReadiness();
+  const { auth, db } = tryInitAdminSdk();
+  if (ready && auth && db) {
+    return new AdminSdkRoleStore(auth, db);
+  }
+  return new VerifiedTokenFirestoreRestStore(callerIdToken, loadFirebaseConfig());
+}
+
+// ---------------------------------------------------------------------------
+// Store Adapter 3: Admin SDK Transactional Exam Store (Fail-Closed)
+// ---------------------------------------------------------------------------
+class AdminSdkExamStore implements ExamStoreAdapter {
+  readonly mode = 'admin_sdk' as const;
+  private db: Firestore;
+
+  constructor(db: Firestore) {
+    this.db = db;
+  }
+
+  async runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T> {
+    return this.db.runTransaction(async fsTx => {
+      const ctx: ExamTransactionContext = {
+        getUser: async (uid: string) => {
+          const snap = await fsTx.get(this.db.collection('users').doc(uid));
+          if (!snap.exists) return null;
+          return normalizeUserDoc(snap.id, snap.data() || {});
+        },
+        getTest: async (testId: string) => {
+          const snap = await fsTx.get(this.db.collection('tests').doc(testId));
+          if (!snap.exists) return null;
+          const testData = { id: snap.id, ...(snap.data() as Omit<Test, 'id'>) };
+          const inlineQuestions = Array.isArray(testData.questions) ? testData.questions : [];
+          if (
+            testData.questionStorage === 'chunks' ||
+            (inlineQuestions.length === 0 && Number(testData.totalQuestions) > 0)
+          ) {
+            const chunksSnap = await fsTx.get(
+              this.db
+                .collection('tests')
+                .doc(testId)
+                .collection('candidateChunks')
+                .orderBy('chunkIndex', 'asc')
+            );
+            const chunks = chunksSnap.docs.map(
+              d => d.data() as { chunkIndex?: number; questions?: Question[] }
+            );
+            return {
+              ...testData,
+              questions: assembleQuestionsFromChunks<Question>(inlineQuestions, chunks)
+            };
+          }
+          return testData;
+        },
+        getTestAnswerKeys: async (testId: string) => {
+          const snap = await fsTx.get(this.db.collection('testAnswerKeys').doc(testId));
+          if (!snap.exists) return null;
+          return snap.data() as TestAnswerKeyDoc;
+        },
+        getAttemptById: async (attemptId: string) => {
+          const snap = await fsTx.get(this.db.collection('testAttempts').doc(attemptId));
+          if (!snap.exists) return null;
+          return snap.data() as TestAttempt;
+        },
+        findExistingAttemptForStudent: async (testId: string, studentId: string) => {
+          const q = this.db
+            .collection('testAttempts')
+            .where('testId', '==', testId)
+            .where('studentId', '==', studentId)
+            .limit(1);
+          const snap = await fsTx.get(q);
+          if (snap.empty) return null;
+          return snap.docs[0].data() as TestAttempt;
+        },
+        getExamSession: async (sessionId: string) => {
+          const snap = await fsTx.get(this.db.collection('examSessions').doc(sessionId));
+          if (!snap.exists) return null;
+          return { id: snap.id, ...(snap.data() as Omit<ExamSessionDoc, 'id'>) };
+        },
+        getPlatformSettings: async () => {
+          const snap = await fsTx.get(this.db.collection('platformSettings').doc('global'));
+          if (!snap.exists) return null;
+          return snap.data() as PlatformSettings;
+        },
+        getStudentProfileRaw: async (uid: string) => {
+          const snap = await fsTx.get(this.db.collection('studentProfiles').doc(uid));
+          if (!snap.exists) return null;
+          return (snap.data() || null) as Record<string, unknown> | null;
+        },
+        getLeaderboardEntryRaw: async (uid: string) => {
+          const snap = await fsTx.get(this.db.collection('leaderboardEntries').doc(uid));
+          if (!snap.exists) return null;
+          return snap.data() as LeaderboardEntryDoc;
+        },
+        setExamSession: (sessionId: string, data: ExamSessionDoc, merge = false) => {
+          const ref = this.db.collection('examSessions').doc(sessionId);
+          fsTx.set(ref, stripUndefined(data as unknown as Record<string, unknown>), { merge });
+        },
+        createAttempt: (attemptId: string, data: TestAttempt) => {
+          const ref = this.db.collection('testAttempts').doc(attemptId);
+          fsTx.create(ref, stripUndefined(data as unknown as Record<string, unknown>));
+        },
+        setStudentProfile: (uid: string, data: Record<string, unknown>, merge = true) => {
+          const ref = this.db.collection('studentProfiles').doc(uid);
+          fsTx.set(ref, stripUndefined(data), { merge });
+        },
+        setLeaderboardEntry: (uid: string, data: LeaderboardEntryDoc, merge = true) => {
+          const ref = this.db.collection('leaderboardEntries').doc(uid);
+          fsTx.set(ref, stripUndefined(data as unknown as Record<string, unknown>), { merge });
+        }
+      };
+
+      return fn(ctx);
+    });
+  }
+}
+
+export function createAdminExamStoreForDb(db: Firestore): ExamStoreAdapter {
+  return new AdminSdkExamStore(db);
+}
+
+export function createAdminExamStore(): ExamStoreAdapter | null {
+  const { auth, db } = tryInitAdminSdk();
+  if (auth && db && isAdminSdkConfigured()) {
+    return createAdminExamStoreForDb(db);
+  }
+  return null;
+}
+
+export async function createVerifiedAdminExamStore(): Promise<ExamStoreAdapter | null> {
+  const ready = await verifyAdminSdkReadiness();
+  const { auth, db } = tryInitAdminSdk();
+  if (ready && auth && db) {
+    return createAdminExamStoreForDb(db);
+  }
+  return null;
+}
+
+function stripUndefinedValue(val: unknown): unknown {
+  if (Array.isArray(val)) {
+    return val.filter(item => item !== undefined).map(item => stripUndefinedValue(item));
+  }
+  if (val && typeof val === 'object' && val.constructor === Object) {
+    return stripUndefined(val as Record<string, unknown>);
+  }
+  return val;
+}
+
 function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) out[k] = v;
+    if (v !== undefined) {
+      out[k] = stripUndefinedValue(v);
+    }
   }
   return out;
 }

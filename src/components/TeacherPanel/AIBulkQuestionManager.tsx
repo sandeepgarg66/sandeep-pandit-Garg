@@ -18,8 +18,7 @@ import {
   SlidersHorizontal,
   HelpCircle,
   FileSpreadsheet,
-  Check,
-  FileCode
+  Check
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { Question, QuestionOptionKey } from '../../types/quiz';
@@ -27,17 +26,25 @@ import {
   StagedQuestion,
   generateQuestionsWithAI,
   parseBulkTextToQuestions,
-  AIGenerationParams
+  parseDocumentFileOnServer,
+  applyQuestionBankFlags
 } from '../../lib/aiQuestionService';
+import {
+  DEFAULT_QUESTION_MARKS,
+  formatMarksBadge,
+  parsePositiveMarks,
+  resolveQuestionMarks,
+  validatePositiveMarks
+} from '../../lib/questionMarks';
 
 export const AIBulkQuestionManager: React.FC = () => {
-  const { tests, addBulkQuestions, addQuestionsToTest, firebaseUser } = useQuiz();
+  const { tests, questions, addBulkQuestions, addQuestionsToTest, firebaseUser } = useQuiz();
 
   const [activeMethod, setActiveMethod] = useState<'ai' | 'file' | 'paste'>('ai');
 
-  // Teacher-scoped unpublished target tests
+  // Teacher-scoped target tests (strictly own tests; Published tests warn that editing moves them to Pending Approval)
   const myTargetTests = tests.filter(
-    t => t.createdBy === firebaseUser?.uid && t.status !== 'Published'
+    t => t.createdBy === firebaseUser?.uid && t.status !== 'Archived'
   );
 
   // AI Form State
@@ -46,26 +53,39 @@ export const AIBulkQuestionManager: React.FC = () => {
   const [aiCount, setAiCount] = useState<number>(5);
   const [aiDifficulty, setAiDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
   const [aiLanguage, setAiLanguage] = useState<'English' | 'Hindi' | 'Both'>('Both');
+  const [aiDefaultMarks, setAiDefaultMarks] = useState<string>('1');
   const [aiInstructions, setAiInstructions] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiWarnings, setAiWarnings] = useState<string[]>([]);
 
   // File Upload State
   const [uploadedFileName, setUploadedFileName] = useState('');
+  const [fileDefaultMarks, setFileDefaultMarks] = useState<string>('1');
   const [isFileParsing, setIsFileParsing] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [parseWarnings, setParseWarnings] = useState<string[]>([]);
 
   // Bulk Paste State
   const [pastedText, setPastedText] = useState('');
   const [pasteSubject, setPasteSubject] = useState('General Science');
   const [pasteTopic, setPasteTopic] = useState('Modern Physics & Optics');
+  const [pasteDefaultMarks, setPasteDefaultMarks] = useState<string>('1');
+  const [pasteError, setPasteError] = useState<string | null>(null);
 
   // Staged Questions for Review
   const [stagedQuestions, setStagedQuestions] = useState<StagedQuestion[]>([]);
   const [filterMode, setFilterMode] = useState<'all' | 'needs_review' | 'valid' | 'selected'>('all');
   const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [marksDrafts, setMarksDrafts] = useState<Record<string, string>>({});
 
-  // Modals for Saving
+  // Persistence & Modals for Saving
+  const [isSavingToBank, setIsSavingToBank] = useState(false);
+  const [bankSaveError, setBankSaveError] = useState<string | null>(null);
   const [isTestSelectModalOpen, setIsTestSelectModalOpen] = useState(false);
   const [selectedTargetTestId, setSelectedTargetTestId] = useState('');
+  const [isAddingToTest, setIsAddingToTest] = useState(false);
+  const [addToTestError, setAddToTestError] = useState<string | null>(null);
   const [saveOutcomeNotice, setSaveOutcomeNotice] = useState<{
     open: boolean;
     title: string;
@@ -73,57 +93,49 @@ export const AIBulkQuestionManager: React.FC = () => {
     duplicates: number;
     failed: number;
     targetName: string;
+    detailMessage?: string;
   } | null>(null);
 
-  // Helper sample questions for 1-click paste testing
-  const samplePasteSnippet = `1. Under which Article of the Constitution can the President proclaim Financial Emergency?
-A) Article 352
-B) Article 356
-C) Article 360
-D) Article 365
-Answer: C
-Explanation: Article 360 empowers the President to proclaim a Financial Emergency if satisfied that the financial stability or credit of India is threatened.
+  const existingBankStatements = questions.map(q => q.statement);
 
-2. Which Indian state has the largest coastline along the Arabian Sea?
-A) Maharashtra
-B) Gujarat
-C) Karnataka
-D) Kerala
-Answer: B
-Explanation: Gujarat possesses the longest coastline among all Indian states, extending approximately 1,600 km.
-
-3. What is the working principle of an optical fiber used in telecommunications?
-A) Total Internal Reflection
-B) Rayleigh Scattering
-C) Diffraction of light
-D) Polarisation
-Answer: A
-Explanation: Optical fibers transmit light pulses based on the principle of Total Internal Reflection (TIR).
-
-4. In which year was the Goods and Services Tax (GST) rolled out across India?
-A) 1 July 2015
-B) 1 July 2016
-C) 1 July 2017
-D) 1 January 2018
-Answer: C
-Explanation: The 101st Constitutional Amendment Act introduced GST in India with effect from 1 July 2017.`;
-
-  // Handle AI Question Generation
+  // Handle AI Question Generation (Real server-side Gemini API)
   const handleGenerateAI = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAiError(null);
+    setAiWarnings([]);
+
+    const marksCheck = validatePositiveMarks(aiDefaultMarks);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      setAiError(marksCheck.error || 'कृपया मान्य सकारात्मक अंक (positive marks > 0) दर्ज करें।');
+      return;
+    }
+
     setIsGenerating(true);
     try {
-      const generated = await generateQuestionsWithAI({
-        subject: aiSubject,
-        topic: aiTopic,
-        count: Number(aiCount),
-        difficulty: aiDifficulty,
-        language: aiLanguage,
-        instructionsOrSource: aiInstructions
-      });
-      setStagedQuestions(prev => [...generated, ...prev]);
+      const result = await generateQuestionsWithAI(
+        {
+          subject: aiSubject,
+          topic: aiTopic,
+          count: Number(aiCount),
+          difficulty: aiDifficulty,
+          language: aiLanguage,
+          instructionsOrSource: aiInstructions,
+          defaultMarks: marksCheck.value
+        },
+        existingBankStatements
+      );
+      if (result.warnings.length > 0) {
+        setAiWarnings(result.warnings);
+      }
+      setStagedQuestions(prev =>
+        applyQuestionBankFlags([...result.questions, ...prev], existingBankStatements)
+      );
     } catch (err) {
-      console.error('AI Generation error:', err);
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'AI प्रश्न जनरेट करने में त्रुटि हुई। कृपया पुनः प्रयास करें।';
+      setAiError(msg);
     } finally {
       setIsGenerating(false);
     }
@@ -131,68 +143,78 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
 
   // Handle Bulk Paste Parsing
   const handleParsePastedText = () => {
+    setPasteError(null);
     if (!pastedText.trim()) return;
-    const parsed = parseBulkTextToQuestions(pastedText, pasteSubject, pasteTopic, 'Medium');
-    setStagedQuestions(prev => [...parsed, ...prev]);
+
+    const marksCheck = validatePositiveMarks(pasteDefaultMarks);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      setPasteError(marksCheck.error || 'कृपया मान्य सकारात्मक अंक (positive marks > 0) दर्ज करें।');
+      return;
+    }
+
+    const parsed = parseBulkTextToQuestions(
+      pastedText,
+      pasteSubject,
+      pasteTopic,
+      'Medium',
+      existingBankStatements,
+      marksCheck.value
+    );
+    if (parsed.length === 0) {
+      setPasteError(
+        'पेस्ट किए गए टेक्स्ट से कोई मान्य MCQ नहीं मिला। कृपया क्रमांकित प्रश्न और विकल्प A–D फॉर्मेट जाँचें।'
+      );
+      return;
+    }
+    setStagedQuestions(prev => applyQuestionBankFlags([...parsed, ...prev], existingBankStatements));
     setPastedText('');
   };
 
-  // Handle File Upload Parsing
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle Real Server-Side File Upload Parsing (PDF, DOCX, XLSX, CSV, JSON, TXT)
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    setFileError(null);
+    setParseWarnings([]);
+
+    const marksCheck = validatePositiveMarks(fileDefaultMarks);
+    if (!marksCheck.valid || marksCheck.value === undefined) {
+      setFileError(marksCheck.error || 'कृपया मान्य सकारात्मक अंक (positive marks > 0) दर्ज करें।');
+      e.target.value = '';
+      return;
+    }
 
     setUploadedFileName(file.name);
     setIsFileParsing(true);
 
-    const reader = new FileReader();
-    reader.onload = event => {
-      const content = event.target?.result as string;
-      if (content) {
-        // If file is JSON formatted
-        try {
-          const jsonParsed = JSON.parse(content);
-          if (Array.isArray(jsonParsed)) {
-            const mapped: StagedQuestion[] = jsonParsed.map((item, idx) => ({
-              id: `staged-file-${Date.now()}-${idx}`,
-              statement: item.statement || item.question || 'Untitled Question',
-              statementHindi: item.statementHindi,
-              options: {
-                A: item.options?.A || '',
-                B: item.options?.B || '',
-                C: item.options?.C || '',
-                D: item.options?.D || ''
-              },
-              correctAnswer: (['A', 'B', 'C', 'D'].includes(item.correctAnswer) ? item.correctAnswer : '') as QuestionOptionKey,
-              explanation: item.explanation || 'Verified curriculum standard answer.',
-              subject: item.subject || 'General Studies',
-              topic: item.topic || 'Curriculum Assessment',
-              difficulty: item.difficulty || 'Medium',
-              marks: 2,
-              selected: true,
-              source: 'file',
-              validationFlags: {
-                missingAnswer: !item.correctAnswer,
-                missingOption: !item.options?.A || !item.options?.B || !item.options?.C || !item.options?.D,
-                uncertainAnswer: false,
-                duplicate: false
-              }
-            }));
-            setStagedQuestions(prev => [...mapped, ...prev]);
-            setIsFileParsing(false);
-            return;
-          }
-        } catch {
-          // Fall back to text parsing
-        }
-
-        // Standard text/CSV document parsing
-        const parsed = parseBulkTextToQuestions(content, 'Uploaded Document', file.name.replace(/\.[^/.]+$/, ''), 'Medium');
-        setStagedQuestions(prev => [...parsed, ...prev]);
+    try {
+      const result = await parseDocumentFileOnServer(
+        file,
+        {
+          defaultSubject: aiSubject || 'General Studies',
+          defaultTopic: file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Document',
+          defaultDifficulty: aiDifficulty,
+          defaultMarks: marksCheck.value
+        },
+        existingBankStatements
+      );
+      if (result.warnings.length > 0) {
+        setParseWarnings(result.warnings);
       }
+      setStagedQuestions(prev =>
+        applyQuestionBankFlags([...result.questions, ...prev], existingBankStatements)
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'फ़ाइल पार्स करने में त्रुटि हुई। कृपया फ़ाइल फ़ॉर्मेट जाँचें।';
+      setFileError(msg);
+    } finally {
       setIsFileParsing(false);
-    };
-    reader.readAsText(file);
+      e.target.value = '';
+    }
   };
 
   // Staged Question Modification Helpers
@@ -207,54 +229,57 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
   };
 
   const deleteStagedQuestion = (id: string) => {
-    setStagedQuestions(prev => prev.filter(q => q.id !== id));
+    setStagedQuestions(prev =>
+      applyQuestionBankFlags(prev.filter(q => q.id !== id), existingBankStatements)
+    );
   };
 
   const updateStagedField = (id: string, field: keyof StagedQuestion, value: any) => {
-    setStagedQuestions(prev =>
-      prev.map(q => {
+    setStagedQuestions(prev => {
+      const updatedList = prev.map(q => {
         if (q.id !== id) return q;
         const updated = { ...q, [field]: value };
-        // Recalculate validation flags
-        const missingOpt =
-          !updated.options.A || !updated.options.B || !updated.options.C || !updated.options.D;
-        const missingAns = !updated.correctAnswer;
-        updated.validationFlags = {
-          ...updated.validationFlags,
-          missingOption: missingOpt,
-          missingAnswer: missingAns
-        };
+        if (field === 'correctAnswer' && ['A', 'B', 'C', 'D'].includes(String(value))) {
+          updated.validationFlags = {
+            ...updated.validationFlags,
+            uncertainAnswer: false
+          };
+        }
         return updated;
-      })
-    );
+      });
+      return applyQuestionBankFlags(updatedList, existingBankStatements);
+    });
   };
 
   const updateStagedOption = (id: string, optKey: 'A' | 'B' | 'C' | 'D', value: string) => {
-    setStagedQuestions(prev =>
-      prev.map(q => {
+    setStagedQuestions(prev => {
+      const updatedList = prev.map(q => {
         if (q.id !== id) return q;
-        const updatedOptions = { ...q.options, [optKey]: value };
-        const missingOpt =
-          !updatedOptions.A || !updatedOptions.B || !updatedOptions.C || !updatedOptions.D;
         return {
           ...q,
-          options: updatedOptions,
-          validationFlags: {
-            ...q.validationFlags,
-            missingOption: missingOpt
-          }
+          options: { ...q.options, [optKey]: value }
         };
-      })
-    );
+      });
+      return applyQuestionBankFlags(updatedList, existingBankStatements);
+    });
   };
 
   // Filtered Staged Questions
+  const hasReviewFlag = (q: StagedQuestion) =>
+    Boolean(
+      q.validationFlags.missingAnswer ||
+        q.validationFlags.missingOption ||
+        q.validationFlags.uncertainAnswer ||
+        q.validationFlags.duplicate ||
+        q.validationFlags.invalidMarks
+    );
+
   const filteredStaged = stagedQuestions.filter(q => {
     if (filterMode === 'needs_review') {
-      return q.validationFlags.missingAnswer || q.validationFlags.missingOption;
+      return hasReviewFlag(q);
     }
     if (filterMode === 'valid') {
-      return !q.validationFlags.missingAnswer && !q.validationFlags.missingOption;
+      return !hasReviewFlag(q);
     }
     if (filterMode === 'selected') {
       return q.selected;
@@ -263,81 +288,157 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
   });
 
   const validSelectedQuestions = stagedQuestions.filter(
-    q => q.selected && !q.validationFlags.missingAnswer && !q.validationFlags.missingOption && q.correctAnswer
+    q =>
+      q.selected &&
+      !q.validationFlags.missingAnswer &&
+      !q.validationFlags.missingOption &&
+      !q.validationFlags.invalidMarks &&
+      parsePositiveMarks(q.marks) !== null &&
+      q.correctAnswer
   );
 
-  const flaggedCount = stagedQuestions.filter(
-    q => q.validationFlags.missingAnswer || q.validationFlags.missingOption
-  ).length;
+  const flaggedCount = stagedQuestions.filter(q => hasReviewFlag(q)).length;
 
-  // Save to Question Bank Action
-  const handleSaveToQuestionBank = () => {
-    if (validSelectedQuestions.length === 0) return;
+  // Save to Question Bank Action (Real Async Firestore Write)
+  const handleSaveToQuestionBank = async () => {
+    if (isSavingToBank || validSelectedQuestions.length === 0) return;
 
-    const formattedPayload: Omit<Question, 'id'>[] = validSelectedQuestions.map(q => ({
-      statement: q.statement,
-      statementHindi: q.statementHindi,
-      options: q.options,
-      correctAnswer: q.correctAnswer as QuestionOptionKey,
-      explanation: q.explanation,
-      subject: q.subject,
-      topic: q.topic,
-      difficulty: q.difficulty,
-      marks: q.marks
-    }));
+    setBankSaveError(null);
+    setIsSavingToBank(true);
 
-    const result = addBulkQuestions(formattedPayload);
+    try {
+      const formattedPayload: Omit<Question, 'id'>[] = validSelectedQuestions.map(q => ({
+        statement: q.statement.trim(),
+        ...(q.statementHindi?.trim() ? { statementHindi: q.statementHindi.trim() } : {}),
+        options: {
+          A: q.options.A.trim(),
+          B: q.options.B.trim(),
+          C: q.options.C.trim(),
+          D: q.options.D.trim()
+        },
+        correctAnswer: q.correctAnswer as QuestionOptionKey,
+        explanation: q.explanation.trim(),
+        subject: q.subject.trim(),
+        topic: q.topic.trim(),
+        difficulty: q.difficulty,
+        marks: resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS)
+      }));
 
-    // Remove saved questions from staged list
-    const savedIds = new Set(validSelectedQuestions.map(q => q.id));
-    setStagedQuestions(prev => prev.filter(q => !savedIds.has(q.id)));
+      const result = await addBulkQuestions(formattedPayload);
 
-    setSaveOutcomeNotice({
-      open: true,
-      title: 'Bulk Saved to Central Question Bank',
-      added: result.added,
-      duplicates: result.duplicates,
-      failed: result.failed,
-      targetName: 'Master Question Repository'
-    });
+      if (result.added === 0 && result.failed > 0) {
+        setBankSaveError(
+          result.errorMessages[0] ||
+            'Question Bank में प्रश्न सहेजने में त्रुटि हुई। (Failed to persist selected questions to Firestore.)'
+        );
+        return;
+      }
+
+      // Remove ONLY the staged questions that actually succeeded in Firestore
+      const committedIdSet = new Set(
+        result.committedIndexes
+          .map(idx => validSelectedQuestions[idx]?.id)
+          .filter((id): id is string => Boolean(id))
+      );
+
+      if (committedIdSet.size > 0) {
+        setStagedQuestions(prev => prev.filter(q => !committedIdSet.has(q.id)));
+      }
+
+      setSaveOutcomeNotice({
+        open: true,
+        title:
+          result.failed > 0
+            ? 'Partially Saved to Question Bank'
+            : result.added === 0 && result.duplicates > 0
+            ? 'Questions Already Exist in Bank'
+            : 'Saved to Central Question Bank',
+        added: result.added,
+        duplicates: result.duplicates,
+        failed: result.failed,
+        targetName: 'Master Question Repository',
+        detailMessage:
+          result.failed > 0 && result.errorMessages[0]
+            ? `Failed writes kept in Review Workspace: ${result.errorMessages[0]}`
+            : undefined
+      });
+    } catch (err) {
+      setBankSaveError(
+        err instanceof Error
+          ? err.message
+          : 'Question Bank में प्रश्न सहेजने में त्रुटि हुई। (Failed to save questions.)'
+      );
+    } finally {
+      setIsSavingToBank(false);
+    }
   };
 
-  // Add to Existing Test Action
-  const handleAddApprovedToTest = () => {
-    if (!selectedTargetTestId || validSelectedQuestions.length === 0) return;
+  // Add to Existing Test Action (Real Async Firestore Write + Ownership & Approval Workflow)
+  const handleAddApprovedToTest = async () => {
+    if (isAddingToTest || !selectedTargetTestId || validSelectedQuestions.length === 0) return;
 
-    const targetTest = tests.find(t => t.id === selectedTargetTestId);
-    if (!targetTest) return;
+    const targetTest = myTargetTests.find(t => t.id === selectedTargetTestId);
+    if (!targetTest) {
+      setAddToTestError('केवल आपका अपना वैध टेस्ट चुना जा सकता है। (Please select one of your own valid tests.)');
+      return;
+    }
 
-    const formattedQuestions: Question[] = validSelectedQuestions.map((q, idx) => ({
-      id: `q-test-appended-${Date.now()}-${idx}`,
-      testId: selectedTargetTestId,
-      statement: q.statement,
-      statementHindi: q.statementHindi,
-      options: q.options,
-      correctAnswer: q.correctAnswer as QuestionOptionKey,
-      explanation: q.explanation,
-      subject: q.subject,
-      topic: q.topic,
-      difficulty: q.difficulty,
-      marks: targetTest.marksPerCorrect || 2
-    }));
+    setAddToTestError(null);
+    setIsAddingToTest(true);
 
-    addQuestionsToTest(selectedTargetTestId, formattedQuestions);
+    try {
+      const formattedQuestions: Question[] = validSelectedQuestions.map((q, idx) => ({
+        id: `q-test-appended-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        testId: selectedTargetTestId,
+        statement: q.statement.trim(),
+        ...(q.statementHindi?.trim() ? { statementHindi: q.statementHindi.trim() } : {}),
+        options: {
+          A: q.options.A.trim(),
+          B: q.options.B.trim(),
+          C: q.options.C.trim(),
+          D: q.options.D.trim()
+        },
+        correctAnswer: q.correctAnswer as QuestionOptionKey,
+        explanation: q.explanation.trim(),
+        subject: q.subject.trim(),
+        topic: q.topic.trim(),
+        difficulty: q.difficulty,
+        marks: resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS)
+      }));
 
-    // Remove saved questions from staged list
-    const savedIds = new Set(validSelectedQuestions.map(q => q.id));
-    setStagedQuestions(prev => prev.filter(q => !savedIds.has(q.id)));
+      const result = await addQuestionsToTest(selectedTargetTestId, formattedQuestions);
 
-    setIsTestSelectModalOpen(false);
-    setSaveOutcomeNotice({
-      open: true,
-      title: `Appended to '${targetTest.title}'`,
-      added: formattedQuestions.length,
-      duplicates: 0,
-      failed: 0,
-      targetName: targetTest.title
-    });
+      if (result.added > 0) {
+        const savedIds = new Set(validSelectedQuestions.map(q => q.id));
+        setStagedQuestions(prev => prev.filter(q => !savedIds.has(q.id)));
+      }
+
+      setIsTestSelectModalOpen(false);
+      setSelectedTargetTestId('');
+
+      setSaveOutcomeNotice({
+        open: true,
+        title:
+          result.added === 0 && result.duplicates > 0
+            ? `No New Questions Added to '${result.testTitle}'`
+            : `Appended to '${result.testTitle}'`,
+        added: result.added,
+        duplicates: result.duplicates,
+        failed: result.skippedInvalid,
+        targetName: result.testTitle,
+        detailMessage: result.movedFromPublishedToPending
+          ? `यह टेस्ट पहले Published था, इसलिए नए प्रश्न जोड़ने के बाद Admin Approval Workflow के अनुसार इसे 'Pending Approval' स्थिति में भेज दिया गया है। (Total: ${result.totalQuestions} Qs, Max Marks: ${result.maxMarks})`
+          : `Updated Test: ${result.totalQuestions} Questions • Max Marks: ${result.maxMarks} • Status: ${result.newStatus}`
+      });
+    } catch (err) {
+      setAddToTestError(
+        err instanceof Error
+          ? err.message
+          : 'टेस्ट में प्रश्न जोड़ने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
+      );
+    } finally {
+      setIsAddingToTest(false);
+    }
   };
 
   return (
@@ -530,18 +631,79 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
             </div>
           </div>
 
-          <div>
-            <label className="block text-slate-300 font-semibold mb-1 text-xs">
-              Optional Instructions or Source Paragraph (Reference Material)
-            </label>
-            <textarea
-              rows={3}
-              value={aiInstructions}
-              onChange={e => setAiInstructions(e.target.value)}
-              placeholder="e.g. Focus on recent constitutional amendments, NCERT chapter 4, or paste a reference paragraph from which questions should be extracted..."
-              className="w-full px-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#FF8C32]"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div>
+              <label className="block text-slate-300 font-semibold mb-1">
+                Default Marks / Question (Default 1) *
+              </label>
+              <input
+                type="number"
+                step="any"
+                required
+                value={aiDefaultMarks}
+                onChange={e => {
+                  setAiDefaultMarks(e.target.value);
+                  setAiError(null);
+                }}
+                placeholder="1"
+                className="w-full px-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold focus:outline-none focus:border-[#FF8C32]"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-slate-300 font-semibold mb-1">
+                Optional Instructions or Source Paragraph (Reference Material)
+              </label>
+              <textarea
+                rows={3}
+                value={aiInstructions}
+                onChange={e => setAiInstructions(e.target.value)}
+                placeholder="e.g. Focus on recent constitutional amendments, NCERT chapter 4, or paste a reference paragraph from which questions should be extracted..."
+                className="w-full px-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 text-xs focus:outline-none focus:border-[#FF8C32]"
+              />
+            </div>
           </div>
+
+          {aiError && (
+            <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{aiError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiError(null)}
+                className="text-rose-300 hover:text-white cursor-pointer"
+                aria-label="Dismiss AI error"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {aiWarnings.length > 0 && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="font-bold flex items-center gap-1.5 text-amber-300">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span>AI Subject Relevance Filter Notices</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAiWarnings([])}
+                  className="text-amber-300 hover:text-white cursor-pointer"
+                  aria-label="Dismiss AI warnings"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                {aiWarnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <div className="flex items-center justify-between pt-2">
             <span className="text-[11px] text-slate-400">
@@ -571,14 +733,32 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
       {/* METHOD B: FILE IMPORT */}
       {activeMethod === 'file' && (
         <div className="glass-panel p-6 sm:p-8 rounded-3xl border border-white/10 space-y-6">
-          <div className="border-b border-white/5 pb-3">
-            <h3 className="font-heading font-bold text-base text-white flex items-center gap-2">
-              <UploadCloud className="w-4 h-4 text-purple-400" />
-              <span>Import Questions from Document or Spreadsheet</span>
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Supports standard structured files: PDF, DOCX, XLSX, CSV, JSON, and TXT.
-            </p>
+          <div className="border-b border-white/5 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="font-heading font-bold text-base text-white flex items-center gap-2">
+                <UploadCloud className="w-4 h-4 text-purple-400" />
+                <span>Import Questions from Document or Spreadsheet</span>
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Supports standard structured files: PDF, DOCX, XLSX, CSV, JSON, and TXT. Column/block marks are preserved; missing marks default to 1.
+              </p>
+            </div>
+            <div className="text-xs shrink-0">
+              <label className="block text-slate-300 font-semibold mb-1">
+                Default Marks (if missing) *
+              </label>
+              <input
+                type="number"
+                step="any"
+                required
+                value={fileDefaultMarks}
+                onChange={e => {
+                  setFileDefaultMarks(e.target.value);
+                  setFileError(null);
+                }}
+                className="w-32 px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold focus:outline-none focus:border-purple-400"
+              />
+            </div>
           </div>
 
           {/* Drag & Drop Upload Zone */}
@@ -621,6 +801,46 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
               </div>
             )}
           </div>
+
+          {fileError && (
+            <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{fileError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFileError(null)}
+                className="text-rose-300 hover:text-white cursor-pointer"
+                aria-label="Dismiss file error"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {parseWarnings.length > 0 && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="font-bold flex items-center gap-1.5 text-amber-300">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span>Document Import Warnings</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setParseWarnings([])}
+                  className="text-amber-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                {parseWarnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 
@@ -637,17 +857,9 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
                 Paste question papers directly. Parser extracts questions, options A–D, answers and explanations.
               </p>
             </div>
-
-            <button
-              onClick={() => setPastedText(samplePasteSnippet)}
-              className="px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 border border-sky-500/30 font-bold text-xs transition cursor-pointer flex items-center gap-1"
-            >
-              <FileCode className="w-3.5 h-3.5" />
-              <span>Load 4 Sample Questions</span>
-            </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
             <div>
               <label className="block text-slate-300 font-semibold mb-1">Default Subject</label>
               <input
@@ -664,6 +876,22 @@ Explanation: The 101st Constitutional Amendment Act introduced GST in India with
                 value={pasteTopic}
                 onChange={e => setPasteTopic(e.target.value)}
                 className="w-full px-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white focus:outline-none focus:border-sky-400"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-300 font-semibold mb-1">
+                Default Marks / Q (Default 1) *
+              </label>
+              <input
+                type="number"
+                step="any"
+                required
+                value={pasteDefaultMarks}
+                onChange={e => {
+                  setPasteDefaultMarks(e.target.value);
+                  setPasteError(null);
+                }}
+                className="w-full px-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold focus:outline-none focus:border-sky-400"
               />
             </div>
           </div>
@@ -685,6 +913,18 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
               className="w-full px-4 py-3 bg-slate-900 border border-white/10 rounded-2xl text-white font-mono text-xs placeholder-slate-500 focus:outline-none focus:border-sky-400 leading-relaxed"
             />
           </div>
+
+          {pasteError && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                {pasteError}
+              </span>
+              <button type="button" onClick={() => setPasteError(null)} className="text-rose-300 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-slate-400">
@@ -727,16 +967,28 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={handleSaveToQuestionBank}
-                disabled={validSelectedQuestions.length === 0}
+                disabled={isSavingToBank || isAddingToTest || validSelectedQuestions.length === 0}
                 className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs shadow transition flex items-center gap-1.5 cursor-pointer"
               >
-                <Database className="w-4 h-4" />
-                <span>Save {validSelectedQuestions.length} to Question Bank</span>
+                {isSavingToBank ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>Saving to Question Bank...</span>
+                  </>
+                ) : (
+                  <>
+                    <Database className="w-4 h-4" />
+                    <span>Save {validSelectedQuestions.length} to Question Bank</span>
+                  </>
+                )}
               </button>
 
               <button
-                onClick={() => setIsTestSelectModalOpen(true)}
-                disabled={validSelectedQuestions.length === 0}
+                onClick={() => {
+                  setAddToTestError(null);
+                  setIsTestSelectModalOpen(true);
+                }}
+                disabled={isSavingToBank || isAddingToTest || validSelectedQuestions.length === 0}
                 className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold text-xs shadow transition flex items-center gap-1.5 cursor-pointer"
               >
                 <Layers className="w-4 h-4" />
@@ -744,6 +996,23 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
               </button>
             </div>
           </div>
+
+          {bankSaveError && (
+            <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{bankSaveError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBankSaveError(null)}
+                className="text-rose-300 hover:text-white cursor-pointer"
+                aria-label="Dismiss save error"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           {/* Filter Chips & Selection Controls */}
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -830,7 +1099,7 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
         {/* Staged Question Cards List */}
         <div className="space-y-4">
           {filteredStaged.map((q, idx) => {
-            const hasError = q.validationFlags.missingAnswer || q.validationFlags.missingOption;
+            const hasError = hasReviewFlag(q);
             const isEditing = editingQuestionId === q.id;
 
             return (
@@ -863,7 +1132,7 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
                     <span className="text-xs text-slate-400">{q.topic}</span>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {/* Error / Warning Flags */}
                     {q.validationFlags.missingAnswer && (
                       <span className="text-[10px] font-bold text-amber-300 bg-amber-500/20 px-2 py-0.5 rounded border border-amber-500/30 flex items-center gap-1">
@@ -872,10 +1141,35 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
                       </span>
                     )}
 
+                    {q.validationFlags.uncertainAnswer && !q.validationFlags.missingAnswer && (
+                      <span className="text-[10px] font-bold text-orange-300 bg-orange-500/20 px-2 py-0.5 rounded border border-orange-500/30 flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        <span>Uncertain Key (Verify)</span>
+                      </span>
+                    )}
+
                     {q.validationFlags.missingOption && (
                       <span className="text-[10px] font-bold text-rose-300 bg-rose-500/20 px-2 py-0.5 rounded border border-rose-500/30 flex items-center gap-1">
                         <AlertTriangle className="w-3 h-3" />
                         <span>Incomplete Options</span>
+                      </span>
+                    )}
+
+                    {q.validationFlags.duplicate && (
+                      <span className="text-[10px] font-bold text-purple-300 bg-purple-500/20 px-2 py-0.5 rounded border border-purple-500/30 flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        <span>Duplicate Statement</span>
+                      </span>
+                    )}
+
+                    {q.validationFlags.invalidMarks ? (
+                      <span className="text-[10px] font-bold text-rose-300 bg-rose-500/20 px-2 py-0.5 rounded border border-rose-500/30 flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        <span>Invalid Marks (&gt; 0 required)</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-mono font-bold text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded border border-emerald-500/30">
+                        {formatMarksBadge(q.marks)}
                       </span>
                     )}
 
@@ -920,17 +1214,46 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
                       />
                     </div>
 
-                    <div>
-                      <label className="block text-[11px] text-slate-400 font-semibold mb-1">
-                        Question Statement (Hindi - Optional)
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={q.statementHindi || ''}
-                        onChange={e => updateStagedField(q.id, 'statementHindi', e.target.value)}
-                        placeholder="हिंदी अनुवाद..."
-                        className="w-full px-3 py-2 bg-slate-900 border border-white/15 rounded-xl text-xs text-white"
-                      />
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] text-slate-400 font-semibold mb-1">
+                          Question Statement (Hindi - Optional)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={q.statementHindi || ''}
+                          onChange={e => updateStagedField(q.id, 'statementHindi', e.target.value)}
+                          placeholder="हिंदी अनुवाद..."
+                          className="w-full px-3 py-2 bg-slate-900 border border-white/15 rounded-xl text-xs text-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-slate-400 font-semibold mb-1">
+                          Marks (&gt; 0) *
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          value={marksDrafts[q.id] ?? String(q.marks)}
+                          onChange={e => {
+                            const raw = e.target.value;
+                            setMarksDrafts(prev => ({ ...prev, [q.id]: raw }));
+                            const parsedNum = raw.trim() === '' ? NaN : Number(raw);
+                            updateStagedField(q.id, 'marks', parsedNum);
+                          }}
+                          className={`w-full px-3 py-2 bg-slate-900 border rounded-xl text-xs font-mono font-bold ${
+                            q.validationFlags.invalidMarks
+                              ? 'border-rose-500 text-rose-300'
+                              : 'border-white/15 text-emerald-300'
+                          }`}
+                        />
+                        {q.validationFlags.invalidMarks && (
+                          <span className="text-[10px] text-rose-400 block mt-1">
+                            Enter positive number &gt; 0
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ) : (
@@ -1036,7 +1359,7 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
       {/* ========================================================= */}
       {isTestSelectModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-          <div className="glass-panel p-6 sm:p-8 rounded-3xl border border-white/20 max-w-lg w-full space-y-6 shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="glass-panel p-6 sm:p-8 rounded-3xl border border-white/20 max-w-lg w-full space-y-5 shadow-2xl animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex items-center gap-2">
                 <Layers className="w-5 h-5 text-[#FF8C32]" />
@@ -1045,63 +1368,102 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
                 </h3>
               </div>
               <button
-                onClick={() => setIsTestSelectModalOpen(false)}
-                className="text-slate-400 hover:text-white"
+                onClick={() => !isAddingToTest && setIsTestSelectModalOpen(false)}
+                disabled={isAddingToTest}
+                className="text-slate-400 hover:text-white disabled:opacity-40 cursor-pointer"
+                aria-label="Close test selection modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              Select one of your existing assessments to append these <strong className="text-emerald-400">{validSelectedQuestions.length} approved questions</strong> to. Total questions and maximum marks will be automatically recalibrated.
+              Select one of <strong className="text-white">your own assessments</strong> to append these{' '}
+              <strong className="text-emerald-400">{validSelectedQuestions.length} selected valid questions</strong>.
+              Total questions, max marks, and duplicate checks are applied automatically. If you modify a{' '}
+              <strong className="text-amber-300">Published</strong> test, it will move to{' '}
+              <strong className="text-amber-300">Pending Approval</strong> for Admin verification.
             </p>
+
+            {addToTestError && (
+              <div className="p-3 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{addToTestError}</span>
+              </div>
+            )}
 
             <div className="space-y-2 max-h-60 overflow-y-auto custom-scrollbar">
               {myTargetTests.length === 0 ? (
                 <div className="p-5 text-center text-xs text-slate-400 bg-white/5 rounded-2xl border border-white/5 space-y-1">
-                  <p className="font-semibold text-slate-300">No unpublished tests available</p>
+                  <p className="font-semibold text-slate-300">No eligible tests found for your account</p>
                   <p className="text-[11px] text-slate-500">
-                    You do not have any pending or draft assessments. Create an assessment first using the Create Assessment Form, or save these questions directly to your Question Bank.
+                    You do not have any active tests created by you yet. Create an assessment first using the Create Assessment Form, or save these questions directly to your Question Bank.
                   </p>
                 </div>
               ) : (
                 myTargetTests.map(t => (
-                  <div
+                  <button
+                    type="button"
                     key={t.id}
-                    onClick={() => setSelectedTargetTestId(t.id)}
-                    className={`p-3.5 rounded-2xl border text-left cursor-pointer transition flex items-center justify-between ${
+                    onClick={() => {
+                      setAddToTestError(null);
+                      setSelectedTargetTestId(t.id);
+                    }}
+                    className={`w-full p-3.5 rounded-2xl border text-left cursor-pointer transition flex items-center justify-between gap-3 ${
                       selectedTargetTestId === t.id
                         ? 'border-[#FF8C32] bg-[#FF8C32]/15 text-white font-semibold'
                         : 'border-white/10 bg-white/5 hover:border-white/20 text-slate-200'
                     }`}
                   >
-                    <div>
-                      <div className="font-bold text-sm text-white">{t.title}</div>
-                      <div className="text-[11px] text-slate-400">
-                        {t.subject} • {t.questions.length} Questions ({t.status})
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm text-white truncate">{t.title}</div>
+                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span>{t.subject}</span>
+                        <span>•</span>
+                        <span>{t.questions.length} Questions</span>
+                        <span>•</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-semibold ${
+                            t.status === 'Published'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : 'bg-white/10 text-slate-300'
+                          }`}
+                        >
+                          {t.status === 'Published' ? 'Published (Will Re-Queue for Approval)' : t.status}
+                        </span>
                       </div>
                     </div>
                     {selectedTargetTestId === t.id && (
                       <Check className="w-5 h-5 text-[#FF8C32] shrink-0" />
                     )}
-                  </div>
+                  </button>
                 ))
               )}
             </div>
 
             <div className="flex items-center justify-end gap-3 pt-2 border-t border-white/10">
               <button
+                type="button"
                 onClick={() => setIsTestSelectModalOpen(false)}
-                className="px-4 py-2 rounded-xl border border-white/10 text-slate-300 text-xs font-semibold"
+                disabled={isAddingToTest}
+                className="px-4 py-2 rounded-xl border border-white/10 text-slate-300 text-xs font-semibold disabled:opacity-40 cursor-pointer"
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={handleAddApprovedToTest}
-                disabled={!selectedTargetTestId}
-                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] disabled:opacity-40 text-slate-950 font-bold text-xs shadow"
+                disabled={isAddingToTest || !selectedTargetTestId || myTargetTests.length === 0}
+                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] disabled:opacity-40 text-slate-950 font-bold text-xs shadow flex items-center gap-1.5 cursor-pointer"
               >
-                Append Questions to Test
+                {isAddingToTest ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Appending to Firestore...</span>
+                  </>
+                ) : (
+                  <span>Append Questions to Test</span>
+                )}
               </button>
             </div>
           </div>
@@ -1118,13 +1480,18 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
               <CheckCircle2 className="w-8 h-8" />
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <h3 className="font-heading font-extrabold text-xl text-white">
                 {saveOutcomeNotice.title}
               </h3>
               <p className="text-xs text-slate-300">
-                Action executed successfully for destination: <strong className="text-emerald-400">{saveOutcomeNotice.targetName}</strong>
+                Target: <strong className="text-emerald-400">{saveOutcomeNotice.targetName}</strong>
               </p>
+              {saveOutcomeNotice.detailMessage && (
+                <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 leading-relaxed">
+                  {saveOutcomeNotice.detailMessage}
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-3 gap-2 text-center text-xs">
@@ -1137,14 +1504,14 @@ Explanation: New Delhi was inaugurated as capital in 1931.`}
                 <span className="font-mono text-xl font-extrabold text-white">{saveOutcomeNotice.duplicates}</span>
               </div>
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20">
-                <span className="text-[10px] uppercase font-bold text-rose-400 block">Failed</span>
+                <span className="text-[10px] uppercase font-bold text-rose-400 block">Failed / Invalid</span>
                 <span className="font-mono text-xl font-extrabold text-white">{saveOutcomeNotice.failed}</span>
               </div>
             </div>
 
             <button
               onClick={() => setSaveOutcomeNotice(null)}
-              className="w-full py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow"
+              className="w-full py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow cursor-pointer"
             >
               Done & Return to Workspace
             </button>

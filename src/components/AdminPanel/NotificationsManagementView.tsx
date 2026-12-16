@@ -19,7 +19,9 @@ export const NotificationsManagementView: React.FC = () => {
     notifications,
     addNotification,
     toggleNotificationStatus,
-    deleteNotification
+    deleteNotification,
+    dataLoading,
+    dataError
   } = useQuiz();
 
   const [title, setTitle] = useState('');
@@ -76,7 +78,7 @@ export const NotificationsManagementView: React.FC = () => {
               <input
                 type="text"
                 required
-                placeholder="e.g. Grand All-India Mock Test #02 Live Tomorrow at 10:00 AM"
+                placeholder="e.g. Weekly General Studies Assessment Schedule Update"
                 value={title}
                 onChange={e => setTitle(e.target.value)}
                 className="w-full px-3.5 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-[#FF8C32]"
@@ -162,7 +164,15 @@ export const NotificationsManagementView: React.FC = () => {
         </h3>
 
         <div className="space-y-3">
-          {notifications.length === 0 ? (
+          {dataLoading && notifications.length === 0 ? (
+            <div className="glass-panel p-8 rounded-2xl border border-white/10 text-center text-xs text-slate-400">
+              Loading announcements…
+            </div>
+          ) : dataError && notifications.length === 0 ? (
+            <div className="glass-panel p-8 rounded-2xl border border-rose-500/30 bg-rose-950/10 text-center text-xs text-rose-200">
+              {dataError}
+            </div>
+          ) : notifications.length === 0 ? (
             <div className="glass-panel p-8 rounded-2xl border border-white/10 text-center space-y-2">
               <p className="text-sm font-semibold text-slate-300">No active announcements</p>
               <p className="text-xs text-slate-500">

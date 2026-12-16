@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Search,
   Flame,
@@ -23,19 +23,37 @@ export const Navbar: React.FC = () => {
     setIsSearchOpen,
     firebaseUser,
     logout,
-    openAuthModal
+    openAuthModal,
+    setSelectedTestCategory,
+    demoModeAvailable,
+    isDemoMode,
+    setIsDemoMode
   } = useQuiz();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   const navLinks = [
     { id: 'home', label: 'Home' },
     { id: 'student-new-tests', label: 'New Tests' },
     { id: 'student-practice', label: 'Practice' },
-    { id: 'student-leaderboard', label: 'Leaderboard' }
+    { id: 'student-leaderboard', label: 'Leaderboard' },
+    { id: 'about', label: 'About Us' },
+    { id: 'contact', label: 'Contact Us' }
   ];
 
   const handleNav = (id: string) => {
+    if (id === 'student-new-tests') {
+      setSelectedTestCategory('All');
+    }
     setActiveSection(id);
     setMobileMenuOpen(false);
   };
@@ -68,9 +86,11 @@ export const Navbar: React.FC = () => {
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 w-full">
         <div className="flex items-center justify-between h-14 sm:h-16 gap-2 sm:gap-4">
           {/* Logo & Brand */}
-          <div
+          <button
+            type="button"
             onClick={() => handleNav('home')}
-            className="flex items-center gap-2 sm:gap-3 cursor-pointer group shrink-0 min-w-0"
+            className="flex items-center gap-2 sm:gap-3 cursor-pointer group shrink-0 min-w-0 text-left rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+            aria-label="Sanskar-X NarutoQuiz Home"
           >
             <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-[#EA580C] via-[#FF8C32] to-amber-300 p-0.5 shadow-lg shadow-orange-500/20 group-hover:scale-105 transition shrink-0">
               <div className="w-full h-full bg-[#0B0F19] rounded-[10px] flex items-center justify-center">
@@ -90,17 +110,17 @@ export const Navbar: React.FC = () => {
                 PREPARE SMARTER • PERFORM BETTER
               </p>
             </div>
-          </div>
+          </button>
 
           {/* Desktop Nav Links */}
-          <nav className="hidden lg:flex items-center gap-1 shrink-0">
+          <nav className="hidden lg:flex items-center gap-0.5 xl:gap-1 shrink-0">
             {navLinks.map(item => {
               const active = activeSection === item.id;
               return (
                 <button
                   key={item.id}
                   onClick={() => handleNav(item.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  className={`px-2.5 xl:px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
                     active
                       ? 'bg-[#FF8C32] text-slate-950 shadow-sm'
                       : 'text-slate-300 hover:text-white hover:bg-white/5'
@@ -112,8 +132,24 @@ export const Navbar: React.FC = () => {
             })}
           </nav>
 
-          {/* Action Zone: Search, Role-Gated Panel Switcher, & Auth */}
+          {/* Action Zone: Demo Toggle (Preview Only), Search, Role-Gated Panel Switcher, & Auth */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {demoModeAvailable && (
+              <button
+                type="button"
+                onClick={() => setIsDemoMode(prev => !prev)}
+                aria-pressed={isDemoMode}
+                title="Local Dev Demo Mode — scores are not official and are not saved"
+                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer shrink-0 ${
+                  isDemoMode
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-400/50 hover:bg-amber-500/30'
+                    : 'bg-slate-800/80 text-slate-300 border-white/10 hover:text-white'
+                }`}
+              >
+                <span>{isDemoMode ? 'LOCAL DEMO: ON' : 'LOCAL DEMO: OFF'}</span>
+              </button>
+            )}
+
             {/* Search Trigger */}
             <button
               onClick={() => setIsSearchOpen(true)}
@@ -341,6 +377,21 @@ export const Navbar: React.FC = () => {
 
             {/* Main Navigation Links */}
             <div className="p-4 space-y-4 flex-1">
+              {demoModeAvailable && (
+                <button
+                  type="button"
+                  onClick={() => setIsDemoMode(prev => !prev)}
+                  aria-pressed={isDemoMode}
+                  className={`w-full p-2.5 rounded-xl text-left text-xs font-bold border flex items-center justify-between transition cursor-pointer ${
+                    isDemoMode
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-400/40'
+                      : 'bg-white/5 text-slate-300 border-white/10'
+                  }`}
+                >
+                  <span>Local Dev Demo Mode</span>
+                  <span>{isDemoMode ? 'ON' : 'OFF'}</span>
+                </button>
+              )}
               <div>
                 <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block mb-2">
                   Primary Pages
@@ -363,6 +414,17 @@ export const Navbar: React.FC = () => {
                       </button>
                     );
                   })}
+                  <button
+                    onClick={() => handleNav('privacy-policy')}
+                    className={`w-full p-2.5 rounded-xl text-left text-xs font-semibold flex items-center justify-between transition cursor-pointer ${
+                      activeSection === 'privacy-policy'
+                        ? 'bg-[#FF8C32] text-slate-950 font-bold shadow'
+                        : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    <span>Privacy Policy</span>
+                    {activeSection === 'privacy-policy' && <span className="w-1.5 h-1.5 rounded-full bg-slate-950" />}
+                  </button>
                 </div>
               </div>
 

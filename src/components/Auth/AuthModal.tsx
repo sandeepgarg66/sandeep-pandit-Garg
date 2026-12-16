@@ -25,6 +25,8 @@ import {
   db
 } from '../../lib/firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { stripUndefinedDeep } from '../../lib/questionPersistence';
+import { isVerifiedRootOwner } from '../../lib/roleManagementRules';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -72,6 +74,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   }, [isOpen, initialMode]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isLoading) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isLoading, onClose]);
+
   if (!isOpen) return null;
 
   const resetMessages = () => {
@@ -118,7 +131,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const user = await loginWithEmailPassword(trimmedEmail, password);
 
-      if (user.email === 'sandeepgarg6375494692@gmail.com') {
+      if (isVerifiedRootOwner(user)) {
         routeAfterVerifiedAuth('admin');
         onClose();
         return;
@@ -158,7 +171,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const user = await signInWithGoogle();
       if (!user) return;
 
-      if (user.email === 'sandeepgarg6375494692@gmail.com') {
+      if (isVerifiedRootOwner(user)) {
         routeAfterVerifiedAuth('admin');
         onClose();
         return;
@@ -249,24 +262,27 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       // Save verified user record in Firestore `users` collection.
       // IMPORTANT: Selecting Teacher NEVER grants the 'teacher' role automatically.
       // Only 'student' role is granted until Admin reviews and approves the request.
-      await setDoc(doc(db, 'users', user.uid), {
-        uid: user.uid,
-        id: user.uid,
-        name: trimmedName,
-        displayName: trimmedName,
-        email: trimmedEmail,
-        role: 'student',
-        requestedRole: isTeacherRequest ? 'teacher' : 'student',
-        photoURL: user.photoURL || '',
-        accountStatus: 'Active',
-        teacherApprovalStatus: isTeacherRequest ? 'Pending' : 'None',
-        qualification: isTeacherRequest ? (qualification.trim() || 'Academic Faculty') : undefined,
-        specialization: isTeacherRequest ? (specialization.trim() || 'Indian Polity & Governance') : undefined,
-        appliedAt: isTeacherRequest ? nowIso : undefined,
-        lastLoginAt: nowIso,
-        createdAt: nowIso,
-        updatedAt: nowIso
-      });
+      await setDoc(
+        doc(db, 'users', user.uid),
+        stripUndefinedDeep({
+          uid: user.uid,
+          id: user.uid,
+          name: trimmedName,
+          displayName: trimmedName,
+          email: trimmedEmail,
+          role: 'student',
+          requestedRole: isTeacherRequest ? 'teacher' : 'student',
+          photoURL: user.photoURL || '',
+          accountStatus: 'Active',
+          teacherApprovalStatus: isTeacherRequest ? 'Pending' : 'None',
+          qualification: isTeacherRequest ? (qualification.trim() || 'Academic Faculty') : undefined,
+          specialization: isTeacherRequest ? (specialization.trim() || 'Indian Polity & Governance') : undefined,
+          appliedAt: isTeacherRequest ? nowIso : undefined,
+          lastLoginAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        })
+      );
 
       // Initialize studentProfiles so Student Panel works immediately
       await setDoc(doc(db, 'studentProfiles', user.uid), {
@@ -320,6 +336,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isLoading) {
+          onClose();
+        }
+      }}
     >
       <div className="glass-panel p-4 sm:p-8 rounded-2xl sm:rounded-3xl border border-white/20 max-w-lg w-full space-y-5 relative overflow-hidden max-h-[92vh] overflow-y-auto custom-scrollbar shadow-2xl">
         {/* Glow */}
@@ -422,12 +443,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <form onSubmit={handleLoginSubmit} className="space-y-3.5 text-xs">
               <div>
-                <label className="block text-slate-300 font-semibold mb-1">
+                <label htmlFor="auth-login-email" className="block text-slate-300 font-semibold mb-1">
                   Email Address
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="auth-login-email"
                     type="email"
                     required
                     placeholder="aspirant@leafvillage.edu"
@@ -440,7 +462,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-slate-300 font-semibold">
+                  <label htmlFor="auth-login-password" className="block text-slate-300 font-semibold">
                     Password
                   </label>
                   <button
@@ -454,6 +476,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div className="relative">
                   <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="auth-login-password"
                     type={showPassword ? 'text' : 'password'}
                     required
                     placeholder="••••••••"
@@ -521,12 +544,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <form onSubmit={handleForgotPassword} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-300 font-semibold mb-1">
+                <label htmlFor="auth-reset-email" className="block text-slate-300 font-semibold mb-1">
                   Registered Email Address
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="auth-reset-email"
                     type="email"
                     required
                     placeholder="you@example.com"
@@ -660,12 +684,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-slate-300 font-semibold mb-1">
+                <label htmlFor="auth-register-name" className="block text-slate-300 font-semibold mb-1">
                   Full Name *
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="auth-register-name"
                     type="text"
                     required
                     placeholder="e.g. Ramesh Kumar"
@@ -677,12 +702,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-slate-300 font-semibold mb-1">
+                <label htmlFor="auth-register-email" className="block text-slate-300 font-semibold mb-1">
                   Email Address *
                 </label>
                 <div className="relative">
                   <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="auth-register-email"
                     type="email"
                     required
                     placeholder="you@example.com"
@@ -695,12 +721,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-slate-300 font-semibold mb-1">
+                  <label htmlFor="auth-register-password" className="block text-slate-300 font-semibold mb-1">
                     Password *
                   </label>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
+                      id="auth-register-password"
                       type={showPassword ? 'text' : 'password'}
                       required
                       minLength={6}
@@ -721,12 +748,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-slate-300 font-semibold mb-1">
+                  <label htmlFor="auth-register-confirm-password" className="block text-slate-300 font-semibold mb-1">
                     Confirm Password *
                   </label>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
+                      id="auth-register-confirm-password"
                       type={showConfirmPassword ? 'text' : 'password'}
                       required
                       minLength={6}

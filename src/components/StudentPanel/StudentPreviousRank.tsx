@@ -1,25 +1,43 @@
 import React from 'react';
 import { History, Trophy, Award, Target, Calendar, CheckCircle2, ArrowUpRight } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 
 export const StudentPreviousRank: React.FC = () => {
-  const { completedAttempts, setActiveSection } = useQuiz();
+  const { completedAttempts, tests, setActiveSection, studentProfile } = useQuiz();
 
-  const realAttemptsList = completedAttempts.map((att) => ({
-    testName: att.testTitle,
-    rank: att.rank || 1,
-    totalParticipants: att.totalParticipants || 420,
-    obtainedMarks: att.obtainedMarks,
-    highestMarks: att.maxMarks,
-    accuracy: att.accuracy,
-    testDate: new Date(att.submittedAt).toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric'
-    }),
-    percentile: `${Math.min(99.9, Math.max(80, Math.round((1 - (att.rank || 1) / (att.totalParticipants || 420)) * 1000) / 10))}th Percentile`,
-    category: att.category
-  }));
+  const myAttempts = studentProfile.uid
+    ? completedAttempts.filter((a) => a.studentId === studentProfile.uid)
+    : completedAttempts;
+
+  const realAttemptsList = myAttempts.map((att) => {
+    const hasRank = typeof att.rank === 'number' && att.rank > 0;
+    const hasParticipants = typeof att.totalParticipants === 'number' && att.totalParticipants > 0;
+    const computedPercentile =
+      hasRank && hasParticipants
+        ? `${Math.min(99.9, Math.max(0, Math.round((1 - (att.rank! - 1) / att.totalParticipants!) * 1000) / 10))}th Percentile`
+        : 'Pending';
+
+    return {
+      testName: getStudentFacingTestTitle({
+        title: att.testTitle,
+        subject: att.subject,
+        topic: tests.find((t) => t.id === att.testId)?.topic
+      }),
+      rank: hasRank ? att.rank! : null,
+      totalParticipants: hasParticipants ? att.totalParticipants! : null,
+      obtainedMarks: att.obtainedMarks,
+      highestMarks: att.maxMarks,
+      accuracy: att.accuracy,
+      testDate: new Date(att.submittedAt).toLocaleDateString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric'
+      }),
+      percentile: computedPercentile,
+      category: att.category
+    };
+  });
 
   const allHistoricalRanks = realAttemptsList;
 
@@ -54,7 +72,7 @@ export const StudentPreviousRank: React.FC = () => {
             </p>
           </div>
           <button
-            onClick={() => setActiveSection('student-tests')}
+            onClick={() => setActiveSection('student-new-tests')}
             className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition cursor-pointer"
           >
             Explore Available Tests
@@ -88,7 +106,14 @@ export const StudentPreviousRank: React.FC = () => {
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase font-semibold block">Secured Rank</span>
                   <div className="font-mono text-base font-extrabold text-white">
-                    Rank <span className="text-[#FF8C32]">#{item.rank}</span> / {item.totalParticipants}
+                    {item.rank !== null ? (
+                      <>
+                        Rank <span className="text-[#FF8C32]">#{item.rank}</span>
+                        {item.totalParticipants !== null ? ` / ${item.totalParticipants}` : ''}
+                      </>
+                    ) : (
+                      <span className="text-slate-300">— (Pending)</span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -103,7 +128,7 @@ export const StudentPreviousRank: React.FC = () => {
                 </span>
               </div>
               <div className="p-3 rounded-xl bg-white/5 space-y-0.5">
-                <span className="text-[10px] text-slate-400 uppercase block font-semibold">Highest Marks (AIR 1)</span>
+                <span className="text-[10px] text-slate-400 uppercase block font-semibold">Maximum Marks</span>
                 <span className="font-mono font-bold text-emerald-400 text-sm">
                   {item.highestMarks} Marks
                 </span>

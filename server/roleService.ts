@@ -92,14 +92,27 @@ export async function resolveVerifiedEducator(
   }
 
   if (role === 'teacher') {
-    let teacherProfileStatus = callerRecord?.teacherApprovalStatus || 'Pending';
-    if (teacherProfileStatus !== 'Approved') {
-      const teacherProfile = await store.getTeacherProfile(callerToken.uid);
-      if (teacherProfile?.status) {
-        teacherProfileStatus = teacherProfile.status;
-      }
+    const teacherProfile = await store.getTeacherProfile(callerToken.uid);
+    const userApprovalStatus = callerRecord?.teacherApprovalStatus || null;
+    const profileStatus = teacherProfile?.status || null;
+
+    if (
+      userApprovalStatus === 'Rejected' ||
+      userApprovalStatus === 'Suspended' ||
+      profileStatus === 'Rejected' ||
+      profileStatus === 'Suspended'
+    ) {
+      throw new RoleServiceHttpError(
+        403,
+        'Forbidden: Your educator approval is suspended or declined. / आपकी शिक्षक स्वीकृति निलंबित या अस्वीकृत है।'
+      );
     }
-    if (teacherProfileStatus === 'Approved') {
+
+    const isApproved = teacherProfile
+      ? profileStatus === 'Approved' && (userApprovalStatus === null || userApprovalStatus === 'Approved')
+      : userApprovalStatus === 'Approved';
+
+    if (isApproved) {
       return {
         uid: callerToken.uid,
         email: callerToken.email,
@@ -118,6 +131,22 @@ export async function resolveVerifiedEducator(
 
 function buildAuditId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+}
+
+function readOptionalTrimmedString(value: unknown, fieldName: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw new RoleServiceHttpError(400, `Invalid field "${fieldName}": expected a string.`);
+  }
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function readRequiredTrimmedString(value: unknown, errorMessage: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new RoleServiceHttpError(400, errorMessage);
+  }
+  return value.trim();
 }
 
 export async function executeChangeRole(params: {
@@ -142,13 +171,10 @@ export async function executeChangeRole(params: {
   const { callerToken, store, body, ipAddress } = params;
   const caller = await resolveVerifiedCallerAdmin(callerToken, store);
 
-  const targetUid = (body.targetUid || '').trim();
-  const actionDef = body.actionId ? ROLE_ACTIONS[body.actionId] : undefined;
-  const requestedRole = (actionDef?.targetRole || body.newRole) as UserRole;
-
-  if (!targetUid) {
-    throw new RoleServiceHttpError(400, 'Target user UID is required.');
-  }
+  const targetUid = readRequiredTrimmedString(body?.targetUid, 'Target user UID is required.');
+  const cleanReason = readOptionalTrimmedString(body?.reason, 'reason');
+  const actionDef = typeof body?.actionId === 'string' ? ROLE_ACTIONS[body.actionId] : undefined;
+  const requestedRole = (actionDef?.targetRole || body?.newRole) as UserRole;
 
   const allUsers = await store.listAllUsers();
   const target = allUsers.find(u => u.uid === targetUid);
@@ -259,7 +285,7 @@ export async function executeChangeRole(params: {
     newRole: requestedRole,
     actionPerformed: actionLabel,
     adminUid: caller.uid,
-    reason: body.reason?.trim() || undefined,
+    reason: cleanReason,
     category: 'role_management'
   };
 
@@ -312,9 +338,13 @@ export async function executeChangeStatus(params: {
   const { callerToken, store, body, ipAddress } = params;
   const caller = await resolveVerifiedCallerAdmin(callerToken, store);
 
-  const targetUid = (body.targetUid || '').trim();
-  const newStatus = body.newStatus;
-  if (!targetUid || (newStatus !== 'Active' && newStatus !== 'Suspended')) {
+  const targetUid = readRequiredTrimmedString(
+    body?.targetUid,
+    'Target UID and valid status (Active or Suspended) are required.'
+  );
+  const cleanReason = readOptionalTrimmedString(body?.reason, 'reason');
+  const newStatus = body?.newStatus;
+  if (newStatus !== 'Active' && newStatus !== 'Suspended') {
     throw new RoleServiceHttpError(400, 'Target UID and valid status (Active or Suspended) are required.');
   }
 
@@ -356,7 +386,7 @@ export async function executeChangeStatus(params: {
     newRole: target.role,
     actionPerformed: newStatus === 'Suspended' ? 'Suspend User' : 'Reactivate User',
     adminUid: caller.uid,
-    reason: body.reason?.trim() || undefined,
+    reason: cleanReason,
     category: 'account_status'
   };
 
@@ -432,10 +462,11 @@ export async function executeReviewTeacherRequest(params: {
   const { callerToken, store, body, ipAddress } = params;
   const caller = await resolveVerifiedCallerAdmin(callerToken, store);
 
-  const targetUid = (body.targetUid || '').trim();
-  const decision = body.decision;
+  const targetUid = readRequiredTrimmedString(body?.targetUid, 'Target UID and decision are required.');
+  const cleanReason = readOptionalTrimmedString(body?.reason, 'reason');
+  const decision = body?.decision;
 
-  if (!targetUid || !decision) {
+  if (!decision) {
     throw new RoleServiceHttpError(400, 'Target UID and decision are required.');
   }
 
@@ -469,7 +500,7 @@ export async function executeReviewTeacherRequest(params: {
       bannerDisplay: false
     };
   } else if (decision === 'reject') {
-    if (!body.reason || !body.reason.trim()) {
+    if (!cleanReason) {
       throw new RoleServiceHttpError(400, 'Rejection reason is required when rejecting a Teacher Access Request.');
     }
     newRole = 'student';
@@ -479,7 +510,7 @@ export async function executeReviewTeacherRequest(params: {
     notif = {
       id: `notif-tch-rej-${Date.now()}`,
       title: `Teacher Request Update (${target.name})`,
-      message: `Teacher Access Request for ${target.email} was declined. Reason: ${body.reason.trim()}. Student Panel access remains active.`,
+      message: `Teacher Access Request for ${target.email} was declined. Reason: ${cleanReason}. Student Panel access remains active.`,
       targetAudience: 'All',
       type: 'warning',
       createdAt: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
@@ -489,8 +520,8 @@ export async function executeReviewTeacherRequest(params: {
   } else if (decision === 'assign_student') {
     newRole = 'student';
     teacherApprovalStatus = 'None';
-    teacherProfileStatus = 'Suspended';
-    actionPerformed = 'Assigned Student Instead of Teacher';
+    teacherProfileStatus = target.role === 'teacher' ? 'Suspended' : 'Rejected';
+    actionPerformed = target.role === 'teacher' ? 'Revoked Teacher Privileges' : 'Assigned Student Instead of Teacher';
   } else if (decision === 'assign_admin') {
     if (body.confirmAdminPrivilegeChange !== true) {
       throw new RoleServiceHttpError(400, 'Explicit confirmation is required to assign Admin role.');
@@ -538,7 +569,7 @@ export async function executeReviewTeacherRequest(params: {
         ? { approvedBy: caller.uid, approvedAt: nowIso }
         : {}),
       ...(decision === 'reject'
-        ? { rejectedBy: caller.uid, rejectedAt: nowIso, rejectionReason: body.reason?.trim() }
+        ? { rejectedBy: caller.uid, rejectedAt: nowIso, rejectionReason: cleanReason }
         : {})
     }
   };
@@ -554,7 +585,7 @@ export async function executeReviewTeacherRequest(params: {
       ? { approvedBy: caller.uid, approvedAt: nowIso }
       : {}),
     ...(decision === 'reject'
-      ? { rejectedBy: caller.uid, rejectedAt: nowIso, rejectionReason: body.reason?.trim() }
+      ? { rejectedBy: caller.uid, rejectedAt: nowIso, rejectionReason: cleanReason }
       : {})
   };
 
@@ -563,7 +594,7 @@ export async function executeReviewTeacherRequest(params: {
     timestamp: nowIso,
     actor: `${caller.name} (Admin)`,
     actorRole: 'Admin',
-    action: `${actionPerformed}${body.reason ? ` — ${body.reason.trim()}` : ''}`,
+    action: `${actionPerformed}${cleanReason ? ` — ${cleanReason}` : ''}`,
     target: `${target.email || target.name} (${targetUid})`,
     status: decision === 'reject' ? 'Warning' : 'Success',
     ipAddress: ipAddress || 'Server Gateway',
@@ -572,7 +603,7 @@ export async function executeReviewTeacherRequest(params: {
     newRole,
     actionPerformed,
     adminUid: caller.uid,
-    reason: body.reason?.trim() || undefined,
+    reason: cleanReason,
     category: 'teacher_approval'
   };
 
@@ -583,11 +614,19 @@ export async function executeReviewTeacherRequest(params: {
     auditLogCreate: auditLog
   });
 
-  const customClaimsSynced = await store.setCustomClaims(targetUid, {
-    role: newRole,
-    admin: newRole === 'admin',
-    accountStatus: target.accountStatus || 'Active'
-  });
+  const shouldRevokeTokens =
+    (target.role === 'admin' && newRole !== 'admin') ||
+    (target.role === 'teacher' && newRole === 'student');
+
+  const customClaimsSynced = await store.setCustomClaims(
+    targetUid,
+    {
+      role: newRole,
+      admin: newRole === 'admin',
+      accountStatus: target.accountStatus || 'Active'
+    },
+    shouldRevokeTokens
+  );
 
   return {
     success: true,
@@ -612,14 +651,12 @@ export async function executeDeleteUserAccount(params: {
   const { callerToken, store, body, ipAddress } = params;
   const caller = await resolveVerifiedCallerAdmin(callerToken, store);
 
-  if (body.confirmDelete !== true) {
+  if (body?.confirmDelete !== true) {
     throw new RoleServiceHttpError(400, 'Explicit destructive confirmation is required to delete a user account.');
   }
 
-  const targetUid = (body.targetUid || '').trim();
-  if (!targetUid) {
-    throw new RoleServiceHttpError(400, 'Target UID is required.');
-  }
+  const targetUid = readRequiredTrimmedString(body?.targetUid, 'Target UID is required.');
+  const cleanReason = readOptionalTrimmedString(body?.reason, 'reason');
 
   if (targetUid === caller.uid) {
     throw new RoleServiceHttpError(409, 'Safeguard Blocked: Administrators cannot delete their own account.');
@@ -659,7 +696,7 @@ export async function executeDeleteUserAccount(params: {
     newRole: 'deleted',
     actionPerformed: 'Delete User Account',
     adminUid: caller.uid,
-    reason: body.reason?.trim() || 'Explicit Admin account removal',
+    reason: cleanReason || 'Explicit Admin account removal',
     category: 'account_status'
   };
 

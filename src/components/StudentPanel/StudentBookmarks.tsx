@@ -118,10 +118,15 @@ export const StudentBookmarks: React.FC = () => {
               {(['A', 'B', 'C', 'D'] as const).map((key) => {
                 const optText = activeQuestion.options[key];
                 const isSelected = selectedAnswer === key;
-                const isCorrect = key === activeQuestion.correctAnswer;
+                const hasKey =
+                  activeQuestion.correctAnswer === 'A' ||
+                  activeQuestion.correctAnswer === 'B' ||
+                  activeQuestion.correctAnswer === 'C' ||
+                  activeQuestion.correctAnswer === 'D';
+                const isCorrect = hasKey && key === activeQuestion.correctAnswer;
 
                 let btnClass = 'border-white/10 bg-white/5 text-slate-200';
-                if (revealed) {
+                if (revealed && hasKey) {
                   if (isCorrect) btnClass = 'border-emerald-500 bg-emerald-500/10 text-emerald-200 font-bold';
                   else if (isSelected) btnClass = 'border-rose-500 bg-rose-500/10 text-rose-200';
                 } else if (isSelected) {
@@ -137,27 +142,40 @@ export const StudentBookmarks: React.FC = () => {
                     className={`w-full p-3 rounded-xl border text-left text-xs sm:text-sm flex items-center justify-between transition cursor-pointer ${btnClass}`}
                   >
                     <span><strong>{key}.</strong> {optText}</span>
-                    {revealed && isCorrect && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
-                    {revealed && isSelected && !isCorrect && <XCircle className="w-4 h-4 text-rose-400" />}
+                    {revealed && hasKey && isCorrect && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                    {revealed && hasKey && isSelected && !isCorrect && <XCircle className="w-4 h-4 text-rose-400" />}
                   </button>
                 );
               })}
             </div>
 
-            <div className="flex items-center justify-between pt-2">
-              <button
-                onClick={() => setRevealed(true)}
-                disabled={!selectedAnswer}
-                className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition cursor-pointer"
-              >
-                Reveal Answer
-              </button>
-            </div>
+            {activeQuestion.correctAnswer === 'A' ||
+            activeQuestion.correctAnswer === 'B' ||
+            activeQuestion.correctAnswer === 'C' ||
+            activeQuestion.correctAnswer === 'D' ? (
+              <>
+                <div className="flex items-center justify-between pt-2">
+                  <button
+                    onClick={() => setRevealed(true)}
+                    disabled={!selectedAnswer}
+                    className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition cursor-pointer"
+                  >
+                    Reveal Answer
+                  </button>
+                </div>
 
-            {revealed && (
-              <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 text-xs space-y-1">
-                <span className="text-emerald-400 font-bold block">Correct Explanation:</span>
-                <p className="text-slate-300 leading-relaxed">{activeQuestion.explanation}</p>
+                {revealed && (
+                  <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 text-xs space-y-1">
+                    <span className="text-emerald-400 font-bold block">Correct Explanation:</span>
+                    <p className="text-slate-300 leading-relaxed">
+                      {activeQuestion.explanation || 'Refer to your post-submission review for details.'}
+                    </p>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                Answer key and explanation are withheld while this official assessment is pending submission. Submit the test to unlock official review solutions.
               </div>
             )}
           </div>
