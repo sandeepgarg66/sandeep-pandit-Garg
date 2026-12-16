@@ -1,10 +1,6 @@
 import path from 'node:path';
 import mammoth from 'mammoth';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import type { RoleStoreAdapter, VerifiedCallerToken } from './firebaseAdmin.ts';
-
-(globalThis as { pdfjsWorker?: unknown }).pdfjsWorker ??= pdfjsWorker;
 import { RoleServiceHttpError, resolveVerifiedEducator } from './roleService.ts';
 import {
   parseBulkTextToQuestionsPure,
@@ -47,7 +43,35 @@ export interface ParseQuestionFileResult {
   warnings: string[];
 }
 
+// Cached PDF.js library & worker initialization promise with retry support
+let pdfjsLibModuleCache: Promise<typeof import('pdfjs-dist/legacy/build/pdf.mjs')> | null = null;
+
+async function getPdfjsLib() {
+  if (!pdfjsLibModuleCache) {
+    pdfjsLibModuleCache = (async () => {
+      const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const pdfjsWorker = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
+      (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker ??= pdfjsWorker;
+      return pdfjsLib;
+    })().catch(err => {
+      pdfjsLibModuleCache = null;
+      throw err;
+    });
+  }
+  return pdfjsLibModuleCache;
+}
+
 async function extractTextFromPdfBuffer(buffer: Buffer): Promise<{ text: string; numPages: number }> {
+  let pdfjsLib: typeof import('pdfjs-dist/legacy/build/pdf.mjs');
+  try {
+    pdfjsLib = await getPdfjsLib();
+  } catch {
+    throw new RoleServiceHttpError(
+      503,
+      'PDF document import library is currently unavailable. / PDF आयात सेवा वर्तमान में अनुपलब्ध है।'
+    );
+  }
+
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: true,
@@ -431,7 +455,6 @@ export async function executeParseQuestionFile(params: {
   }
 
   const pureBase64 = contentBase64.includes(',') ? contentBase64.split(',').pop() || '' : contentBase64;
-  // Base64 expands bytes by ~4/3; 11.5M chars safely caps 8 MB binary payloads before decoding
   if (pureBase64.length > 11_500_000) {
     throw new RoleServiceHttpError(
       413,
