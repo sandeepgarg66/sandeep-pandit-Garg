@@ -2,6 +2,7 @@ import React from 'react';
 import { ShieldAlert, Lock, Home, LayoutDashboard, LogIn, ArrowLeft } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { UserRole } from '../../types/quiz';
+import { resolvePublicPath } from '../../lib/routing';
 
 interface AccessDeniedPageProps {
   requiredRole: UserRole;
@@ -12,6 +13,8 @@ export const AccessDeniedPage: React.FC<AccessDeniedPageProps> = ({
   requiredRole,
   attemptedSection
 }) => {
+  const publicPath = resolvePublicPath(attemptedSection);
+
   const {
     firebaseUser,
     verifiedRole,
@@ -75,9 +78,9 @@ export const AccessDeniedPage: React.FC<AccessDeniedPageProps> = ({
           </p>
         </div>
 
-        {attemptedSection && (
+        {publicPath && (
           <div className="p-3 rounded-xl bg-slate-900/80 border border-white/10 text-[11px] text-slate-400 font-mono">
-            Blocked Route: <span className="text-rose-300">{attemptedSection}</span>
+            Blocked Route: <span className="text-rose-300">{publicPath}</span>
           </div>
         )}
 

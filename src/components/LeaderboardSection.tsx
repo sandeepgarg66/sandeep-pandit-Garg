@@ -6,6 +6,7 @@ import {
   PUBLIC_LEADERBOARD_UNAVAILABLE_MESSAGE,
   sanitizeStudentFacingError
 } from '../lib/studentMetrics';
+import { SafeAvatar } from './Common/SafeAvatar';
 
 export const LeaderboardSection: React.FC = () => {
   const {
@@ -181,11 +182,12 @@ export const LeaderboardSection: React.FC = () => {
                       </div>
                     )}
 
-                    <div className="relative mb-3">
-                      <img
+                    <div className="relative mb-3 flex justify-center">
+                      <SafeAvatar
                         src={student.avatar}
                         alt={student.name}
                         className="w-16 h-16 rounded-full object-cover border-2 border-white/20"
+                        fallbackClassName="w-16 h-16 rounded-full bg-[#FF8C32]/20 border-2 border-white/20 text-[#FF8C32] text-xl font-extrabold flex items-center justify-center select-none"
                       />
                       <span
                         className={`absolute -bottom-2 left-1/2 -translate-x-1/2 w-6 h-6 rounded-full border text-xs font-mono font-bold flex items-center justify-center ${getRankBadgeStyle(
@@ -257,10 +259,11 @@ export const LeaderboardSection: React.FC = () => {
                       </td>
                       <td className="px-5 py-3">
                         <div className="flex items-center gap-3">
-                          <img
+                          <SafeAvatar
                             src={entry.avatar}
                             alt={entry.name}
                             className="w-8 h-8 rounded-full object-cover border border-white/10"
+                            fallbackClassName="w-8 h-8 rounded-full bg-[#FF8C32]/20 border border-white/10 text-[#FF8C32] text-xs font-bold flex items-center justify-center select-none shrink-0"
                           />
                           <div>
                             <span className="font-bold text-white block">

@@ -23,6 +23,7 @@ import {
   X
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { SafeAvatar } from '../Common/SafeAvatar';
 import { UserAccount, UserRole } from '../../types/quiz';
 import {
   DirectoryRoleFilter,
@@ -560,17 +561,12 @@ export const UserDirectoryView: React.FC<UserDirectoryViewProps> = ({
                       <tr key={user.uid} className="hover:bg-white/5 transition">
                         <td className="px-4 py-3.5">
                           <div className="flex items-center gap-3">
-                            {user.photoURL ? (
-                              <img
-                                src={user.photoURL}
-                                alt={user.name}
-                                className="w-9 h-9 rounded-xl object-cover border border-white/10 shrink-0"
-                              />
-                            ) : (
-                              <div className="w-9 h-9 rounded-xl bg-[#FF8C32]/15 border border-[#FF8C32]/30 text-[#FF8C32] font-bold flex items-center justify-center shrink-0">
-                                {(user.name || user.email || 'U').charAt(0).toUpperCase()}
-                              </div>
-                            )}
+                            <SafeAvatar
+                              src={user.photoURL}
+                              alt={user.name || user.email || 'User'}
+                              className="w-9 h-9 rounded-xl object-cover border border-white/10 shrink-0"
+                              fallbackClassName="w-9 h-9 rounded-xl bg-[#FF8C32]/15 border border-[#FF8C32]/30 text-[#FF8C32] font-bold flex items-center justify-center shrink-0 select-none"
+                            />
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
                                 <span className="font-bold text-white truncate max-w-[180px]">

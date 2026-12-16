@@ -72,14 +72,14 @@ export const TestResultScreen: React.FC = () => {
             >
               {isDemo ? 'DEMO Practice Result' : 'Official Assessment Result'}
             </span>
-            <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white mt-2 truncate">
+            <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white mt-2 break-words whitespace-normal leading-snug">
               {getStudentFacingTestTitle({
                 title: result.testTitle,
                 subject: result.subject || test.subject,
                 topic: test.topic
               })}
             </h2>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-slate-400 break-words whitespace-normal">
               Candidate: <strong className="text-slate-200">{result.studentName}</strong> • Category: <strong className="text-[#FF8C32]">{result.category}</strong>
             </p>
           </div>
@@ -238,12 +238,12 @@ export const TestResultScreen: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="space-y-1">
-                    <h4 className="font-semibold text-sm text-white leading-relaxed">
+                  <div className="space-y-1 min-w-0">
+                    <h4 className="font-semibold text-sm text-white leading-relaxed break-words whitespace-normal">
                       {q.statement}
                     </h4>
                     {q.statementHindi && (
-                      <p className="text-xs text-slate-400 italic">
+                      <p className="text-xs text-slate-400 italic leading-relaxed break-words whitespace-normal">
                         {q.statementHindi}
                       </p>
                     )}
@@ -266,16 +266,16 @@ export const TestResultScreen: React.FC = () => {
                       return (
                         <div
                           key={key}
-                          className={`p-3 rounded-xl border flex items-center justify-between ${rowClass}`}
+                          className={`p-3 rounded-xl border flex items-start sm:items-center justify-between gap-2.5 ${rowClass}`}
                         >
-                          <div className="flex items-center gap-2">
-                            <span className="w-5 h-5 rounded-full border border-current flex items-center justify-center font-mono font-bold text-[10px]">
+                          <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
+                            <span className="w-5 h-5 rounded-full border border-current flex items-center justify-center font-mono font-bold text-[10px] shrink-0 mt-0.5 sm:mt-0">
                               {key}
                             </span>
-                            <span>{optText}</span>
+                            <span className="break-words whitespace-normal text-xs sm:text-sm leading-relaxed">{optText}</span>
                           </div>
-                          {isRightKey && <span className="text-[10px] text-emerald-400 font-bold">✓ Correct Key</span>}
-                          {isCandidatePick && !isRightKey && <span className="text-[10px] text-rose-400 font-bold">✗ Your Choice</span>}
+                          {isRightKey && <span className="text-[10px] text-emerald-400 font-bold shrink-0 self-start sm:self-center">✓ Correct Key</span>}
+                          {isCandidatePick && !isRightKey && <span className="text-[10px] text-rose-400 font-bold shrink-0 self-start sm:self-center">✗ Your Choice</span>}
                         </div>
                       );
                     })}
@@ -283,9 +283,9 @@ export const TestResultScreen: React.FC = () => {
 
                   {/* Option E indication if selected */}
                   {isOptionE && (
-                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center gap-2">
-                      <span className="font-bold">Option E selected:</span>
-                      <span>Marked as "Unattempted / No Response" — No negative deduction applied.</span>
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start sm:items-center gap-2">
+                      <span className="font-bold shrink-0">Option E selected:</span>
+                      <span className="break-words">Marked as "Unattempted / No Response" — No negative deduction applied.</span>
                     </div>
                   )}
 
@@ -294,7 +294,7 @@ export const TestResultScreen: React.FC = () => {
                     <span className="font-bold uppercase tracking-wider text-[#FF8C32] text-[10px] block">
                       Authoritative Explanation:
                     </span>
-                    <p className="text-slate-300 leading-relaxed">
+                    <p className="text-slate-300 leading-relaxed break-words whitespace-normal">
                       {explanationText || 'Explanation unavailable.'}
                     </p>
                   </div>

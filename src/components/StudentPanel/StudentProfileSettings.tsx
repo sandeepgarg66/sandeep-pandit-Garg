@@ -11,6 +11,7 @@ import { useQuiz } from '../../context/QuizContext';
 import { auth, db } from '../../lib/firebase';
 import { hasPasswordProviderLinked, isEmailPasswordAuthEnabled } from '../../lib/authConfig';
 import { stripUndefinedDeep } from '../../lib/questionPersistence';
+import { SafeAvatar } from '../Common/SafeAvatar';
 
 export const StudentProfileSettings: React.FC = () => {
   const { studentProfile, setStudentProfile, firebaseUser, showActionBanner } = useQuiz();
@@ -167,10 +168,11 @@ export const StudentProfileSettings: React.FC = () => {
           </h3>
 
           <div className="flex flex-wrap items-center gap-6">
-            <img
+            <SafeAvatar
               src={studentProfile.photoURL}
               alt={studentProfile.name}
-              className="w-20 h-20 rounded-2xl object-cover border-2 border-[#FF8C32] shadow-lg shadow-orange-500/10"
+              className="w-20 h-20 rounded-2xl object-cover border-2 border-[#FF8C32] shadow-lg shadow-orange-500/10 shrink-0"
+              fallbackClassName="w-20 h-20 rounded-2xl bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-extrabold text-2xl flex items-center justify-center shadow-lg shadow-orange-500/10 shrink-0 select-none"
             />
             <div className="space-y-1">
               <span className="text-xs uppercase font-bold text-[#FF8C32] bg-[#FF8C32]/10 px-2 py-0.5 rounded">

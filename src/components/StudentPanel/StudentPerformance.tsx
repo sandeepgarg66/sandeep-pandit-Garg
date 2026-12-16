@@ -241,7 +241,7 @@ export const StudentPerformance: React.FC = () => {
                     const matchedTopic = tests.find((t) => t.id === att.testId)?.topic;
                     return (
                       <tr key={att.id} className="hover:bg-white/5 transition">
-                        <td className="px-5 py-3.5 font-bold text-white">
+                        <td className="px-5 py-3.5 font-bold text-white max-w-xs break-words whitespace-normal">
                           {getStudentFacingTestTitle({
                             title: att.testTitle,
                             subject: att.subject,

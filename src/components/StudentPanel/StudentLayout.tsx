@@ -16,6 +16,7 @@ import {
   X
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { SafeAvatar } from '../Common/SafeAvatar';
 
 interface StudentLayoutProps {
   children: React.ReactNode;
@@ -67,7 +68,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
   return (
     <div className="w-full max-w-full overflow-x-hidden min-h-screen bg-[#0B0F19] text-slate-100 flex flex-col md:flex-row">
       {/* Mobile Top Sub-Header Bar (md:hidden) */}
-      <div className="md:hidden w-full bg-slate-900/90 border-b border-white/10 px-4 py-3 flex items-center justify-between sticky top-0 z-30 backdrop-blur-md">
+      <div className="md:hidden w-full bg-slate-900/90 border-b border-white/10 px-4 py-3 flex items-center justify-between sticky top-14 z-30 backdrop-blur-md">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-[#FF8C32]/15 text-[#FF8C32] flex items-center justify-center shrink-0">
             <CurrentIcon className="w-4 h-4" />
@@ -105,17 +106,12 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
             <div className="p-4 border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="relative shrink-0">
-                  {studentProfile.photoURL ? (
-                    <img
-                      src={studentProfile.photoURL}
-                      alt={studentProfile.name}
-                      className="w-10 h-10 rounded-full object-cover border-2 border-[#FF8C32]"
-                    />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-bold text-sm flex items-center justify-center">
-                      {(studentProfile.name || 'A').charAt(0).toUpperCase()}
-                    </div>
-                  )}
+                  <SafeAvatar
+                    src={studentProfile.photoURL}
+                    alt={studentProfile.name}
+                    className="w-10 h-10 rounded-full object-cover border-2 border-[#FF8C32]"
+                    fallbackClassName="w-10 h-10 rounded-full bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-bold text-sm flex items-center justify-center select-none"
+                  />
                   <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-[#0B0F19]" />
                 </div>
                 <div className="min-w-0">
@@ -212,17 +208,12 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
         {/* Student Mini Card Header */}
         <div className="p-5 border-b border-white/10 flex items-center gap-3">
           <div className="relative">
-            {studentProfile.photoURL ? (
-              <img
-                src={studentProfile.photoURL}
-                alt={studentProfile.name}
-                className="w-11 h-11 rounded-full object-cover border-2 border-[#FF8C32]"
-              />
-            ) : (
-              <div className="w-11 h-11 rounded-full bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-bold text-base flex items-center justify-center">
-                {(studentProfile.name || 'A').charAt(0).toUpperCase()}
-              </div>
-            )}
+            <SafeAvatar
+              src={studentProfile.photoURL}
+              alt={studentProfile.name}
+              className="w-11 h-11 rounded-full object-cover border-2 border-[#FF8C32]"
+              fallbackClassName="w-11 h-11 rounded-full bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-bold text-base flex items-center justify-center select-none"
+            />
             <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-emerald-500 border-2 border-[#0B0F19]" />
           </div>
           <div className="min-w-0">

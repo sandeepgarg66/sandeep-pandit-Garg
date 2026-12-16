@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { isEmailPasswordAuthEnabled } from '../lib/authConfig';
+import { SafeAvatar } from './Common/SafeAvatar';
 
 export const Navbar: React.FC = () => {
   const {
@@ -84,27 +85,27 @@ export const Navbar: React.FC = () => {
 
   return (
     <>
-    <header className="sticky top-0 z-40 bg-[#0B0F19]/90 backdrop-blur-md border-b border-white/10 text-slate-100">
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 w-full">
-        <div className="flex items-center justify-between h-14 sm:h-16 gap-2 sm:gap-4">
+    <header className="sticky top-0 z-40 bg-[#0B0F19]/90 backdrop-blur-md border-b border-white/10 text-slate-100 w-full max-w-full overflow-hidden">
+      <div className="max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 w-full">
+        <div className="flex items-center justify-between h-14 sm:h-16 gap-1.5 sm:gap-4">
           {/* Logo & Brand */}
           <button
             type="button"
             onClick={() => handleNav('home')}
-            className="flex items-center gap-2 sm:gap-3 cursor-pointer group shrink-0 min-w-0 text-left rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+            className="flex items-center gap-1.5 sm:gap-3 cursor-pointer group shrink min-w-0 text-left rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
             aria-label="Sanskar-X NarutoQuiz Home"
           >
             <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-[#EA580C] via-[#FF8C32] to-amber-300 p-0.5 shadow-lg shadow-orange-500/20 group-hover:scale-105 transition shrink-0">
-              <div className="w-full h-full bg-[#0B0F19] rounded-[10px] flex items-center justify-center">
+              <div className="w-full h-full bg-[#0B0F19] rounded-[8px] sm:rounded-[10px] flex items-center justify-center">
                 <Flame className="w-4 h-4 sm:w-5 sm:h-5 text-[#FF8C32] animate-pulse" />
               </div>
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5 sm:gap-2">
-                <span className="font-heading font-extrabold text-sm sm:text-lg tracking-tight text-white group-hover:text-[#FF8C32] transition">
+              <div className="flex items-center gap-1 sm:gap-2">
+                <span className="font-heading font-extrabold text-sm sm:text-lg tracking-tight text-white group-hover:text-[#FF8C32] transition truncate">
                   Sanskar-X
                 </span>
-                <span className="px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold bg-[#FF8C32]/20 text-[#FF8C32] border border-[#FF8C32]/30 uppercase shrink-0">
+                <span className="hidden min-[400px]:inline-flex px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold bg-[#FF8C32]/20 text-[#FF8C32] border border-[#FF8C32]/30 uppercase shrink-0">
                   NarutoQuiz
                 </span>
               </div>
@@ -240,7 +241,7 @@ export const Navbar: React.FC = () => {
 
             {/* Authentication Zone */}
             {firebaseUser ? (
-              <div className="flex items-center gap-1.5 sm:gap-2">
+              <div className="flex items-center gap-1 sm:gap-2 shrink-0">
                 <button
                   onClick={() => {
                     if (verifiedRole === 'admin') openAdminWorkspace();
@@ -249,17 +250,12 @@ export const Navbar: React.FC = () => {
                   className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-xl bg-slate-900 border border-[#FF8C32]/40 hover:border-[#FF8C32] transition group cursor-pointer"
                   title={firebaseUser.email || ''}
                 >
-                  {firebaseUser.photoURL ? (
-                    <img
-                      src={firebaseUser.photoURL}
-                      alt={userDisplayName}
-                      className="w-6 h-6 rounded-full border border-[#FF8C32] object-cover shrink-0"
-                    />
-                  ) : (
-                    <span className="w-6 h-6 rounded-full bg-[#FF8C32]/20 border border-[#FF8C32] text-[#FF8C32] text-xs font-extrabold flex items-center justify-center shrink-0">
-                      {userInitial}
-                    </span>
-                  )}
+                  <SafeAvatar
+                    src={firebaseUser.photoURL}
+                    alt={userDisplayName}
+                    className="w-6 h-6 rounded-full border border-[#FF8C32] object-cover shrink-0"
+                    fallbackClassName="w-6 h-6 rounded-full bg-[#FF8C32]/20 border border-[#FF8C32] text-[#FF8C32] text-xs font-extrabold flex items-center justify-center shrink-0 select-none"
+                  />
                   <span className="hidden sm:inline text-xs font-bold text-white group-hover:text-[#FF8C32] truncate max-w-[90px]">
                     {userDisplayName.split(' ')[0]}
                   </span>
@@ -274,10 +270,10 @@ export const Navbar: React.FC = () => {
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                 <button
                   onClick={() => openAuthModal('login')}
-                  className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-bold bg-[#FF8C32] text-slate-950 hover:bg-orange-400 shadow-md shadow-orange-500/20 transition cursor-pointer flex items-center gap-1.5 shrink-0"
+                  className="px-2.5 sm:px-4 py-1.5 rounded-lg text-xs font-bold bg-[#FF8C32] text-slate-950 hover:bg-orange-400 shadow-md shadow-orange-500/20 transition cursor-pointer flex items-center gap-1 shrink-0"
                 >
                   <LogIn className="w-3.5 h-3.5" />
                   <span>Login</span>
@@ -288,7 +284,7 @@ export const Navbar: React.FC = () => {
             {/* Mobile Menu Toggle Button */}
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="lg:hidden p-2 text-slate-300 hover:text-white rounded-lg min-h-[40px] min-w-[40px] flex items-center justify-center hover:bg-white/5 transition cursor-pointer"
+              className="lg:hidden p-1.5 sm:p-2 text-slate-300 hover:text-white rounded-lg min-h-[38px] min-w-[38px] flex items-center justify-center hover:bg-white/5 transition cursor-pointer shrink-0"
               aria-label="Toggle menu"
             >
               {mobileMenuOpen ? <X className="w-5 h-5 text-[#FF8C32]" /> : <Menu className="w-5 h-5" />}
@@ -306,7 +302,7 @@ export const Navbar: React.FC = () => {
             onClick={() => setMobileMenuOpen(false)}
           />
 
-          <div className="fixed inset-y-0 right-0 w-full max-w-xs sm:max-w-sm bg-[#0B0F19] border-l border-white/10 shadow-2xl flex flex-col justify-between overflow-y-auto">
+          <div className="fixed inset-y-0 right-0 w-[min(20rem,88vw)] max-w-full bg-[#0B0F19] border-l border-white/10 shadow-2xl flex flex-col justify-between overflow-y-auto">
             {/* Drawer Header */}
             <div className="p-4 border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -335,17 +331,12 @@ export const Navbar: React.FC = () => {
               {firebaseUser ? (
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    {firebaseUser.photoURL ? (
-                      <img
-                        src={firebaseUser.photoURL}
-                        alt={userDisplayName}
-                        className="w-10 h-10 rounded-xl border border-[#FF8C32] object-cover shrink-0"
-                      />
-                    ) : (
-                      <span className="w-10 h-10 rounded-xl bg-[#FF8C32]/20 border border-[#FF8C32] text-[#FF8C32] text-sm font-extrabold flex items-center justify-center shrink-0">
-                        {userInitial}
-                      </span>
-                    )}
+                    <SafeAvatar
+                      src={firebaseUser.photoURL}
+                      alt={userDisplayName}
+                      className="w-10 h-10 rounded-xl border border-[#FF8C32] object-cover shrink-0"
+                      fallbackClassName="w-10 h-10 rounded-xl bg-[#FF8C32]/20 border border-[#FF8C32] text-[#FF8C32] text-sm font-extrabold flex items-center justify-center shrink-0 select-none"
+                    />
                     <div className="min-w-0">
                       <div className="font-bold text-white text-xs truncate">{userDisplayName}</div>
                       <div className="text-[10px] text-slate-400 font-mono truncate">{firebaseUser.email}</div>

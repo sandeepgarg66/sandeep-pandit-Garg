@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { isEligibleCandidatePublishedTest } from '../../lib/testEligibility';
+import { SafeAvatar } from '../Common/SafeAvatar';
 
 export const StudentDashboardHome: React.FC = () => {
   const {
@@ -83,13 +84,11 @@ export const StudentDashboardHome: React.FC = () => {
 
         <div className="flex flex-wrap items-center justify-between gap-6 relative">
           <div className="flex items-center gap-4">
-            <img
-              src={
-                studentProfile.photoURL ||
-                `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(studentProfile.name || 'Candidate')}`
-              }
-              alt={studentProfile.name}
-              className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#FF8C32] shadow-lg shadow-orange-500/20"
+            <SafeAvatar
+              src={studentProfile.photoURL}
+              alt={studentProfile.name || 'Candidate'}
+              className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#FF8C32] shadow-lg shadow-orange-500/20 shrink-0"
+              fallbackClassName="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-[#FF8C32]/20 border-2 border-[#FF8C32] text-[#FF8C32] font-extrabold text-2xl flex items-center justify-center shadow-lg shadow-orange-500/20 shrink-0 select-none"
             />
             <div>
               <div className="flex items-center gap-2">

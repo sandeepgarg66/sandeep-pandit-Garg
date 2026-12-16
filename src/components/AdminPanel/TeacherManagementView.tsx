@@ -13,6 +13,7 @@ import {
   X
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { SafeAvatar } from '../Common/SafeAvatar';
 
 interface PendingTeacherApplicant {
   uid: string;
@@ -294,13 +295,11 @@ export const TeacherManagementView: React.FC = () => {
                 className="p-4 sm:p-5 rounded-2xl bg-slate-900/75 border border-amber-500/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
               >
                 <div className="flex items-start gap-3.5 min-w-0">
-                  <img
-                    src={
-                      applicant.photoURL ||
-                      `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(applicant.email || applicant.uid)}`
-                    }
+                  <SafeAvatar
+                    src={applicant.photoURL}
                     alt={applicant.name}
                     className="w-12 h-12 rounded-xl object-cover border border-amber-500/30 shrink-0"
+                    fallbackClassName="w-12 h-12 rounded-xl bg-amber-500/20 border border-amber-500/30 text-amber-300 font-extrabold text-lg flex items-center justify-center shrink-0 select-none"
                   />
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -438,13 +437,11 @@ export const TeacherManagementView: React.FC = () => {
                 className="glass-card p-5 rounded-2xl border border-white/10 flex flex-col justify-between space-y-4 hover:border-purple-500/30 transition"
               >
                 <div className="flex items-start gap-4">
-                  <img
-                    src={
-                      tch.photoURL ||
-                      `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(tch.email || tch.name)}`
-                    }
+                  <SafeAvatar
+                    src={tch.photoURL}
                     alt={tch.name}
                     className="w-14 h-14 rounded-2xl object-cover border border-purple-500/30 shrink-0"
+                    fallbackClassName="w-14 h-14 rounded-2xl bg-purple-500/20 border border-purple-500/30 text-purple-300 font-extrabold text-xl flex items-center justify-center shrink-0 select-none"
                   />
 
                   <div className="flex-1 min-w-0">

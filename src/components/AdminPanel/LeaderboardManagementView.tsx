@@ -10,6 +10,7 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { SafeAvatar } from '../Common/SafeAvatar';
 
 export const LeaderboardManagementView: React.FC = () => {
   const {
@@ -154,10 +155,11 @@ export const LeaderboardManagementView: React.FC = () => {
                     </td>
                     <td className="px-5 py-3.5">
                       <div className="flex items-center gap-3">
-                        <img
+                        <SafeAvatar
                           src={entry.avatar}
                           alt={entry.name}
-                          className="w-8 h-8 rounded-full object-cover border border-white/10"
+                          className="w-8 h-8 rounded-full object-cover border border-white/10 shrink-0"
+                          fallbackClassName="w-8 h-8 rounded-full bg-[#FF8C32]/20 border border-white/10 text-[#FF8C32] text-xs font-bold flex items-center justify-center select-none shrink-0"
                         />
                         <div className="font-bold text-white">{entry.name}</div>
                       </div>

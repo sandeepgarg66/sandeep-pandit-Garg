@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SECTION_TO_PATH, resolveSectionFromPath } from './routing';
+import { SECTION_TO_PATH, resolveSectionFromPath, resolvePublicPath } from './routing';
 
 test('resolveSectionFromPath resolves all public and protected app routes directly', () => {
   assert.equal(resolveSectionFromPath('/'), 'home');
@@ -85,4 +85,34 @@ test('TestResultScreen narrows SanitizedExamQuestion cleanly without unsafe Ques
   const source = fs.readFileSync(resultScreenPath, 'utf-8');
   assert.equal(source.includes('as Question'), false, 'TestResultScreen must not cast sanitized questions as Question');
   assert.equal(source.includes('hasRevealedQuestionKey'), true);
+});
+
+test('resolvePublicPath converts internal tokens and paths to canonical user-facing public URLs', () => {
+  // Internal tokens
+  assert.equal(resolvePublicPath('student-performance'), '/student/performance');
+  assert.equal(resolvePublicPath('/student-performance'), '/student/performance');
+  assert.equal(resolvePublicPath('student-bookmarks'), '/student/bookmarks');
+  assert.equal(resolvePublicPath('/student-bookmarks'), '/student/bookmarks');
+  assert.equal(resolvePublicPath('student-dashboard'), '/student');
+  assert.equal(resolvePublicPath('/student-dashboard'), '/student');
+  assert.equal(resolvePublicPath('student-profile'), '/student/profile');
+  assert.equal(resolvePublicPath('student-previous-rank'), '/student/rank');
+  assert.equal(resolvePublicPath('student-new-tests'), '/new-tests');
+  assert.equal(resolvePublicPath('student-practice'), '/practice');
+  assert.equal(resolvePublicPath('student-leaderboard'), '/leaderboard');
+  assert.equal(resolvePublicPath('teacher-dashboard'), '/teacher');
+  assert.equal(resolvePublicPath('/teacher-dashboard'), '/teacher');
+  assert.equal(resolvePublicPath('teacher-pending'), '/teacher-pending');
+  assert.equal(resolvePublicPath('admin-dashboard'), '/admin');
+  assert.equal(resolvePublicPath('/admin-dashboard'), '/admin');
+
+  // Already canonical paths
+  assert.equal(resolvePublicPath('/student/performance'), '/student/performance');
+  assert.equal(resolvePublicPath('/teacher'), '/teacher');
+  assert.equal(resolvePublicPath('/admin'), '/admin');
+  assert.equal(resolvePublicPath('/'), '/');
+
+  // Empty / undefined
+  assert.equal(resolvePublicPath(''), '/');
+  assert.equal(resolvePublicPath(undefined), '/');
 });

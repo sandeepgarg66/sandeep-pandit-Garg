@@ -139,7 +139,7 @@ export const StudentPreviousRank: React.FC = () => {
                   </span>
                   <span className="text-xs text-slate-400 font-mono">{item.testDate}</span>
                 </div>
-                <h3 className="font-heading font-bold text-base sm:text-lg text-white">
+                <h3 className="font-heading font-bold text-base sm:text-lg text-white break-words whitespace-normal min-w-0">
                   {item.testName}
                 </h3>
               </div>

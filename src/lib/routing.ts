@@ -92,3 +92,39 @@ export function resolveSectionFromLocation(): string {
   if (typeof window === 'undefined') return 'home';
   return resolveSectionFromPath(window.location.pathname, window.location.hash);
 }
+
+/**
+ * Resolves an internal section token (e.g. 'student-performance', 'student-bookmarks',
+ * 'teacher-dashboard', 'admin-dashboard') or raw path to its canonical user-facing public URL path.
+ * Guarantees that internal state tokens are never exposed in access denied or error screens.
+ */
+export function resolvePublicPath(sectionOrPath?: string): string {
+  if (!sectionOrPath || typeof sectionOrPath !== 'string') {
+    if (typeof window !== 'undefined' && window.location.pathname) {
+      return window.location.pathname;
+    }
+    return '/';
+  }
+
+  const trimmed = sectionOrPath.trim();
+  if (!trimmed || trimmed === '/') return '/';
+
+  // Direct section key lookup
+  if (SECTION_TO_PATH[trimmed]) {
+    return SECTION_TO_PATH[trimmed];
+  }
+
+  // Handle slash-prefixed internal token (e.g. '/student-performance' or '/teacher-dashboard')
+  const withoutLeadingSlash = trimmed.replace(/^\/+/, '');
+  if (SECTION_TO_PATH[withoutLeadingSlash]) {
+    return SECTION_TO_PATH[withoutLeadingSlash];
+  }
+
+  // If already a valid public path (e.g. '/student/performance', '/teacher', '/admin', '/new-tests')
+  if (trimmed.startsWith('/')) {
+    return trimmed;
+  }
+
+  return `/${trimmed}`;
+}
+

@@ -36,6 +36,7 @@ const ContactUsPage = React.lazy(() => import('./components/Pages/ContactUsPage'
 const PrivacyPolicyPage = React.lazy(() => import('./components/Pages/PrivacyPolicyPage').then(({ PrivacyPolicyPage }) => ({ default: PrivacyPolicyPage }))); 
 const NotFoundPage = React.lazy(() => import('./components/Pages/NotFoundPage').then(({ NotFoundPage }) => ({ default: NotFoundPage }))); 
 import { applyPageSeo } from './lib/seo';
+import { resolvePublicPath } from './lib/routing';
 
 const PROTECTED_PRIVATE_STUDENT_SECTIONS = new Set([
   'student-dashboard',
@@ -226,7 +227,7 @@ function MainAppContent() {
         <div className="min-h-screen flex flex-col bg-[#0B0F19]">
           <Navbar />
           <main className="flex-1">
-            <AccessDeniedPage requiredRole="student" attemptedSection={`/${activeSection}`} />
+            <AccessDeniedPage requiredRole="student" attemptedSection={resolvePublicPath(activeSection)} />
           </main>
           <Footer />
           <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />

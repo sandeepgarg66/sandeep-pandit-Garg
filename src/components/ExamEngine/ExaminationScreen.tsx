@@ -21,6 +21,7 @@ import { SubmitConfirmationModal } from './SubmitConfirmationModal';
 import { DEFAULT_QUESTION_MARKS, resolveQuestionMarks } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
+import { computeExamSubmitTally } from '../../lib/submitTally';
 
 export const ExaminationScreen: React.FC = () => {
   const {
@@ -110,8 +111,13 @@ export const ExaminationScreen: React.FC = () => {
   const isLastQuestion = activeExam.currentQuestionIndex === test.questions.length - 1;
   const isFirstQuestion = activeExam.currentQuestionIndex === 0;
 
-  // Answered questions count
-  const answeredCount = Object.keys(activeExam.answers).length;
+  // Tally using computeExamSubmitTally (Answered = A–D only, E = Option E unattempted)
+  const tally = computeExamSubmitTally(
+    test.questions,
+    activeExam.answers,
+    activeExam.questionStates
+  );
+  const answeredCount = tally.answeredCount;
   const totalQuestions = test.questions.length;
 
   // Format remaining seconds into MM:SS
