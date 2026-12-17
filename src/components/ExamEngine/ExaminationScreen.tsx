@@ -13,6 +13,7 @@ import {
   Flame,
   Shield,
   LayoutGrid,
+  RefreshCw,
   X
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
@@ -36,7 +37,10 @@ export const ExaminationScreen: React.FC = () => {
     toggleBookmark,
     isBookmarked,
     platformSettings,
-    submitTest
+    submitTest,
+    cancelExam,
+    isSubmittingExam,
+    examSubmitError
   } = useQuiz();
 
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
@@ -189,12 +193,18 @@ export const ExaminationScreen: React.FC = () => {
 
             {/* Final Submit Trigger */}
             <button
+              type="button"
+              disabled={isSubmittingExam}
               onClick={() => setIsSubmitModalOpen(true)}
-              className="px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-md transition flex items-center gap-1 sm:gap-1.5 cursor-pointer shrink-0"
+              className="px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-md transition flex items-center gap-1 sm:gap-1.5 cursor-pointer shrink-0"
             >
               <Send className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-              <span className="hidden sm:inline">Submit Test</span>
-              <span className="sm:hidden">Submit</span>
+              <span className="hidden sm:inline">
+                {isSubmittingExam ? 'Submitting…' : 'Submit Test'}
+              </span>
+              <span className="sm:hidden">
+                {isSubmittingExam ? 'Sending…' : 'Submit'}
+              </span>
             </button>
           </div>
         </div>
@@ -202,6 +212,57 @@ export const ExaminationScreen: React.FC = () => {
           <div className="max-w-7xl mx-auto mt-2 rounded-lg border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 flex items-center justify-center gap-2 text-center">
             <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>{DEMO_SCORE_NOTICE}</span>
+          </div>
+        )}
+        {isSubmittingExam && (
+          <div
+            role="status"
+            className="max-w-7xl mx-auto mt-2 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-100 flex items-center justify-center gap-2 text-center"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-sky-300 animate-spin shrink-0" />
+            <span>
+              उत्तर आधिकारिक सर्वर पर सबमिट किए जा रहे हैं… कृपया प्रतीक्षा करें (Submitting answers for official grading…)
+            </span>
+          </div>
+        )}
+        {!isSubmittingExam && examSubmitError && (
+          <div
+            role="alert"
+            className="max-w-7xl mx-auto mt-2 rounded-xl border border-rose-500/45 bg-rose-950/80 px-3.5 py-2.5 text-xs text-rose-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold leading-relaxed break-words">
+                  {examSubmitError.message}
+                </p>
+                {examSubmitError.retryable && (
+                  <p className="text-[11px] text-amber-200/90">
+                    आपके चुने गए उत्तर सुरक्षित सहेजे गए हैं। / Your selected answers remain safely saved locally.
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              {examSubmitError.retryable ? (
+                <button
+                  type="button"
+                  onClick={() => void submitTest()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Submit / पुनः प्रयास</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={cancelExam}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs cursor-pointer"
+                >
+                  Return to Dashboard
+                </button>
+              )}
+            </div>
           </div>
         )}
       </header>

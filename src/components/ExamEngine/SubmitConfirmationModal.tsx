@@ -1,5 +1,5 @@
 import React from 'react';
-import { Send, AlertTriangle, CheckCircle, HelpCircle, X, ShieldAlert } from 'lucide-react';
+import { Send, AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
@@ -11,7 +11,7 @@ interface SubmitConfirmationModalProps {
 }
 
 export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = ({ isOpen, onClose }) => {
-  const { activeExam, submitTest } = useQuiz();
+  const { activeExam, submitTest, isSubmittingExam, examSubmitError } = useQuiz();
 
   if (!isOpen || !activeExam.test) return null;
   const test = activeExam.test;
@@ -23,9 +23,12 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
     activeExam.questionStates
   );
 
-  const handleFinalSubmit = () => {
-    onClose();
-    submitTest();
+  const handleFinalSubmit = async () => {
+    if (isSubmittingExam) return;
+    const submitted = await submitTest();
+    if (submitted) {
+      onClose();
+    }
   };
 
   return (
@@ -52,9 +55,10 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
           </div>
           <button
             type="button"
+            disabled={isSubmittingExam}
             onClick={onClose}
             aria-label="Close submit confirmation"
-            className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-white/5 transition shrink-0 cursor-pointer"
+            className="text-slate-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed p-1 rounded-lg hover:bg-white/5 transition shrink-0 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -141,24 +145,51 @@ export const SubmitConfirmationModal: React.FC<SubmitConfirmationModalProps> = (
           </p>
         </div>
 
+        {examSubmitError && !isSubmittingExam && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-950/60 text-xs text-rose-100 space-y-1"
+          >
+            <p className="font-semibold leading-relaxed">{examSubmitError.message}</p>
+            {examSubmitError.retryable && (
+              <p className="text-[11px] text-amber-200/90">
+                आपके उत्तर सुरक्षित हैं — आप दोबारा सबमिट कर सकते हैं। (Your answers are safely preserved locally.)
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Action Buttons */}
         <div className="flex items-center justify-end gap-2.5 pt-1 flex-wrap sm:flex-nowrap">
           <button
             type="button"
+            disabled={isSubmittingExam}
             onClick={onClose}
-            className="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border border-white/10 hover:bg-white/5 text-slate-300 font-semibold text-xs transition cursor-pointer text-center"
+            className="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border border-white/10 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 font-semibold text-xs transition cursor-pointer text-center"
           >
             Go Back to Test
           </button>
 
-          <button
-            type="button"
-            onClick={handleFinalSubmit}
-            className="flex-1 sm:flex-initial px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>Final Submit</span>
-          </button>
+          {(!examSubmitError || examSubmitError.retryable) && (
+            <button
+              type="button"
+              disabled={isSubmittingExam}
+              onClick={() => void handleFinalSubmit()}
+              className="flex-1 sm:flex-initial px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              {isSubmittingExam ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Submitting…</span>
+                </>
+              ) : (
+                <>
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{examSubmitError ? 'Retry Final Submit' : 'Final Submit'}</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
     </div>

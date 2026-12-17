@@ -31,25 +31,22 @@ import {
   PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE,
   sanitizeStudentFacingError
 } from './studentMetrics';
+import {
+  ExamApiError,
+  executeAuthenticatedExamRequest,
+  type ExamApiErrorCode
+} from './examLifecycleResilience';
 
 const ATTEMPTS_COLLECTION = 'testAttempts';
 
-export type { SanitizedExamQuestion };
+export type { SanitizedExamQuestion, ExamApiErrorCode };
+export { ExamApiError };
 
 export type OfficialExamServerStatus = 'checking' | 'ready' | 'unavailable';
 
 export interface OfficialExamReadinessResult {
   status: 'ready' | 'unavailable';
   checkedAtMs: number;
-}
-
-export class ExamApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = 'ExamApiError';
-    this.status = status;
-  }
 }
 
 export interface ActiveExamSession {
@@ -235,6 +232,34 @@ export async function fetchCandidateSubmissions(studentId: string): Promise<Test
   return results;
 }
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors so in-memory answers remain responsive
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
 /**
  * Initializes a local Demo exam session.
  * Never writes questions, correctAnswer, or explanations to localStorage.
@@ -245,12 +270,16 @@ export function initializeExamSession(
 ): ActiveExamSession {
   const sessionKey = `active_session_${test.id}_${studentId}`;
   const now = Date.now();
-  const existing = localStorage.getItem(sessionKey);
+  const existing = safeStorageGet(sessionKey);
 
   if (existing) {
     try {
       const parsed: ActiveExamSession = JSON.parse(existing);
-      if (!parsed.isSubmitted && parsed.serverDeadlineMs > now) {
+      if (
+        !parsed.isSubmitted &&
+        parsed.serverDeadlineMs > now &&
+        (!parsed.studentId || parsed.studentId === studentId)
+      ) {
         return parsed;
       }
     } catch {
@@ -277,7 +306,7 @@ export function initializeExamSession(
     isSubmitted: false
   };
 
-  localStorage.setItem(sessionKey, JSON.stringify(session));
+  safeStorageSet(sessionKey, JSON.stringify(session));
   return session;
 }
 
@@ -300,12 +329,13 @@ export function syncSessionWithServerMetadata(
   let restoredStates: Record<string, QuestionState> = initialStates;
   let restoredIdx = 0;
 
-  const existing = localStorage.getItem(sessionKey);
+  const existing = safeStorageGet(sessionKey);
   if (existing) {
     try {
       const parsed: ActiveExamSession = JSON.parse(existing);
       if (
         !parsed.isSubmitted &&
+        (!parsed.studentId || parsed.studentId === studentId) &&
         parsed.startedAt === serverSession.startedAt &&
         parsed.serverDeadlineMs === serverSession.serverDeadlineMs
       ) {
@@ -332,7 +362,7 @@ export function syncSessionWithServerMetadata(
     isSubmitted: false
   };
 
-  localStorage.setItem(sessionKey, JSON.stringify(synced));
+  safeStorageSet(sessionKey, JSON.stringify(synced));
   return synced;
 }
 
@@ -346,7 +376,7 @@ export function persistExamSession(
     const sessionKey = `active_session_${sessionOrTestId}_${sId}`;
     let existingObj: Record<string, unknown> = {};
     try {
-      const stored = localStorage.getItem(sessionKey);
+      const stored = safeStorageGet(sessionKey);
       if (stored) existingObj = JSON.parse(stored);
     } catch {
       existingObj = {};
@@ -362,7 +392,7 @@ export function persistExamSession(
       isSubmitted: Boolean(data?.isSubmitted ?? existingObj.isSubmitted ?? false),
       lastSavedAt: data?.lastSavedAt
     };
-    localStorage.setItem(sessionKey, JSON.stringify(merged));
+    safeStorageSet(sessionKey, JSON.stringify(merged));
   } else {
     const sessionKey = `active_session_${sessionOrTestId.testId}_${sessionOrTestId.studentId}`;
     const sanitizedSession: ActiveExamSession = {
@@ -376,26 +406,16 @@ export function persistExamSession(
       isSubmitted: sessionOrTestId.isSubmitted,
       lastSavedAt: sessionOrTestId.lastSavedAt
     };
-    localStorage.setItem(sessionKey, JSON.stringify(sanitizedSession));
+    safeStorageSet(sessionKey, JSON.stringify(sanitizedSession));
   }
 }
 
 /**
- * Clears the active exam session upon final test submission or cancellation.
+ * Clears the active exam session upon confirmed finality or cancellation.
  */
 export function clearExamSession(testId: string, studentId: string): void {
   const sessionKey = `active_session_${testId}_${studentId}`;
-  localStorage.removeItem(sessionKey);
-}
-
-async function getVerifiedCallerIdToken(): Promise<string> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    throw new Error(
-      'आधिकारिक परीक्षा के लिए आपका लॉगिन होना आवश्यक है। (Please sign in to access official examinations.)'
-    );
-  }
-  return currentUser.getIdToken();
+  safeStorageRemove(sessionKey);
 }
 
 export async function fetchOfficialExamServerReadiness(
@@ -431,32 +451,29 @@ export async function fetchOfficialExamServerReadiness(
  * Starts or resumes an official examination session via authenticated backend route.
  * Returns sanitized questions WITHOUT answer keys or explanations, plus server deadline.
  */
-export async function startOfficialExamViaApi(testId: string): Promise<{
+export async function startOfficialExamViaApi(
+  testId: string,
+  options?: { expectedUid?: string }
+): Promise<{
   test: ActiveExamTest;
   session: ExamSessionMetadata;
 }> {
-  const token = await getVerifiedCallerIdToken();
-  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/start`, {
+  return executeAuthenticatedExamRequest({
+    url: `/api/exams/${encodeURIComponent(testId)}/start`,
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
+    expectedUid: options?.expectedUid,
+    getCurrentUser: () => auth.currentUser,
+    operation: 'start',
+    fallbackMessage: PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE,
+    validatePayload: raw => {
+      const obj = raw as { test?: unknown; session?: unknown } | null;
+      if (!obj?.test || !obj?.session) return null;
+      return {
+        test: obj.test as ActiveExamTest,
+        session: obj.session as ExamSessionMetadata
+      };
     }
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data?.test || !data?.session) {
-    throw new ExamApiError(
-      response.status,
-      sanitizeStudentFacingError(
-        data?.error,
-        PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE
-      )
-    );
-  }
-  return {
-    test: data.test as ActiveExamTest,
-    session: data.session as ExamSessionMetadata
-  };
 }
 
 /**
@@ -477,91 +494,86 @@ export async function submitOfficialExamViaApi(
   payload: {
     answers: Record<string, StudentResponseKey>;
     questionStates: Record<string, QuestionState>;
-  }
+  },
+  options?: { expectedUid?: string }
 ): Promise<{
   attempt: TestAttempt;
   reviewTest: Test;
   profileSummary?: OfficialExamProfileSummary;
 }> {
-  const token = await getVerifiedCallerIdToken();
-  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/submit`, {
+  return executeAuthenticatedExamRequest({
+    url: `/api/exams/${encodeURIComponent(testId)}/submit`,
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify(payload)
+    body: payload,
+    expectedUid: options?.expectedUid,
+    getCurrentUser: () => auth.currentUser,
+    operation: 'submit',
+    fallbackMessage:
+      'परीक्षा सबमिट करने में अस्थायी समस्या हुई। आपके उत्तर सुरक्षित सहेजे गए हैं, कृपया पुनः प्रयास करें। (Unable to submit official assessment right now. Your answers are preserved locally; please retry shortly.)',
+    validatePayload: raw => {
+      const obj = raw as {
+        attempt?: unknown;
+        reviewTest?: unknown;
+        profileSummary?: unknown;
+      } | null;
+      if (!obj?.attempt || !obj?.reviewTest) return null;
+      return {
+        attempt: obj.attempt as TestAttempt,
+        reviewTest: obj.reviewTest as Test,
+        profileSummary: obj.profileSummary as OfficialExamProfileSummary | undefined
+      };
+    }
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data?.attempt || !data?.reviewTest) {
-    throw new ExamApiError(
-      response.status,
-      sanitizeStudentFacingError(
-        data?.error,
-        'Unable to submit official assessment right now. Please retry shortly.'
-      )
-    );
-  }
-  return {
-    attempt: data.attempt as TestAttempt,
-    reviewTest: data.reviewTest as Test,
-    profileSummary: data.profileSummary as OfficialExamProfileSummary | undefined
-  };
 }
 
 /**
  * Retrieves full answer keys & explanations ONLY for an assessment already submitted by the caller.
  */
-export async function fetchOfficialExamReviewViaApi(testId: string): Promise<{
+export async function fetchOfficialExamReviewViaApi(
+  testId: string,
+  options?: { expectedUid?: string }
+): Promise<{
   attempt: TestAttempt;
   test: Test;
 }> {
-  const token = await getVerifiedCallerIdToken();
-  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/review`, {
+  return executeAuthenticatedExamRequest({
+    url: `/api/exams/${encodeURIComponent(testId)}/review`,
     method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`
+    expectedUid: options?.expectedUid,
+    getCurrentUser: () => auth.currentUser,
+    operation: 'review',
+    fallbackMessage: 'Assessment review is temporarily unavailable. Please try again later.',
+    validatePayload: raw => {
+      const obj = raw as { attempt?: unknown; test?: unknown } | null;
+      if (!obj?.attempt || !obj?.test) return null;
+      return {
+        attempt: obj.attempt as TestAttempt,
+        test: obj.test as Test
+      };
     }
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data?.attempt || !data?.test) {
-    throw new Error(
-      sanitizeStudentFacingError(
-        data?.error,
-        'Assessment review is temporarily unavailable. Please try again later.'
-      )
-    );
-  }
-  return {
-    attempt: data.attempt as TestAttempt,
-    test: data.test as Test
-  };
 }
 
 /**
  * Retrieves strictly score-only immutable scorecard for an assessment already submitted by the caller.
  */
 export async function fetchOfficialAttemptScorecardViaApi(
-  testId: string
+  testId: string,
+  options?: { expectedUid?: string }
 ): Promise<ImmutableAttemptScorecard> {
-  const token = await getVerifiedCallerIdToken();
-  const response = await fetch(`/api/exams/${encodeURIComponent(testId)}/scorecard`, {
+  return executeAuthenticatedExamRequest({
+    url: `/api/exams/${encodeURIComponent(testId)}/scorecard`,
     method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`
+    expectedUid: options?.expectedUid,
+    getCurrentUser: () => auth.currentUser,
+    operation: 'scorecard',
+    fallbackMessage: 'Scorecard is temporarily unavailable. Please try again later.',
+    validatePayload: raw => {
+      const obj = raw as { scorecard?: unknown } | null;
+      if (!obj?.scorecard) return null;
+      return obj.scorecard as ImmutableAttemptScorecard;
     }
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data?.scorecard) {
-    throw new ExamApiError(
-      response.status,
-      sanitizeStudentFacingError(
-        data?.error,
-        'Scorecard is temporarily unavailable. Please try again later.'
-      )
-    );
-  }
-  return data.scorecard as ImmutableAttemptScorecard;
 }
 
 /**

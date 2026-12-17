@@ -64,18 +64,26 @@ import {
 import { hydrateStudentProfileFromSources } from '../lib/studentMetrics';
 import {
   ExamApiError,
+  type ExamApiErrorCode,
   type OfficialExamServerStatus,
+  checkStudentAttempted,
   initializeExamSession,
   persistExamSession,
   clearExamSession,
   evaluateTestAttempt,
   fetchCandidateSubmissions,
+  fetchOfficialExamReviewViaApi,
   fetchOfficialExamServerReadiness,
   sanitizeTestForCandidate,
   startOfficialExamViaApi,
   submitOfficialExamViaApi,
   syncSessionWithServerMetadata
 } from '../lib/examService';
+import {
+  isExamMutationStillValid,
+  resolveSubmitFailureRecovery,
+  shouldClearLocalSessionOnExamError
+} from '../lib/examLifecycleResilience';
 import { DEMO_SCORE_NOTICE, isDemoModeEnvironment, isDemoTestRecord } from '../lib/demoMode';
 import {
   type CatalogErrorKind,
@@ -169,6 +177,13 @@ interface ActiveExamState {
   startedAt: string;
 }
 
+export interface ExamSubmitErrorState {
+  message: string;
+  code: ExamApiErrorCode;
+  retryable: boolean;
+  requiresReAuth?: boolean;
+}
+
 interface QuizContextType {
   // Navigation & Role
   currentRole: UserRole;
@@ -219,6 +234,9 @@ interface QuizContextType {
 
   // Examination Engine
   activeExam: ActiveExamState;
+  isSubmittingExam: boolean;
+  examSubmitError: ExamSubmitErrorState | null;
+  clearExamSubmitError: () => void;
   startTestInstructions: (test: Test) => Promise<void>;
   beginExamination: () => void;
   selectAnswer: (questionId: string, option: StudentResponseKey) => void;
@@ -227,7 +245,7 @@ interface QuizContextType {
   saveAndNext: () => void;
   previousQuestion: () => void;
   jumpToQuestion: (index: number) => void;
-  submitTest: () => Promise<void>;
+  submitTest: () => Promise<boolean>;
   cancelExam: () => void;
   startReview: () => void;
 
@@ -451,12 +469,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [actionBanner, setActionBanner] = useState<ActionBannerState | null>(null);
 
   const activeExamTestRef = useRef<ActiveExamTest | Test | null>(null);
+  const isStartingExamRef = useRef<boolean>(false);
+  const startAttemptIdRef = useRef<number>(0);
   const isSubmittingRef = useRef<boolean>(false);
   const autoSubmitAttemptedRef = useRef<boolean>(false);
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
   const lastAuthUidRef = useRef<string | null>(null);
   const authEpochRef = useRef<number>(0);
+  const healthCheckEpochRef = useRef<number>(0);
+  const examSessionEpochRef = useRef<number>(0);
+  const submissionAttemptIdRef = useRef<number>(0);
 
   const showActionBanner = useCallback((type: ActionBannerState['type'], message: string) => {
     setActionBanner({ type, message });
@@ -471,10 +494,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [adminSdkConfigured, setAdminSdkConfigured] = useState<boolean>(false);
 
   const retryExamServerCheck = useCallback(async (): Promise<'ready' | 'unavailable'> => {
+    const checkEpoch = ++healthCheckEpochRef.current;
     setOfficialExamServerStatus('checking');
     const readiness = await fetchOfficialExamServerReadiness();
-    setOfficialExamServerStatus(readiness.status);
-    setAdminSdkConfigured(readiness.status === 'ready');
+    if (healthCheckEpochRef.current === checkEpoch) {
+      setOfficialExamServerStatus(readiness.status);
+      setAdminSdkConfigured(readiness.status === 'ready');
+    }
     return readiness.status;
   }, []);
 
@@ -490,6 +516,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [allStudents, setAllStudents] = useState<AdminStudentItem[]>([]);
 
   const [activeExam, setActiveExam] = useState<ActiveExamState>(() => createIdleActiveExamState());
+  const activeExamRef = useRef<ActiveExamState>(activeExam);
+  activeExamRef.current = activeExam;
+  const [isSubmittingExam, setIsSubmittingExam] = useState<boolean>(false);
+  const [examSubmitError, setExamSubmitError] = useState<ExamSubmitErrorState | null>(null);
+  const clearExamSubmitError = useCallback(() => setExamSubmitError(null), []);
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [accountStatus, setAccountStatus] = useState<'Active' | 'Suspended' | null>(null);
@@ -787,6 +818,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (lastAuthUidRef.current !== nextUid) {
         lastAuthUidRef.current = nextUid;
+        examSessionEpochRef.current += 1;
+        startAttemptIdRef.current += 1;
+        isStartingExamRef.current = false;
+        submissionAttemptIdRef.current += 1;
+        isSubmittingRef.current = false;
+        autoSubmitAttemptedRef.current = false;
+        setIsSubmittingExam(false);
+        setExamSubmitError(null);
         activeExamTestRef.current = null;
         setActiveExam(createIdleActiveExamState());
         setVerifiedRole(null);
@@ -1028,6 +1067,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         }
       } else {
         lastAuthUidRef.current = null;
+        examSessionEpochRef.current += 1;
+        startAttemptIdRef.current += 1;
+        isStartingExamRef.current = false;
+        submissionAttemptIdRef.current += 1;
+        isSubmittingRef.current = false;
+        autoSubmitAttemptedRef.current = false;
+        setIsSubmittingExam(false);
+        setExamSubmitError(null);
         activeExamTestRef.current = null;
         setActiveExam(createIdleActiveExamState());
         setVerifiedRole(null);
@@ -1160,6 +1207,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const logout = async () => {
     try {
       authEpochRef.current += 1;
+      examSessionEpochRef.current += 1;
+      submissionAttemptIdRef.current += 1;
+      isSubmittingRef.current = false;
+      autoSubmitAttemptedRef.current = false;
+      setIsSubmittingExam(false);
+      setExamSubmitError(null);
       await logOutUser();
       lastAuthUidRef.current = null;
       activeExamTestRef.current = null;
@@ -1192,7 +1245,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
-  // Authoritative Server-Deadline Timer tick during exam
+  // Authoritative Server-Deadline Timer tick during exam (+ immediate resync on tab/focus/online resume)
   useEffect(() => {
     if (activeExam.status !== 'in_progress' || activeExam.serverDeadlineMs <= 0) {
       return;
@@ -1203,9 +1256,23 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setActiveExam(prev => (prev.remainingSeconds === remaining ? prev : { ...prev, remainingSeconds: remaining }));
     };
 
+    const handleVisibilityOrFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        syncRemaining();
+      }
+    };
+
     syncRemaining();
     const timer = setInterval(syncRemaining, 1000);
-    return () => clearInterval(timer);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('online', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
   }, [activeExam.status, activeExam.serverDeadlineMs]);
 
   // Automatic Submission when countdown reaches zero
@@ -1218,24 +1285,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       !autoSubmitAttemptedRef.current
     ) {
       autoSubmitAttemptedRef.current = true;
-      submitTest();
+      void submitTest();
     }
   }, [activeExam.status, activeExam.remainingSeconds, activeExam.test]);
 
-  // One Attempt Policy Check (scoped to current candidate UID)
+  // One Attempt Policy Check (scoped strictly to authenticated candidate UID)
   const hasAttempted = (testId: string) => {
-    const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+    const uid = auth.currentUser?.uid;
+    if (!uid) return false;
     return completedAttempts.some(a => a.testId === testId && a.studentId === uid);
   };
 
   const getAttemptForTest = (testId: string) => {
-    const uid = auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+    const uid = auth.currentUser?.uid;
+    if (!uid) return undefined;
     return completedAttempts.find(a => a.testId === testId && a.studentId === uid);
   };
 
   const getExamSessionUid = (examTest?: { id?: string; isDemo?: boolean } | null) => {
     if (isDemoTestRecord(examTest)) return 'demo-preview-guest';
-    return auth.currentUser ? auth.currentUser.uid : studentProfile.uid;
+    return auth.currentUser?.uid || '';
   };
 
   const startTestInstructions = async (test: Test) => {
@@ -1259,103 +1328,176 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    if (!isDemo) {
-      const serverReadiness = await retryExamServerCheck();
-      if (serverReadiness !== 'ready') {
-        showActionBanner('warning', OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
-        return;
-      }
-    }
+    if (isStartingExamRef.current) return;
 
-    if (!isDemo && !auth.currentUser) {
-      showActionBanner(
-        'info',
-        'आधिकारिक परीक्षा शुरू करने के लिए कृपया साइन इन करें। (Please sign in before starting an official test.)'
-      );
-      openAuthModal('login');
-      return;
-    }
-
-    const uid = getExamSessionUid(test);
-
-    if (isDemo) {
-      clearExamSession(test.id, uid);
-      const normalizedTest = normalizeTestRecord(test);
-      activeExamTestRef.current = normalizedTest;
-      const sanitizedTest = sanitizeTestForCandidate(normalizedTest);
-
-      const initialStates: Record<string, QuestionState> = {};
-      sanitizedTest.questions.forEach((q, idx) => {
-        initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
-      });
-
-      autoSubmitAttemptedRef.current = false;
-      setActiveExam({
-        test: sanitizedTest,
-        status: 'instructions',
-        currentQuestionIndex: 0,
-        answers: {},
-        questionStates: initialStates,
-        remainingSeconds: normalizedTest.durationMinutes * 60,
-        lastAttemptResult: null,
-        serverDeadlineMs: 0,
-        startedAt: ''
-      });
-      setActiveSection('exam');
-      return;
-    }
-
-    // Official assessments: check local attempt cache quickly, then start/resume server-authenticated session (fail closed!)
-    if (hasAttempted(test.id)) {
-      showActionBanner(
-        'warning',
-        `One Student = One Attempt Policy: आपने '${test.title}' पहले ही सबमिट कर दिया है। दोबारा परीक्षा देने की अनुमति नहीं है।`
-      );
-      return;
-    }
+    const requestAuthEpoch = authEpochRef.current;
+    const myStartId = ++startAttemptIdRef.current;
+    isStartingExamRef.current = true;
 
     try {
-      const { test: serverSanitizedTest, session: serverSession } = await startOfficialExamViaApi(test.id);
-      activeExamTestRef.current = serverSanitizedTest;
-      const syncedSession = syncSessionWithServerMetadata(serverSanitizedTest, uid, serverSession);
-      const remainingSecs = Math.max(0, Math.floor((serverSession.serverDeadlineMs - Date.now()) / 1000));
-
-      autoSubmitAttemptedRef.current = false;
-      setActiveExam({
-        test: serverSanitizedTest,
-        status: 'instructions',
-        currentQuestionIndex: syncedSession.currentQuestionIndex,
-        answers: syncedSession.answers,
-        questionStates: syncedSession.questionStates,
-        remainingSeconds: remainingSecs,
-        lastAttemptResult: null,
-        serverDeadlineMs: serverSession.serverDeadlineMs,
-        startedAt: serverSession.startedAt
-      });
-      setActiveSection('exam');
-    } catch (error: unknown) {
-      clearExamSession(test.id, uid);
-      if (error instanceof ExamApiError && error.status === 503) {
-        setOfficialExamServerStatus('unavailable');
-        setAdminSdkConfigured(false);
+      if (!isDemo) {
+        const serverReadiness = await retryExamServerCheck();
+        if (authEpochRef.current !== requestAuthEpoch) {
+          return;
+        }
+        if (serverReadiness !== 'ready') {
+          showActionBanner('warning', OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
+          return;
+        }
       }
-      const rawMsg = error instanceof Error ? error.message : '';
-      const msg = sanitizeStudentFacingError(
-        rawMsg,
-        OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE
-      );
-      showActionBanner('error', msg);
+
+      if (!isDemo && !auth.currentUser) {
+        showActionBanner(
+          'info',
+          'आधिकारिक परीक्षा शुरू करने के लिए कृपया साइन इन करें। (Please sign in before starting an official test.)'
+        );
+        openAuthModal('login');
+        return;
+      }
+
+      const uid = getExamSessionUid(test);
+
+      if (isDemo) {
+        clearExamSession(test.id, uid);
+        examSessionEpochRef.current += 1;
+        const normalizedTest = normalizeTestRecord(test);
+        activeExamTestRef.current = normalizedTest;
+        const sanitizedTest = sanitizeTestForCandidate(normalizedTest);
+
+        const initialStates: Record<string, QuestionState> = {};
+        sanitizedTest.questions.forEach((q, idx) => {
+          initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
+        });
+
+        autoSubmitAttemptedRef.current = false;
+        setExamSubmitError(null);
+        setActiveExam({
+          test: sanitizedTest,
+          status: 'instructions',
+          currentQuestionIndex: 0,
+          answers: {},
+          questionStates: initialStates,
+          remainingSeconds: normalizedTest.durationMinutes * 60,
+          lastAttemptResult: null,
+          serverDeadlineMs: 0,
+          startedAt: ''
+        });
+        setActiveSection('exam');
+        return;
+      }
+
+      // Official assessments: check local attempt cache quickly, then start/resume server-authenticated session (fail closed!)
+      if (hasAttempted(test.id)) {
+        showActionBanner(
+          'warning',
+          `One Student = One Attempt Policy: आपने '${test.title}' पहले ही सबमिट कर दिया है। दोबारा परीक्षा देने की अनुमति नहीं है।`
+        );
+        return;
+      }
+
+      try {
+        const { test: serverSanitizedTest, session: serverSession } = await startOfficialExamViaApi(test.id, {
+          expectedUid: uid
+        });
+        if (
+          !isExamMutationStillValid({
+            requestAuthEpoch,
+            currentAuthEpoch: authEpochRef.current,
+            requestUid: uid,
+            currentAuthUid: auth.currentUser?.uid
+          })
+        ) {
+          return;
+        }
+
+        examSessionEpochRef.current += 1;
+        activeExamTestRef.current = serverSanitizedTest;
+        const syncedSession = syncSessionWithServerMetadata(serverSanitizedTest, uid, serverSession);
+        const remainingSecs = Math.max(0, Math.floor((serverSession.serverDeadlineMs - Date.now()) / 1000));
+
+        autoSubmitAttemptedRef.current = false;
+        setExamSubmitError(null);
+        setActiveExam({
+          test: serverSanitizedTest,
+          status: 'instructions',
+          currentQuestionIndex: syncedSession.currentQuestionIndex,
+          answers: syncedSession.answers,
+          questionStates: syncedSession.questionStates,
+          remainingSeconds: remainingSecs,
+          lastAttemptResult: null,
+          serverDeadlineMs: serverSession.serverDeadlineMs,
+          startedAt: serverSession.startedAt
+        });
+        setActiveSection('exam');
+      } catch (error: unknown) {
+        if (
+          !isExamMutationStillValid({
+            requestAuthEpoch,
+            currentAuthEpoch: authEpochRef.current,
+            requestUid: uid,
+            currentAuthUid: auth.currentUser?.uid
+          })
+        ) {
+          return;
+        }
+
+        // Preserve local draft answers on disconnects, timeouts, 401 expired auth, and 503/5xx!
+        // Clear ONLY when server confirms permanent finality (already_submitted, deadline_expired, not_found).
+        if (shouldClearLocalSessionOnExamError(error)) {
+          clearExamSession(test.id, uid);
+        }
+
+        if (error instanceof ExamApiError && error.code === 'server_unavailable') {
+          setOfficialExamServerStatus('unavailable');
+          setAdminSdkConfigured(false);
+        }
+
+        if (error instanceof ExamApiError && error.code === 'already_submitted') {
+          checkStudentAttempted(test.id, uid)
+            .then(foundAttempt => {
+              if (
+                foundAttempt &&
+                foundAttempt.studentId === uid &&
+                isExamMutationStillValid({
+                  requestAuthEpoch,
+                  currentAuthEpoch: authEpochRef.current,
+                  requestUid: uid,
+                  currentAuthUid: auth.currentUser?.uid
+                })
+              ) {
+                setCompletedAttempts(prev => [
+                  foundAttempt,
+                  ...prev.filter(a => a.testId !== foundAttempt.testId && a.id !== foundAttempt.id)
+                ]);
+              }
+            })
+            .catch(() => {});
+        }
+
+        const rawMsg = error instanceof Error ? error.message : '';
+        const msg = sanitizeStudentFacingError(
+          rawMsg,
+          OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE
+        );
+        showActionBanner('error', msg);
+      }
+    } finally {
+      if (startAttemptIdRef.current === myStartId) {
+        isStartingExamRef.current = false;
+      }
     }
   };
 
   const beginExamination = () => {
-    if (!activeExam.test) return;
-    const uid = getExamSessionUid(activeExam.test);
+    const currentExam = activeExamRef.current;
+    if (!currentExam.test) return;
+    const uid = getExamSessionUid(currentExam.test);
 
-    if (isDemoTestRecord(activeExam.test)) {
-      const session = initializeExamSession(activeExam.test, uid);
+    if (isDemoTestRecord(currentExam.test)) {
+      const session = initializeExamSession(currentExam.test, uid);
       const remainingSecs = Math.max(0, Math.floor((session.serverDeadlineMs - Date.now()) / 1000));
       autoSubmitAttemptedRef.current = false;
+      setExamSubmitError(null);
 
       setActiveExam(prev => ({
         ...prev,
@@ -1370,25 +1512,34 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
+    if (!uid || (lastAuthUidRef.current && uid !== lastAuthUidRef.current)) {
+      showActionBanner(
+        'info',
+        'आधिकारिक परीक्षा शुरू करने के लिए कृपया साइन इन करें। (Please sign in before starting an official test.)'
+      );
+      return;
+    }
+
     if (officialExamServerStatus !== 'ready') {
       showActionBanner('warning', OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
       return;
     }
 
-    if (!activeExam.startedAt || activeExam.serverDeadlineMs <= 0) {
+    if (!currentExam.startedAt || currentExam.serverDeadlineMs <= 0) {
       showActionBanner('error', 'Server exam session is missing. Please restart the assessment.');
       return;
     }
 
-    const syncedSession = syncSessionWithServerMetadata(activeExam.test, uid, {
+    const syncedSession = syncSessionWithServerMetadata(currentExam.test, uid, {
       sessionId: '',
-      testId: activeExam.test.id,
+      testId: currentExam.test.id,
       studentId: uid,
-      startedAt: activeExam.startedAt,
-      serverDeadlineMs: activeExam.serverDeadlineMs
+      startedAt: currentExam.startedAt,
+      serverDeadlineMs: currentExam.serverDeadlineMs
     });
-    const remainingSecs = Math.max(0, Math.floor((activeExam.serverDeadlineMs - Date.now()) / 1000));
+    const remainingSecs = Math.max(0, Math.floor((currentExam.serverDeadlineMs - Date.now()) / 1000));
     autoSubmitAttemptedRef.current = false;
+    setExamSubmitError(null);
 
     setActiveExam(prev => ({
       ...prev,
@@ -1416,16 +1567,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (prev.test) {
         const uid = getExamSessionUid(prev.test);
-        persistExamSession(prev.test.id, uid, {
-          testId: prev.test.id,
-          studentId: uid,
-          startedAt: prev.startedAt,
-          serverDeadlineMs: prev.serverDeadlineMs,
-          currentQuestionIndex: prev.currentQuestionIndex,
-          answers: newAnswers,
-          questionStates: newQuestionStates,
-          lastSavedAt: new Date().toISOString()
-        });
+        if (uid) {
+          persistExamSession(prev.test.id, uid, {
+            testId: prev.test.id,
+            studentId: uid,
+            startedAt: prev.startedAt,
+            serverDeadlineMs: prev.serverDeadlineMs,
+            currentQuestionIndex: prev.currentQuestionIndex,
+            answers: newAnswers,
+            questionStates: newQuestionStates,
+            lastSavedAt: new Date().toISOString()
+          });
+        }
       }
 
       return {
@@ -1452,16 +1605,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (prev.test) {
         const uid = getExamSessionUid(prev.test);
-        persistExamSession(prev.test.id, uid, {
-          testId: prev.test.id,
-          studentId: uid,
-          startedAt: prev.startedAt,
-          serverDeadlineMs: prev.serverDeadlineMs,
-          currentQuestionIndex: prev.currentQuestionIndex,
-          answers: newAnswers,
-          questionStates: newQuestionStates,
-          lastSavedAt: new Date().toISOString()
-        });
+        if (uid) {
+          persistExamSession(prev.test.id, uid, {
+            testId: prev.test.id,
+            studentId: uid,
+            startedAt: prev.startedAt,
+            serverDeadlineMs: prev.serverDeadlineMs,
+            currentQuestionIndex: prev.currentQuestionIndex,
+            answers: newAnswers,
+            questionStates: newQuestionStates,
+            lastSavedAt: new Date().toISOString()
+          });
+        }
       }
 
       return {
@@ -1482,16 +1637,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (prev.test) {
         const uid = getExamSessionUid(prev.test);
-        persistExamSession(prev.test.id, uid, {
-          testId: prev.test.id,
-          studentId: uid,
-          startedAt: prev.startedAt,
-          serverDeadlineMs: prev.serverDeadlineMs,
-          currentQuestionIndex: prev.currentQuestionIndex,
-          answers: prev.answers,
-          questionStates: newQuestionStates,
-          lastSavedAt: new Date().toISOString()
-        });
+        if (uid) {
+          persistExamSession(prev.test.id, uid, {
+            testId: prev.test.id,
+            studentId: uid,
+            startedAt: prev.startedAt,
+            serverDeadlineMs: prev.serverDeadlineMs,
+            currentQuestionIndex: prev.currentQuestionIndex,
+            answers: prev.answers,
+            questionStates: newQuestionStates,
+            lastSavedAt: new Date().toISOString()
+          });
+        }
       }
 
       return {
@@ -1512,16 +1669,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (prev.test) {
         const uid = getExamSessionUid(prev.test);
-        persistExamSession(prev.test.id, uid, {
-          testId: prev.test.id,
-          studentId: uid,
-          startedAt: prev.startedAt,
-          serverDeadlineMs: prev.serverDeadlineMs,
-          currentQuestionIndex: index,
-          answers: prev.answers,
-          questionStates: updatedStates,
-          lastSavedAt: new Date().toISOString()
-        });
+        if (uid) {
+          persistExamSession(prev.test.id, uid, {
+            testId: prev.test.id,
+            studentId: uid,
+            startedAt: prev.startedAt,
+            serverDeadlineMs: prev.serverDeadlineMs,
+            currentQuestionIndex: index,
+            answers: prev.answers,
+            questionStates: updatedStates,
+            lastSavedAt: new Date().toISOString()
+          });
+        }
       }
 
       return {
@@ -1548,28 +1707,38 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
-  const submitTest = async () => {
-    if (isSubmittingRef.current) return;
+  const submitTest = async (): Promise<boolean> => {
+    if (isSubmittingRef.current) return false;
+    const currentExam = activeExamRef.current;
     const activeTestRef = activeExamTestRef.current;
-    if (!activeTestRef || !activeExam.test) return;
-    const uid = getExamSessionUid(activeTestRef);
+    if (!activeTestRef || !currentExam.test || currentExam.status !== 'in_progress') {
+      return false;
+    }
+
+    const answersSnapshot = { ...currentExam.answers };
+    const statesSnapshot = { ...currentExam.questionStates };
+    const startedAtSnapshot = currentExam.startedAt;
 
     if (isDemoTestRecord(activeTestRef)) {
+      const demoUid = getExamSessionUid(activeTestRef);
+      const mySubmitId = ++submissionAttemptIdRef.current;
       isSubmittingRef.current = true;
+      setIsSubmittingExam(true);
+      setExamSubmitError(null);
       try {
         const fullDemoTest = activeTestRef as Test;
         const demoAttempt: TestAttempt = {
           ...evaluateTestAttempt({
             test: fullDemoTest,
-            studentId: uid,
+            studentId: demoUid,
             studentName: 'Demo Preview Candidate',
-            answers: activeExam.answers,
-            questionStates: activeExam.questionStates,
-            startedAt: activeExam.startedAt
+            answers: answersSnapshot,
+            questionStates: statesSnapshot,
+            startedAt: startedAtSnapshot
           }),
           isDemo: true
         };
-        clearExamSession(fullDemoTest.id, uid);
+        clearExamSession(fullDemoTest.id, demoUid);
         setActiveExam(prev => ({
           ...prev,
           test: fullDemoTest,
@@ -1577,40 +1746,83 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           lastAttemptResult: demoAttempt,
           serverDeadlineMs: 0
         }));
+        return true;
       } finally {
-        isSubmittingRef.current = false;
+        if (submissionAttemptIdRef.current === mySubmitId) {
+          isSubmittingRef.current = false;
+          setIsSubmittingExam(false);
+        }
       }
-      return;
     }
 
-    isSubmittingRef.current = true;
-    try {
-      const {
-        attempt: attemptResult,
-        reviewTest,
-        profileSummary
-      } = await submitOfficialExamViaApi(activeTestRef.id, {
-        answers: activeExam.answers,
-        questionStates: activeExam.questionStates
+    const uid = auth.currentUser?.uid || '';
+    if (!uid || (lastAuthUidRef.current && uid !== lastAuthUidRef.current)) {
+      const authErr: ExamSubmitErrorState = {
+        message:
+          'आपका लॉगिन सत्र समाप्त हो गया है। कृपया पुनः साइन इन करें — आपके सभी उत्तर स्थानीय रूप से सुरक्षित हैं। (Your sign-in session is missing or expired. Please sign in again; your local answers are preserved.)',
+        code: 'auth_required',
+        retryable: true,
+        requiresReAuth: true
+      };
+      setExamSubmitError(authErr);
+      showActionBanner('error', authErr.message);
+      return false;
+    }
+
+    const requestAuthEpoch = authEpochRef.current;
+    const requestExamEpoch = examSessionEpochRef.current;
+    const mySubmitId = ++submissionAttemptIdRef.current;
+    const isStillValidCommit = () =>
+      isExamMutationStillValid({
+        requestAuthEpoch,
+        currentAuthEpoch: authEpochRef.current,
+        requestUid: uid,
+        currentAuthUid: auth.currentUser?.uid,
+        requestExamSessionEpoch: requestExamEpoch,
+        currentExamSessionEpoch: examSessionEpochRef.current
       });
 
+    const applySubmittedOfficialResult = (params: {
+      attemptResult: TestAttempt;
+      reviewTest: Test;
+      profileSummary?: {
+        totalTestsAttempted: number;
+        totalQuestionsSolved: number;
+        averageAccuracy: number;
+        lifetimePoints: number;
+        currentDailyPoints: number;
+        currentWeeklyPoints: number;
+      };
+    }) => {
+      const { attemptResult, reviewTest, profileSummary } = params;
       clearExamSession(activeTestRef.id, uid);
-      const nextCompletedAttempts = [
-        attemptResult,
-        ...completedAttempts.filter(a => a.testId !== attemptResult.testId && a.id !== attemptResult.id)
-      ];
-      setCompletedAttempts(nextCompletedAttempts);
+      let resolvedMeanAccuracy = profileSummary?.averageAccuracy ?? 0;
+      setCompletedAttempts(prev => {
+        const nextAttempts = [
+          attemptResult,
+          ...prev.filter(a => a.testId !== attemptResult.testId && a.id !== attemptResult.id)
+        ];
+        if (nextAttempts.length > 0) {
+          resolvedMeanAccuracy =
+            Math.round(
+              (nextAttempts.reduce((acc, a) => acc + (Number(a.accuracy) || 0), 0) /
+                nextAttempts.length) *
+                10
+            ) / 10;
+        }
+        return nextAttempts;
+      });
 
-      // Refresh public leaderboards cleanly after server-side submission
       fetchLeaderboardEntries()
         .then(lbDocs => {
+          if (!isStillValidCommit()) return;
           latestLeaderboardDocsRef.current = lbDocs;
           const computed = computeLeaderboardsFromDocs(lbDocs, platformSettings);
           latestRankMapRef.current = computed.rankByStudentId;
           setDailyLeaderboardState(computed.daily);
           setWeeklyLeaderboardState(computed.weekly);
           setGlobalLeaderboardState(computed.global);
-          const standing = uid ? computed.rankByStudentId[uid] : undefined;
+          const standing = computed.rankByStudentId[uid];
           if (standing) {
             setStudentProfile(prev => ({
               ...prev,
@@ -1623,16 +1835,6 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         .catch(() => {});
 
       const pointsEarned = Math.round(attemptResult.obtainedMarks * 10);
-      const computedMeanAccuracy =
-        nextCompletedAttempts.length > 0
-          ? Math.round(
-              (nextCompletedAttempts.reduce((acc, a) => acc + (Number(a.accuracy) || 0), 0) /
-                nextCompletedAttempts.length) *
-                10
-            ) / 10
-          : profileSummary?.averageAccuracy ?? 0;
-
-      // Reflect server-graded attempt metrics immediately in local profile state
       setStudentProfile(prev => {
         const newTotal = profileSummary?.totalTestsAttempted ?? prev.totalTestsAttempted + 1;
         const newPoints = profileSummary?.lifetimePoints ?? prev.lifetimePoints + pointsEarned;
@@ -1647,7 +1849,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           ...prev,
           totalTestsAttempted: newTotal,
           totalQuestionsSolved: newSolved,
-          averageAccuracy: computedMeanAccuracy,
+          averageAccuracy: resolvedMeanAccuracy,
           lifetimePoints: newPoints,
           currentDailyPoints: newDailyPoints,
           currentWeeklyPoints: newWeeklyPoints,
@@ -1664,7 +1866,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
       });
 
-      // Reveal full Test (with correctAnswer & explanation) ONLY now that server grading succeeded
+      setExamSubmitError(null);
       activeExamTestRef.current = reviewTest;
       setActiveExam(prev => ({
         ...prev,
@@ -1673,35 +1875,123 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         lastAttemptResult: attemptResult,
         serverDeadlineMs: 0
       }));
-    } catch (error: unknown) {
-      const rawMsg = error instanceof Error ? error.message : '';
-      const msg = sanitizeStudentFacingError(
-        rawMsg,
-        'परीक्षा सबमिट करने में त्रुटि हुई। कृपया पुनः प्रयास करें। (Unable to submit official assessment right now.)'
+    };
+
+    isSubmittingRef.current = true;
+    setIsSubmittingExam(true);
+    setExamSubmitError(null);
+    try {
+      const {
+        attempt: attemptResult,
+        reviewTest,
+        profileSummary
+      } = await submitOfficialExamViaApi(
+        activeTestRef.id,
+        {
+          answers: answersSnapshot,
+          questionStates: statesSnapshot
+        },
+        { expectedUid: uid }
       );
-      showActionBanner('error', msg);
+
+      if (!isStillValidCommit()) {
+        return false;
+      }
+
+      applySubmittedOfficialResult({ attemptResult, reviewTest, profileSummary });
+      return true;
+    } catch (error: unknown) {
+      if (!isStillValidCommit()) {
+        return false;
+      }
+
+      const fallbackMessage =
+        'परीक्षा सबमिट करने में अस्थायी समस्या हुई। आपके उत्तर सुरक्षित सहेजे गए हैं, कृपया पुनः प्रयास करें। (Unable to submit official assessment right now. Your answers remain saved locally; please retry.)';
+      const recovery = resolveSubmitFailureRecovery(error, fallbackMessage);
+
+      if (recovery.shouldMarkServerUnavailable) {
+        setOfficialExamServerStatus('unavailable');
+        setAdminSdkConfigured(false);
+      }
+
+      // If server confirms submission was ALREADY recorded (e.g. response lost on disconnect or submitted in another tab),
+      // reconcile authoritative result rather than trapping the student in the exam screen.
+      if (recovery.shouldAttemptSubmittedReconciliation) {
+        try {
+          const recovered = await fetchOfficialExamReviewViaApi(activeTestRef.id, { expectedUid: uid });
+          if (!isStillValidCommit()) return false;
+          applySubmittedOfficialResult({
+            attemptResult: recovered.attempt,
+            reviewTest: recovered.test
+          });
+          showActionBanner(
+            'info',
+            'आपकी परीक्षा पहले ही सर्वर पर सफलतापूर्वक सबमिट हो चुकी है — आपका आधिकारिक परिणाम दिखाया जा रहा है। (Your attempt was already recorded on the server — displaying your official result.)'
+          );
+          return true;
+        } catch {
+          if (!isStillValidCommit()) return false;
+          const recordedAttempt = await checkStudentAttempted(activeTestRef.id, uid).catch(() => null);
+          if (!isStillValidCommit()) return false;
+          if (recordedAttempt && recordedAttempt.studentId === uid) {
+            clearExamSession(activeTestRef.id, uid);
+            setCompletedAttempts(prev => [
+              recordedAttempt,
+              ...prev.filter(a => a.testId !== recordedAttempt.testId && a.id !== recordedAttempt.id)
+            ]);
+            examSessionEpochRef.current += 1;
+            activeExamTestRef.current = null;
+            setExamSubmitError(null);
+            setActiveExam(createIdleActiveExamState());
+            setActiveSection('student-performance');
+            showActionBanner(
+              'info',
+              'आपकी परीक्षा पहले ही सर्वर पर सबमिट हो चुकी है। आप अपना स्कोरकार्ड प्रदर्शन अनुभाग में देख सकते हैं। (Your attempt was already submitted; view your scorecard in Performance.)'
+            );
+            return true;
+          }
+        }
+      }
+
+      // Preserve local draft answers on all retryable failures (disconnect, timeout, 401, 503, 5xx)
+      setExamSubmitError({
+        message: recovery.message,
+        code: recovery.code,
+        retryable: recovery.retryable,
+        requiresReAuth: recovery.requiresReAuth
+      });
+      showActionBanner('error', recovery.message);
+      return false;
     } finally {
-      isSubmittingRef.current = false;
+      if (submissionAttemptIdRef.current === mySubmitId) {
+        isSubmittingRef.current = false;
+        setIsSubmittingExam(false);
+      }
     }
   };
 
   const cancelExam = () => {
-    if (activeExam.test) {
-      const uid = getExamSessionUid(activeExam.test);
-      clearExamSession(activeExam.test.id, uid);
+    const currentExam = activeExamRef.current;
+    if (currentExam.test) {
+      const uid = getExamSessionUid(currentExam.test);
+      const isSubmittedOrDemo =
+        isDemoTestRecord(currentExam.test) ||
+        currentExam.status === 'submitted' ||
+        currentExam.status === 'review';
+      const hasExpiredDeadSession = examSubmitError?.code === 'deadline_expired';
+      const hasNoDraftAnswers = Object.keys(currentExam.answers).length === 0;
+      if (uid && (isSubmittedOrDemo || hasExpiredDeadSession || hasNoDraftAnswers)) {
+        clearExamSession(currentExam.test.id, uid);
+      }
     }
+    examSessionEpochRef.current += 1;
+    submissionAttemptIdRef.current += 1;
+    isSubmittingRef.current = false;
+    autoSubmitAttemptedRef.current = false;
+    setIsSubmittingExam(false);
+    setExamSubmitError(null);
     activeExamTestRef.current = null;
-    setActiveExam({
-      test: null,
-      status: 'idle',
-      currentQuestionIndex: 0,
-      answers: {},
-      questionStates: {},
-      remainingSeconds: 0,
-      lastAttemptResult: null,
-      serverDeadlineMs: 0,
-      startedAt: ''
-    });
+    setActiveExam(createIdleActiveExamState());
     setActiveSection('home');
   };
 
@@ -3300,6 +3590,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         subjects,
         allStudents,
         activeExam,
+        isSubmittingExam,
+        examSubmitError,
+        clearExamSubmitError,
         startTestInstructions,
         beginExamination,
         selectAnswer,
