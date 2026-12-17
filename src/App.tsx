@@ -6,35 +6,43 @@ import { Hero } from './components/Hero';
 import { QuickCategories } from './components/QuickCategories';
 import { NewTestsSection } from './components/NewTestsSection';
 import { LeaderboardSection } from './components/LeaderboardSection';
-import { SearchModal } from './components/SearchModal';
 import { Footer } from './components/Footer';
+import { lazyWithRetry } from './lib/lazyWithRetry';
+import {
+  ChunkLoadErrorBoundary,
+  ModalLoadingFallback,
+  RouteLoadingFallback
+} from './components/Common/ChunkRecovery';
+
+// Deferred Modals (loaded only when opened)
+const SearchModal = lazyWithRetry(() => import('./components/SearchModal').then(({ SearchModal }) => ({ default: SearchModal })));
+const AuthModal = lazyWithRetry(() => import('./components/Auth/AuthModal').then(({ AuthModal }) => ({ default: AuthModal })));
+const RoleSelectionModal = lazyWithRetry(() => import('./components/Auth/RoleSelectionModal').then(({ RoleSelectionModal }) => ({ default: RoleSelectionModal })));
 
 // Student Panel Components
-const StudentLayout = React.lazy(() => import('./components/StudentPanel/StudentLayout').then(({ StudentLayout }) => ({ default: StudentLayout }))); 
-const StudentDashboardHome = React.lazy(() => import('./components/StudentPanel/StudentDashboardHome').then(({ StudentDashboardHome }) => ({ default: StudentDashboardHome }))); 
-const StudentPractice = React.lazy(() => import('./components/StudentPanel/StudentPractice').then(({ StudentPractice }) => ({ default: StudentPractice }))); 
-const StudentPerformance = React.lazy(() => import('./components/StudentPanel/StudentPerformance').then(({ StudentPerformance }) => ({ default: StudentPerformance }))); 
-const StudentPreviousRank = React.lazy(() => import('./components/StudentPanel/StudentPreviousRank').then(({ StudentPreviousRank }) => ({ default: StudentPreviousRank }))); 
-const StudentBookmarks = React.lazy(() => import('./components/StudentPanel/StudentBookmarks').then(({ StudentBookmarks }) => ({ default: StudentBookmarks }))); 
-const StudentProfileSettings = React.lazy(() => import('./components/StudentPanel/StudentProfileSettings').then(({ StudentProfileSettings }) => ({ default: StudentProfileSettings }))); 
+const StudentLayout = lazyWithRetry(() => import('./components/StudentPanel/StudentLayout').then(({ StudentLayout }) => ({ default: StudentLayout }))); 
+const StudentDashboardHome = lazyWithRetry(() => import('./components/StudentPanel/StudentDashboardHome').then(({ StudentDashboardHome }) => ({ default: StudentDashboardHome }))); 
+const StudentPractice = lazyWithRetry(() => import('./components/StudentPanel/StudentPractice').then(({ StudentPractice }) => ({ default: StudentPractice }))); 
+const StudentPerformance = lazyWithRetry(() => import('./components/StudentPanel/StudentPerformance').then(({ StudentPerformance }) => ({ default: StudentPerformance }))); 
+const StudentPreviousRank = lazyWithRetry(() => import('./components/StudentPanel/StudentPreviousRank').then(({ StudentPreviousRank }) => ({ default: StudentPreviousRank }))); 
+const StudentBookmarks = lazyWithRetry(() => import('./components/StudentPanel/StudentBookmarks').then(({ StudentBookmarks }) => ({ default: StudentBookmarks }))); 
+const StudentProfileSettings = lazyWithRetry(() => import('./components/StudentPanel/StudentProfileSettings').then(({ StudentProfileSettings }) => ({ default: StudentProfileSettings }))); 
 
 // Exam Engine Components
-const TestInstructions = React.lazy(() => import('./components/ExamEngine/TestInstructions').then(({ TestInstructions }) => ({ default: TestInstructions }))); 
-const ExaminationScreen = React.lazy(() => import('./components/ExamEngine/ExaminationScreen').then(({ ExaminationScreen }) => ({ default: ExaminationScreen }))); 
-const TestResultScreen = React.lazy(() => import('./components/ExamEngine/TestResultScreen').then(({ TestResultScreen }) => ({ default: TestResultScreen }))); 
+const TestInstructions = lazyWithRetry(() => import('./components/ExamEngine/TestInstructions').then(({ TestInstructions }) => ({ default: TestInstructions }))); 
+const ExaminationScreen = lazyWithRetry(() => import('./components/ExamEngine/ExaminationScreen').then(({ ExaminationScreen }) => ({ default: ExaminationScreen }))); 
+const TestResultScreen = lazyWithRetry(() => import('./components/ExamEngine/TestResultScreen').then(({ TestResultScreen }) => ({ default: TestResultScreen }))); 
 
 // Teacher & Admin Panels + Auth Guards
-const TeacherDashboard = React.lazy(() => import('./components/TeacherPanel/TeacherDashboard').then(({ TeacherDashboard }) => ({ default: TeacherDashboard }))); 
-const AdminDashboard = React.lazy(() => import('./components/AdminPanel/AdminDashboard').then(({ AdminDashboard }) => ({ default: AdminDashboard }))); 
-import { AuthModal } from './components/Auth/AuthModal';
-const TeacherPendingScreen = React.lazy(() => import('./components/Auth/TeacherPendingScreen').then(({ TeacherPendingScreen }) => ({ default: TeacherPendingScreen }))); 
-import { RoleSelectionModal } from './components/Auth/RoleSelectionModal';
-const AccessDeniedPage = React.lazy(() => import('./components/Auth/AccessDeniedPage').then(({ AccessDeniedPage }) => ({ default: AccessDeniedPage }))); 
-const SuspendedAccountScreen = React.lazy(() => import('./components/Auth/SuspendedAccountScreen').then(({ SuspendedAccountScreen }) => ({ default: SuspendedAccountScreen }))); 
-const AboutUsPage = React.lazy(() => import('./components/Pages/AboutUsPage').then(({ AboutUsPage }) => ({ default: AboutUsPage }))); 
-const ContactUsPage = React.lazy(() => import('./components/Pages/ContactUsPage').then(({ ContactUsPage }) => ({ default: ContactUsPage }))); 
-const PrivacyPolicyPage = React.lazy(() => import('./components/Pages/PrivacyPolicyPage').then(({ PrivacyPolicyPage }) => ({ default: PrivacyPolicyPage }))); 
-const NotFoundPage = React.lazy(() => import('./components/Pages/NotFoundPage').then(({ NotFoundPage }) => ({ default: NotFoundPage }))); 
+const TeacherDashboard = lazyWithRetry(() => import('./components/TeacherPanel/TeacherDashboard').then(({ TeacherDashboard }) => ({ default: TeacherDashboard }))); 
+const AdminDashboard = lazyWithRetry(() => import('./components/AdminPanel/AdminDashboard').then(({ AdminDashboard }) => ({ default: AdminDashboard }))); 
+const TeacherPendingScreen = lazyWithRetry(() => import('./components/Auth/TeacherPendingScreen').then(({ TeacherPendingScreen }) => ({ default: TeacherPendingScreen }))); 
+const AccessDeniedPage = lazyWithRetry(() => import('./components/Auth/AccessDeniedPage').then(({ AccessDeniedPage }) => ({ default: AccessDeniedPage }))); 
+const SuspendedAccountScreen = lazyWithRetry(() => import('./components/Auth/SuspendedAccountScreen').then(({ SuspendedAccountScreen }) => ({ default: SuspendedAccountScreen }))); 
+const AboutUsPage = lazyWithRetry(() => import('./components/Pages/AboutUsPage').then(({ AboutUsPage }) => ({ default: AboutUsPage }))); 
+const ContactUsPage = lazyWithRetry(() => import('./components/Pages/ContactUsPage').then(({ ContactUsPage }) => ({ default: ContactUsPage }))); 
+const PrivacyPolicyPage = lazyWithRetry(() => import('./components/Pages/PrivacyPolicyPage').then(({ PrivacyPolicyPage }) => ({ default: PrivacyPolicyPage }))); 
+const NotFoundPage = lazyWithRetry(() => import('./components/Pages/NotFoundPage').then(({ NotFoundPage }) => ({ default: NotFoundPage }))); 
 import { applyPageSeo } from './lib/seo';
 import { resolvePublicPath } from './lib/routing';
 
@@ -65,16 +73,11 @@ function MainAppContent() {
   const {
     activeSection,
     activeExam,
-    isAuthModalOpen,
-    closeAuthModal,
-    authModalMode,
     firebaseUser,
     verifiedRole,
     accountStatus,
     teacherStatus,
-    authLoading,
-    actionBanner,
-    dismissActionBanner
+    authLoading
   } = useQuiz();
 
   React.useEffect(() => {
@@ -98,19 +101,13 @@ function MainAppContent() {
           <SuspendedAccountScreen />
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
 
   // If candidate is in the middle of a test cycle
   if (activeExam.status === 'instructions') {
-    return (
-      <>
-        <TestInstructions />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
-      </>
-    );
+    return <TestInstructions />;
   }
 
   if (activeExam.status === 'in_progress') {
@@ -118,12 +115,7 @@ function MainAppContent() {
   }
 
   if (activeExam.status === 'submitted' || activeExam.status === 'review') {
-    return (
-      <>
-        <TestResultScreen />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
-      </>
-    );
+    return <TestResultScreen />;
   }
 
   const isProtectedRoute =
@@ -133,12 +125,7 @@ function MainAppContent() {
     PROTECTED_PRIVATE_STUDENT_SECTIONS.has(activeSection);
 
   if (authLoading && isProtectedRoute) {
-    return (
-      <>
-        <AuthVerificationLoader />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
-      </>
-    );
+    return <AuthVerificationLoader />;
   }
 
   // Block suspended accounts from any protected route
@@ -150,7 +137,6 @@ function MainAppContent() {
           <SuspendedAccountScreen />
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -171,7 +157,6 @@ function MainAppContent() {
           )}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -196,7 +181,6 @@ function MainAppContent() {
           )}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -215,7 +199,6 @@ function MainAppContent() {
           )}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -230,7 +213,6 @@ function MainAppContent() {
             <AccessDeniedPage requiredRole="student" attemptedSection={resolvePublicPath(activeSection)} />
           </main>
           <Footer />
-          <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
         </div>
       );
     }
@@ -248,7 +230,6 @@ function MainAppContent() {
           {activeSection === 'student-bookmarks' && <StudentBookmarks />}
           {activeSection === 'student-profile' && <StudentProfileSettings />}
         </StudentLayout>
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -264,7 +245,6 @@ function MainAppContent() {
           {activeSection === 'privacy-policy' && <PrivacyPolicyPage />}
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -277,7 +257,6 @@ function MainAppContent() {
           <NotFoundPage />
         </main>
         <Footer />
-        <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
       </div>
     );
   }
@@ -293,7 +272,6 @@ function MainAppContent() {
         <LeaderboardSection />
       </main>
       <Footer />
-      <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
     </div>
   );
 }
@@ -363,14 +341,47 @@ const ProfileSyncBanner: React.FC = () => {
   );
 };
 
+const LazyModalsLayer: React.FC = () => {
+  const {
+    isAuthModalOpen,
+    closeAuthModal,
+    authModalMode,
+    isSearchOpen,
+    isRoleSelectionModalOpen
+  } = useQuiz();
+
+  return (
+    <>
+      {isAuthModalOpen && (
+        <React.Suspense fallback={<ModalLoadingFallback />}>
+          <AuthModal isOpen={isAuthModalOpen} onClose={closeAuthModal} initialMode={authModalMode} />
+        </React.Suspense>
+      )}
+      {isSearchOpen && (
+        <React.Suspense fallback={<ModalLoadingFallback />}>
+          <SearchModal />
+        </React.Suspense>
+      )}
+      {isRoleSelectionModalOpen && (
+        <React.Suspense fallback={<ModalLoadingFallback />}>
+          <RoleSelectionModal />
+        </React.Suspense>
+      )}
+    </>
+  );
+};
+
 export function App() {
   return (
     <QuizProvider>
-      <React.Suspense fallback={<div role="status">Loading page…</div>}><MainAppContent /></React.Suspense>
+      <ChunkLoadErrorBoundary>
+        <React.Suspense fallback={<RouteLoadingFallback />}>
+          <MainAppContent />
+        </React.Suspense>
+        <LazyModalsLayer />
+      </ChunkLoadErrorBoundary>
       <ProfileSyncBanner />
       <GlobalActionBanner />
-      <SearchModal />
-      <RoleSelectionModal />
     </QuizProvider>
   );
 }

@@ -99,7 +99,7 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Test connection on boot
+// Optional manual connection check helper (avoid eager server round-trip on boot)
 export async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -109,8 +109,6 @@ export async function testConnection() {
     }
   }
 }
-
-testConnection();
 
 export function getFriendlyAuthError(err: unknown): string {
   return formatFriendlyAuthError(err, { emailPasswordEnabled: isEmailPasswordAuthEnabled() });

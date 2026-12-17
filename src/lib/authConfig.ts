@@ -1,5 +1,38 @@
 import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz.ts';
-import { stripUndefinedDeep } from './questionPersistence.ts';
+
+export const ROOT_OWNER_EMAIL = 'sandeepgarg6375494692@gmail.com';
+
+export function isRootOwnerEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === ROOT_OWNER_EMAIL;
+}
+
+export function isVerifiedRootOwner(
+  user?: { email?: string | null; emailVerified?: boolean | null } | null
+): boolean {
+  return Boolean(user && isRootOwnerEmail(user.email) && user.emailVerified === true);
+}
+
+/**
+ * Recursively strips `undefined` properties from objects and arrays so
+ * Firestore `setDoc` / `updateDoc` never throws `Unsupported field value: undefined`.
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter(item => item !== undefined)
+      .map(item => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
 
 /**
  * Public client feature flag controlling whether Email/Password Sign-In,

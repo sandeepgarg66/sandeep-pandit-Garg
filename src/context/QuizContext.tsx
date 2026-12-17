@@ -48,18 +48,13 @@ import {
   type UpdateData,
   type DocumentData
 } from 'firebase/firestore';
-import {
-  apiChangeUserRole,
-  apiChangeUserStatus,
-  apiDeleteUserAccount,
-  apiFetchAuthMetadata,
-  apiReviewTeacherRequest
-} from '../lib/adminRoleApi';
-import { isVerifiedRootOwner, type RoleActionId } from '../lib/roleManagementRules';
+import type { RoleActionId } from '../lib/roleManagementRules';
 import {
   buildOnboardingPayloads,
+  isVerifiedRootOwner,
   PROFILE_SYNC_RETRY_MESSAGE,
-  resolveAccountAccessState
+  resolveAccountAccessState,
+  stripUndefinedDeep
 } from '../lib/authConfig';
 import { hydrateStudentProfileFromSources } from '../lib/studentMetrics';
 import {
@@ -131,13 +126,6 @@ import {
   fetchRealUsers,
   normalizeTestRecord
 } from '../lib/productionDataService';
-import {
-  isValidMcqForPersistence,
-  prepareBulkQuestionsBatch,
-  prepareAppendQuestionsToTest,
-  sanitizeQuestionForFirestore,
-  stripUndefinedDeep
-} from '../lib/questionPersistence';
 import {
   DEFAULT_QUESTION_MARKS,
   calculateTestTotalMarks,
@@ -691,7 +679,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               fetchRealAuditLogs(),
               fetchRealUsers(),
               fetchAllTestAttempts(),
-              apiFetchAuthMetadata().catch(() => ({ adminSdkConfigured: false, metadata: {} }))
+              import('../lib/adminRoleApi')
+                .then(({ apiFetchAuthMetadata }) => apiFetchAuthMetadata())
+                .catch(() => ({ adminSdkConfigured: false, metadata: {} }))
             ]);
           if (!isMounted) return;
           const realStudents = await fetchRealStudents({
@@ -2138,6 +2128,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       showActionBanner('error', msg);
       throw new Error(msg);
     }
+    const { isValidMcqForPersistence, sanitizeQuestionForFirestore } = await import(
+      '../lib/questionPersistence'
+    );
     if (!isValidMcqForPersistence(q)) {
       const msg = 'कृपया प्रश्न, 4 वैध विकल्प (A–D, बिना Option E के) और सही उत्तर कुंजी (A–D) दर्ज करें। (Invalid MCQ options or missing answer key.)';
       showActionBanner('error', msg);
@@ -2193,6 +2186,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       firebaseUser?.email ||
       (currentRole === 'admin' ? 'Administrator' : 'Faculty Educator');
 
+    const { prepareBulkQuestionsBatch } = await import('../lib/questionPersistence');
     const prepared = prepareBulkQuestionsBatch(
       newQuestions,
       questions,
@@ -2291,6 +2285,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       firebaseUser?.email ||
       (callerIsAdmin ? 'Administrator' : 'Faculty Educator');
 
+    const { prepareAppendQuestionsToTest } = await import('../lib/questionPersistence');
     const prepared = prepareAppendQuestionsToTest({
       targetTest,
       incomingQuestions: newQs,
@@ -2410,6 +2405,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           }
         : previousQuestion?.options
     };
+    const { isValidMcqForPersistence } = await import('../lib/questionPersistence');
     if (!isValidMcqForPersistence(mergedCandidate)) {
       const msg =
         'कृपया मान्य प्रश्न, 4 रिक्त-रहित विकल्प (A–D, बिना Option E के) और सही उत्तर (A–D) दर्ज करें। (Question requires valid statement, options A–D, and answer key.)';
@@ -2534,6 +2530,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw new Error(msg);
     }
 
+    const { isValidMcqForPersistence, sanitizeQuestionForFirestore } = await import(
+      '../lib/questionPersistence'
+    );
     const seenQIds = new Set<string>();
     for (const q of rawQuestions) {
       if (!isValidMcqForPersistence(q)) {
@@ -2975,15 +2974,29 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw new Error('Test questions are not hydrated yet; reload before saving updates.');
     }
 
+    let normalizedQuestionsUpdate: Question[] | undefined;
     if (Array.isArray(updatedData.questions)) {
       if (updatedData.questions.length > MAX_TOTAL_TEST_QUESTIONS) {
         throw new Error(`Maximum ${MAX_TOTAL_TEST_QUESTIONS} questions allowed per assessment.`);
       }
+      const { isValidMcqForPersistence, sanitizeQuestionForFirestore } = await import(
+        '../lib/questionPersistence'
+      );
       for (const q of updatedData.questions) {
         if (!isValidMcqForPersistence(q)) {
           throw new Error('All questions require valid statement, options A–D (no Option E), and answer key A–D.');
         }
       }
+      normalizedQuestionsUpdate = updatedData.questions.map(q =>
+        sanitizeQuestionForFirestore(
+          q,
+          q.createdBy || existingTest.createdBy,
+          q.createdByName || existingTest.teacherName || 'Educator',
+          {
+            testId: existingTest.id
+          }
+        )
+      );
     }
 
     // Preserve 'Draft' when teacher updates an unsubmitted Draft; otherwise reset to Pending Approval.
@@ -2995,19 +3008,6 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     let newApprovalStatus: 'Pending' | 'Approved' | 'Rejected' = isSysAdmin
       ? updatedData.approvalStatus || existingTest.approvalStatus || 'Approved'
       : 'Pending';
-
-    const normalizedQuestionsUpdate = Array.isArray(updatedData.questions)
-      ? updatedData.questions.map(q =>
-          sanitizeQuestionForFirestore(
-            q,
-            q.createdBy || existingTest.createdBy,
-            q.createdByName || existingTest.teacherName || 'Educator',
-            {
-              testId: existingTest.id
-            }
-          )
-        )
-      : undefined;
 
     const sanitized: Partial<Test> = stripUndefinedDeep({
       ...updatedData,
@@ -3167,6 +3167,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const refreshAdminDirectoryData = async () => {
     if (verifiedRole !== 'admin' || accountStatus === 'Suspended') return;
+    const { apiFetchAuthMetadata } = await import('../lib/adminRoleApi');
     const [realUsers, realTeachers, realLogs, realNotifs, allAttempts, lbDocs, authMeta] = await Promise.all([
       fetchRealUsers(),
       fetchRealTeachers(),
@@ -3201,6 +3202,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     reason?: string;
     confirmAdminPrivilegeChange?: boolean;
   }) => {
+    const { apiChangeUserRole } = await import('../lib/adminRoleApi');
     const res = await apiChangeUserRole(params);
     await refreshAdminDirectoryData();
     if (auth.currentUser?.uid === params.targetUid) {
@@ -3214,6 +3216,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     newStatus: 'Active' | 'Suspended';
     reason?: string;
   }) => {
+    const { apiChangeUserStatus } = await import('../lib/adminRoleApi');
     const res = await apiChangeUserStatus(params);
     await refreshAdminDirectoryData();
     return { customClaimsSynced: res.customClaimsSynced, auditLog: res.auditLog };
@@ -3225,6 +3228,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     reason?: string;
     confirmAdminPrivilegeChange?: boolean;
   }) => {
+    const { apiReviewTeacherRequest } = await import('../lib/adminRoleApi');
     const res = await apiReviewTeacherRequest(params);
     await refreshAdminDirectoryData();
     return { customClaimsSynced: res.customClaimsSynced, auditLog: res.auditLog };
@@ -3235,6 +3239,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     confirmDelete: boolean;
     reason?: string;
   }) => {
+    const { apiDeleteUserAccount } = await import('../lib/adminRoleApi');
     const res = await apiDeleteUserAccount(params);
     await refreshAdminDirectoryData();
     return { auditLog: res.auditLog };

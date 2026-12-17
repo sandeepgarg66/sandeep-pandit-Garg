@@ -1,4 +1,5 @@
 import type { Question, QuestionOptionKey, Test, TestStatus } from '../types/quiz.ts';
+import { stripUndefinedDeep } from './authConfig.ts';
 import { normalizeStatementKey } from './questionParser.ts';
 import {
   DEFAULT_QUESTION_MARKS,
@@ -8,29 +9,9 @@ import {
 } from './questionMarks.ts';
 import { MAX_TOTAL_TEST_QUESTIONS } from './testAnswerKeys.ts';
 
-const OPTION_E_LEAK_REGEX = /\b(?:option\s*e|unattempted|no\s*response|skip\s*question)\b|अनुत्तरित/i;
+export { stripUndefinedDeep };
 
-/**
- * Recursively strips `undefined` properties from objects and arrays so
- * Firestore `setDoc` / `updateDoc` never throws `Unsupported field value: undefined`.
- */
-export function stripUndefinedDeep<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value
-      .filter(item => item !== undefined)
-      .map(item => stripUndefinedDeep(item)) as unknown as T;
-  }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefinedDeep(v);
-      }
-    }
-    return out as T;
-  }
-  return value;
-}
+const OPTION_E_LEAK_REGEX = /\b(?:option\s*e|unattempted|no\s*response|skip\s*question)\b|अनुत्तरित/i;
 
 export function isValidMcqForPersistence(q: Partial<Question> | null | undefined): boolean {
   if (!q) return false;
