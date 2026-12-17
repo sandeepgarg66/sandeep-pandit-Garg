@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { User, Key, Check, Save, AlertTriangle, ShieldCheck } from 'lucide-react';
 import {
   updateProfile,
@@ -13,41 +13,234 @@ import { hasPasswordProviderLinked, isEmailPasswordAuthEnabled } from '../../lib
 import { stripUndefinedDeep } from '../../lib/questionPersistence';
 import { SafeAvatar } from '../Common/SafeAvatar';
 
+export const DEFAULT_EXAM_TARGET = 'UPSC CSE & State PSC Prelims';
+export const DEFAULT_NOTIFICATIONS_ENABLED = true;
+export const MAX_PROFILE_NAME_LENGTH = 120;
+
+export const SUPPORTED_EXAM_TARGETS = [
+  'UPSC CSE & State PSC Prelims',
+  'SSC CGL & Tier 1/2 Exams',
+  'Judicial Services Examination',
+  'Defense (CDS, NDA, AFCAT)'
+] as const;
+
+export interface ResolvedUserPreferences {
+  examTarget: string;
+  notificationsEnabled: boolean;
+}
+
+export function resolveLoadedUserPreferences(
+  userDocData: Record<string, unknown> | null | undefined
+): ResolvedUserPreferences {
+  if (!userDocData || typeof userDocData !== 'object') {
+    return {
+      examTarget: DEFAULT_EXAM_TARGET,
+      notificationsEnabled: DEFAULT_NOTIFICATIONS_ENABLED
+    };
+  }
+  const rawTarget =
+    typeof userDocData.examTarget === 'string' ? userDocData.examTarget.trim() : '';
+  const examTarget = (SUPPORTED_EXAM_TARGETS as readonly string[]).includes(rawTarget)
+    ? rawTarget
+    : DEFAULT_EXAM_TARGET;
+  const notificationsEnabled =
+    typeof userDocData.notificationsEnabled === 'boolean'
+      ? userDocData.notificationsEnabled
+      : DEFAULT_NOTIFICATIONS_ENABLED;
+
+  return { examTarget, notificationsEnabled };
+}
+
+export function buildStudentPreferencesPayload(params: {
+  uid: string;
+  existingData?: Record<string, unknown> | null;
+  authEmail?: string | null;
+  fallbackEmail?: string | null;
+  name: string;
+  examTarget?: string | null;
+  notificationsEnabled?: boolean | null;
+  nowIso?: string;
+}): Record<string, unknown> {
+  const existing =
+    params.existingData && typeof params.existingData === 'object' ? params.existingData : {};
+  const trimmedName = params.name.trim().slice(0, MAX_PROFILE_NAME_LENGTH);
+  const existingId = typeof existing.id === 'string' ? existing.id : params.uid;
+  const existingUid = typeof existing.uid === 'string' ? existing.uid : params.uid;
+  const existingEmail = typeof existing.email === 'string' ? existing.email.trim() : '';
+  const fallbackAuthEmail = typeof params.authEmail === 'string' ? params.authEmail.trim() : '';
+  const fallbackUiEmail = typeof params.fallbackEmail === 'string' ? params.fallbackEmail.trim() : '';
+  const resolvedEmail = (existingEmail || fallbackAuthEmail || fallbackUiEmail || '').slice(0, 256);
+
+  const existingRole = existing.role;
+  const resolvedRole =
+    existingRole === 'admin' || existingRole === 'teacher' || existingRole === 'student'
+      ? existingRole
+      : 'student';
+
+  const rawTarget = typeof params.examTarget === 'string' ? params.examTarget.trim() : '';
+  const resolvedExamTarget = (SUPPORTED_EXAM_TARGETS as readonly string[]).includes(rawTarget)
+    ? rawTarget
+    : DEFAULT_EXAM_TARGET;
+
+  const resolvedNotifications =
+    typeof params.notificationsEnabled === 'boolean'
+      ? params.notificationsEnabled
+      : DEFAULT_NOTIFICATIONS_ENABLED;
+
+  return stripUndefinedDeep({
+    id: existingId,
+    uid: existingUid,
+    email: resolvedEmail,
+    role: resolvedRole,
+    name: trimmedName,
+    displayName: trimmedName,
+    examTarget: resolvedExamTarget,
+    notificationsEnabled: resolvedNotifications,
+    updatedAt: params.nowIso || new Date().toISOString()
+  });
+}
+
+export function isPreferenceOperationStale(params: {
+  isMounted: boolean;
+  startEpoch: number;
+  currentEpoch: number;
+  targetUid: string;
+  currentActiveUid: string | null;
+  startedWithAuthUser: boolean;
+  currentAuthUid: string | null;
+}): boolean {
+  if (!params.isMounted) return true;
+  if (params.startEpoch !== params.currentEpoch) return true;
+  if (params.currentActiveUid !== params.targetUid) return true;
+  if (params.startedWithAuthUser && params.currentAuthUid !== params.targetUid) return true;
+  return false;
+}
+
 export const StudentProfileSettings: React.FC = () => {
   const { studentProfile, setStudentProfile, firebaseUser, showActionBanner } = useQuiz();
 
-  const [name, setName] = useState(studentProfile.name);
-  const [email, setEmail] = useState(studentProfile.email);
-  const [examTarget, setExamTarget] = useState('UPSC CSE & State PSC Prelims');
-  const [notifications, setNotifications] = useState(true);
+  const activeUid = firebaseUser?.uid || null;
+
+  const [name, setName] = useState(studentProfile.name || '');
+  const [email, setEmail] = useState(firebaseUser?.email || studentProfile.email || '');
+  const [examTarget, setExamTarget] = useState(DEFAULT_EXAM_TARGET);
+  const [notifications, setNotifications] = useState(DEFAULT_NOTIFICATIONS_ENABLED);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
+  const isMountedRef = useRef(true);
+  const activeUidRef = useRef<string | null>(activeUid);
+  const sessionEpochRef = useRef(0);
+  const hasEditedNameRef = useRef(false);
+  const saveSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (saveSuccessTimerRef.current) {
+        clearTimeout(saveSuccessTimerRef.current);
+        saveSuccessTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const canManagePassword =
     isEmailPasswordAuthEnabled() && hasPasswordProviderLinked(firebaseUser?.providerData);
 
+  // Reset all local preference/form state on user change or sign-out and load preferences for activeUid
   useEffect(() => {
-    setName(studentProfile.name);
-    setEmail(firebaseUser?.email || studentProfile.email);
+    activeUidRef.current = activeUid;
+    sessionEpochRef.current += 1;
+    const effectEpoch = sessionEpochRef.current;
+    let cancelled = false;
 
-    const uid = firebaseUser?.uid;
-    if (!uid) return;
-    getDoc(doc(db, 'users', uid))
+    if (saveSuccessTimerRef.current) {
+      clearTimeout(saveSuccessTimerRef.current);
+      saveSuccessTimerRef.current = null;
+    }
+
+    hasEditedNameRef.current = false;
+    setExamTarget(DEFAULT_EXAM_TARGET);
+    setNotifications(DEFAULT_NOTIFICATIONS_ENABLED);
+    setCurrentPassword('');
+    setNewPassword('');
+    setIsSaving(false);
+    setSaveError(null);
+    setSaveSuccess(false);
+
+    if (!activeUid) {
+      setName('');
+      setEmail('');
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setName(
+      studentProfile.uid === activeUid
+        ? studentProfile.name || ''
+        : firebaseUser?.displayName || ''
+    );
+    setEmail(
+      firebaseUser?.email || (studentProfile.uid === activeUid ? studentProfile.email : '') || ''
+    );
+
+    getDoc(doc(db, 'users', activeUid))
       .then(snap => {
-        if (!snap.exists()) return;
-        const data = snap.data() as Record<string, unknown>;
-        if (typeof data.examTarget === 'string' && data.examTarget) {
-          setExamTarget(data.examTarget);
+        if (
+          cancelled ||
+          !isMountedRef.current ||
+          activeUidRef.current !== activeUid ||
+          sessionEpochRef.current !== effectEpoch
+        ) {
+          return;
         }
-        if (typeof data.notificationsEnabled === 'boolean') {
-          setNotifications(data.notificationsEnabled);
+        const data = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+        const resolved = resolveLoadedUserPreferences(data);
+        setExamTarget(resolved.examTarget);
+        setNotifications(resolved.notificationsEnabled);
+
+        if (data && !hasEditedNameRef.current) {
+          const docName =
+            typeof data.displayName === 'string' && data.displayName.trim()
+              ? data.displayName.trim()
+              : typeof data.name === 'string' && data.name.trim()
+              ? data.name.trim()
+              : '';
+          if (docName) {
+            setName(prev => (prev.trim() ? prev : docName));
+          }
         }
       })
-      .catch(err => console.warn('Could not load user preferences:', err));
-  }, [studentProfile.uid, studentProfile.name, studentProfile.email, firebaseUser?.uid, firebaseUser?.email]);
+      .catch(err => {
+        if (
+          cancelled ||
+          !isMountedRef.current ||
+          activeUidRef.current !== activeUid ||
+          sessionEpochRef.current !== effectEpoch
+        ) {
+          return;
+        }
+        console.warn('Could not load user preferences:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUid]);
+
+  // Keep name/email synced when studentProfile hydrates for the same signed-in user without re-fetching preferences
+  useEffect(() => {
+    if (!activeUid || studentProfile.uid !== activeUid) return;
+    if (!hasEditedNameRef.current) {
+      setName(studentProfile.name || '');
+    }
+    setEmail(firebaseUser?.email || studentProfile.email || '');
+  }, [activeUid, studentProfile.uid, studentProfile.name, studentProfile.email, firebaseUser?.email]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,6 +252,12 @@ export const StudentProfileSettings: React.FC = () => {
       setSaveError('कृपया अपना पूरा नाम दर्ज करें। (Full name is required.)');
       return;
     }
+    if (trimmedName.length > MAX_PROFILE_NAME_LENGTH) {
+      setSaveError(
+        `नाम ${MAX_PROFILE_NAME_LENGTH} अक्षरों से अधिक नहीं हो सकता। (Full name cannot exceed ${MAX_PROFILE_NAME_LENGTH} characters.)`
+      );
+      return;
+    }
 
     if (canManagePassword && newPassword && newPassword.length < 8) {
       setSaveError('नया पासवर्ड कम से कम 8 अक्षरों का होना चाहिए। (New password must be at least 8 characters.)');
@@ -66,10 +265,24 @@ export const StudentProfileSettings: React.FC = () => {
     }
 
     const user = auth.currentUser || firebaseUser;
-    if (!user) {
+    if (!user || !activeUid || user.uid !== activeUid) {
       setSaveError('प्रोफ़ाइल सहेजने के लिए लॉगिन आवश्यक है। (Please sign in first.)');
       return;
     }
+
+    const targetUid = user.uid;
+    const startEpoch = sessionEpochRef.current;
+    const startedWithAuthUser = Boolean(auth.currentUser);
+    const checkStale = () =>
+      isPreferenceOperationStale({
+        isMounted: isMountedRef.current,
+        startEpoch,
+        currentEpoch: sessionEpochRef.current,
+        targetUid,
+        currentActiveUid: activeUidRef.current,
+        startedWithAuthUser,
+        currentAuthUid: auth.currentUser?.uid || null
+      });
 
     setIsSaving(true);
     try {
@@ -77,6 +290,7 @@ export const StudentProfileSettings: React.FC = () => {
 
       if (trimmedName !== (user.displayName || '')) {
         await updateProfile(user, { displayName: trimmedName });
+        if (checkStale()) return;
       }
 
       if (canManagePassword && newPassword) {
@@ -88,59 +302,88 @@ export const StudentProfileSettings: React.FC = () => {
           }
           const credential = EmailAuthProvider.credential(user.email, currentPassword);
           await reauthenticateWithCredential(user, credential);
+          if (checkStale()) return;
         }
         await updatePassword(user, newPassword);
+        if (checkStale()) return;
         setCurrentPassword('');
         setNewPassword('');
       }
 
-      const existingSnap = await getDoc(doc(db, 'users', user.uid));
-      const existingData = existingSnap.exists() ? existingSnap.data() : {};
-      await setDoc(
-        doc(db, 'users', user.uid),
-        stripUndefinedDeep({
-          id: existingData.id || user.uid,
-          uid: existingData.uid || user.uid,
-          email: existingData.email || user.email || email || '',
-          role: existingData.role || 'student',
-          name: trimmedName,
-          displayName: trimmedName,
-          examTarget,
-          notificationsEnabled: notifications,
-          updatedAt: nowIso
-        }),
-        { merge: true }
-      );
+      const existingSnap = await getDoc(doc(db, 'users', targetUid));
+      if (checkStale()) return;
 
-      // Keep public leaderboard entry name in sync if entry already exists
-      const lbRef = doc(db, 'leaderboardEntries', user.uid);
-      const lbSnap = await getDoc(lbRef);
-      if (lbSnap.exists()) {
-        await updateDoc(lbRef, {
-          name: trimmedName,
-          updatedAt: nowIso
-        });
+      const existingData = existingSnap.exists()
+        ? (existingSnap.data() as Record<string, unknown>)
+        : {};
+      const payload = buildStudentPreferencesPayload({
+        uid: targetUid,
+        existingData,
+        authEmail: user.email,
+        fallbackEmail: email,
+        name: trimmedName,
+        examTarget,
+        notificationsEnabled: notifications,
+        nowIso
+      });
+
+      await setDoc(doc(db, 'users', targetUid), payload, { merge: true });
+      if (checkStale()) return;
+
+      // Keep public leaderboard entry name in sync if entry already exists and name changed
+      try {
+        const lbRef = doc(db, 'leaderboardEntries', targetUid);
+        const lbSnap = await getDoc(lbRef);
+        if (checkStale()) return;
+        if (lbSnap.exists() && lbSnap.data()?.name !== trimmedName) {
+          await updateDoc(lbRef, {
+            name: trimmedName,
+            updatedAt: nowIso
+          });
+          if (checkStale()) return;
+        }
+      } catch (lbErr) {
+        console.warn('Leaderboard name sync skipped:', lbErr);
       }
 
-      setStudentProfile(prev => ({
-        ...prev,
-        name: trimmedName
-      }));
+      hasEditedNameRef.current = false;
+      setStudentProfile(prev =>
+        prev.uid === targetUid
+          ? {
+              ...prev,
+              name: trimmedName
+            }
+          : prev
+      );
 
       setSaveSuccess(true);
       showActionBanner('success', 'प्रोफ़ाइल और परीक्षा प्राथमिकताएँ सफलतापूर्वक सहेजी गईं।');
-      setTimeout(() => setSaveSuccess(false), 3500);
+      if (saveSuccessTimerRef.current) {
+        clearTimeout(saveSuccessTimerRef.current);
+      }
+      saveSuccessTimerRef.current = setTimeout(() => {
+        if (!checkStale()) {
+          setSaveSuccess(false);
+        }
+      }, 3500);
     } catch (err: any) {
+      if (checkStale()) return;
       const code = err?.code || '';
       if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
         setSaveError('वर्तमान पासवर्ड गलत है। (Incorrect current password.)');
       } else if (code === 'auth/requires-recent-login') {
         setSaveError('सुरक्षा कारणों से पासवर्ड बदलने के लिए कृपया दोबारा लॉगिन करें।');
+      } else if (code === 'permission-denied') {
+        setSaveError(
+          'अनुमति अस्वीकृत: खाता निलंबित या अपर्याप्त अनुमतियाँ। (Permission denied while updating profile.)'
+        );
       } else {
         setSaveError(err?.message || 'प्रोफ़ाइल अपडेट करने में त्रुटि हुई।');
       }
     } finally {
-      setIsSaving(false);
+      if (!checkStale()) {
+        setIsSaving(false);
+      }
     }
   };
 
@@ -196,8 +439,12 @@ export const StudentProfileSettings: React.FC = () => {
                 id="profile-full-name"
                 type="text"
                 required
+                maxLength={MAX_PROFILE_NAME_LENGTH}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  hasEditedNameRef.current = true;
+                  setName(e.target.value);
+                }}
                 className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
               />
             </div>
