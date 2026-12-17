@@ -102,7 +102,9 @@ import {
 import { SECTION_TO_PATH, resolveSectionFromLocation } from '../lib/routing';
 import {
   evaluateCandidateTestEligibility,
-  getCandidateBlockReasonMessage
+  getCandidateBlockReasonMessage,
+  prepareScheduleTestUpdate,
+  prepareTestForApprovalAndPublish
 } from '../lib/testEligibility';
 import {
   fetchPublishedTestsWithMeta,
@@ -130,6 +132,7 @@ import {
   normalizeTestRecord
 } from '../lib/productionDataService';
 import {
+  isValidMcqForPersistence,
   prepareBulkQuestionsBatch,
   prepareAppendQuestionsToTest,
   sanitizeQuestionForFirestore,
@@ -144,6 +147,7 @@ import {
 import {
   ALL_CANDIDATE_CHUNK_IDS,
   MAX_INLINE_PUBLIC_QUESTIONS,
+  MAX_TOTAL_TEST_QUESTIONS,
   hydrateTestWithPrivateAnswerKeys,
   sanitizeQuestionsForCandidatePure,
   splitTestForPrivateAnswerKeys,
@@ -274,15 +278,15 @@ interface QuizContextType {
     movedFromPublishedToPending: boolean;
     testTitle: string;
   }>;
-  updateQuestion: (id: string, updated: Partial<Question>) => void;
-  deleteQuestion: (id: string) => void;
+  updateQuestion: (id: string, updated: Partial<Question>) => Promise<void>;
+  deleteQuestion: (id: string) => Promise<void>;
   createTest: (testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }) => Promise<void>;
-  approveTest: (testId: string) => void;
-  rejectTest: (testId: string, reason?: string) => void;
-  publishTest: (testId: string) => void;
-  unpublishTest: (testId: string) => void;
-  scheduleTest: (testId: string, startDate: string, endDate: string) => void;
-  archiveTest: (testId: string) => void;
+  approveTest: (testId: string) => Promise<void>;
+  rejectTest: (testId: string, reason?: string) => Promise<void>;
+  publishTest: (testId: string) => Promise<void>;
+  unpublishTest: (testId: string) => Promise<void>;
+  scheduleTest: (testId: string, startDate: string, endDate: string) => Promise<void>;
+  archiveTest: (testId: string) => Promise<void>;
   updateTest: (testId: string, updatedData: Partial<Test>) => Promise<void>;
   deleteTest: (testId: string) => Promise<void>;
 
@@ -2134,6 +2138,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       showActionBanner('error', msg);
       throw new Error(msg);
     }
+    if (!isValidMcqForPersistence(q)) {
+      const msg = 'कृपया प्रश्न, 4 वैध विकल्प (A–D, बिना Option E के) और सही उत्तर कुंजी (A–D) दर्ज करें। (Invalid MCQ options or missing answer key.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
     if (q.marks !== undefined) {
       const marksCheck = validatePositiveMarks(q.marks);
       if (!marksCheck.valid) {
@@ -2380,7 +2389,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   };
 
-  const updateQuestion = (id: string, updated: Partial<Question>) => {
+  const updateQuestion = async (id: string, updated: Partial<Question>): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     const actorRoleLabel = isSysAdmin ? 'Admin' : 'Teacher';
     const previousQuestion = questions.find(q => q.id === id);
@@ -2390,7 +2399,41 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       showActionBanner('error', msg);
       throw new Error(msg);
     }
-    const cleanedPatch = stripUndefinedDeep({ ...updated });
+
+    const mergedCandidate: Partial<Question> = {
+      ...(previousQuestion || {}),
+      ...updated,
+      options: updated.options
+        ? {
+            ...(previousQuestion?.options || { A: '', B: '', C: '', D: '' }),
+            ...updated.options
+          }
+        : previousQuestion?.options
+    };
+    if (!isValidMcqForPersistence(mergedCandidate)) {
+      const msg =
+        'कृपया मान्य प्रश्न, 4 रिक्त-रहित विकल्प (A–D, बिना Option E के) और सही उत्तर (A–D) दर्ज करें। (Question requires valid statement, options A–D, and answer key.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+
+    const cleanedPatch = stripUndefinedDeep({
+      ...updated,
+      ...(typeof updated.statement === 'string' ? { statement: updated.statement.trim() } : {}),
+      ...(typeof updated.statementHindi === 'string' && updated.statementHindi.trim()
+        ? { statementHindi: updated.statementHindi.trim() }
+        : {}),
+      ...(updated.options
+        ? {
+            options: {
+              A: String(updated.options.A || '').trim(),
+              B: String(updated.options.B || '').trim(),
+              C: String(updated.options.C || '').trim(),
+              D: String(updated.options.D || '').trim()
+            }
+          }
+        : {})
+    });
     if (updated.marks !== undefined) {
       const marksCheck = validatePositiveMarks(updated.marks);
       if (!marksCheck.valid || marksCheck.value === undefined) {
@@ -2399,69 +2442,55 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
       cleanedPatch.marks = marksCheck.value;
     }
-    setQuestions(prev => prev.map(q => (q.id === id ? { ...q, ...cleanedPatch } : q)));
-    const logSuccess = () =>
-      addAuditLog({
-        actor: getActorName(),
-        actorRole: actorRoleLabel,
-        action: 'Updated Question Content',
-        target: `Question ID: ${id}`,
-        status: 'Success'
-      });
 
     if (auth.currentUser) {
-      updateDoc(doc(db, 'questions', id), cleanedPatch)
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Update question error:', err);
-          if (previousQuestion) {
-            setQuestions(prev => prev.map(q => (q.id === id ? previousQuestion : q)));
-          }
-          showActionBanner('error', 'प्रश्न अपडेट करने में त्रुटि हुई। (Failed to update question in Firestore.)');
-        });
-    } else {
-      logSuccess();
+      await updateDoc(doc(db, 'questions', id), cleanedPatch).catch(err => {
+        console.error('Update question error:', err);
+        const detail = err instanceof Error ? err.message : 'Firestore write rejected';
+        const msg = `प्रश्न अपडेट करने में त्रुटि हुई: ${detail}`;
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      });
     }
+
+    setQuestions(prev => prev.map(q => (q.id === id ? { ...q, ...cleanedPatch } : q)));
+    addAuditLog({
+      actor: getActorName(),
+      actorRole: actorRoleLabel,
+      action: 'Updated Question Content',
+      target: `Question ID: ${id}`,
+      status: 'Success'
+    });
   };
 
-  const deleteQuestion = (id: string) => {
+  const deleteQuestion = async (id: string): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     const actorRoleLabel = isSysAdmin ? 'Admin' : 'Teacher';
-    const previousIndex = questions.findIndex(q => q.id === id);
-    const previousQuestion = previousIndex >= 0 ? questions[previousIndex] : null;
+    const previousQuestion = questions.find(q => q.id === id) || null;
     const currentUid = auth.currentUser?.uid;
     if (!hasApprovedEducatorAccess() || (previousQuestion && !isSysAdmin && previousQuestion.createdBy !== currentUid)) {
-      showActionBanner('error', 'Unauthorized: You can only delete questions you own as an approved Educator.');
-      return;
+      const msg = 'Unauthorized: You can only delete questions you own as an approved Educator.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
-    setQuestions(prev => prev.filter(q => q.id !== id));
-    const logSuccess = () =>
-      addAuditLog({
-        actor: getActorName(),
-        actorRole: actorRoleLabel,
-        action: 'Deleted Question from Bank',
-        target: `Question ID: ${id}`,
-        status: 'Warning'
-      });
 
     if (auth.currentUser) {
-      deleteDoc(doc(db, 'questions', id))
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Delete question error:', err);
-          if (previousQuestion) {
-            setQuestions(prev => {
-              if (prev.some(q => q.id === previousQuestion.id)) return prev;
-              const copy = [...prev];
-              copy.splice(Math.min(previousIndex, copy.length), 0, previousQuestion);
-              return copy;
-            });
-          }
-          showActionBanner('error', 'प्रश्न हटाने में त्रुटि हुई। (Failed to delete question from Firestore.)');
-        });
-    } else {
-      logSuccess();
+      await deleteDoc(doc(db, 'questions', id)).catch(err => {
+        console.error('Delete question error:', err);
+        const msg = 'प्रश्न हटाने में त्रुटि हुई। (Failed to delete question from Firestore.)';
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      });
     }
+
+    setQuestions(prev => prev.filter(q => q.id !== id));
+    addAuditLog({
+      actor: getActorName(),
+      actorRole: actorRoleLabel,
+      action: 'Deleted Question from Bank',
+      target: `Question ID: ${id}`,
+      status: 'Warning'
+    });
   };
 
   const createTest = async (
@@ -2472,31 +2501,87 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       showActionBanner('error', msg);
       throw new Error(msg);
     }
+
+    const trimmedTitle = String(testData.title || '').trim();
+    if (!trimmedTitle) {
+      const msg = 'कृपया टेस्ट का शीर्षक दर्ज करें। (Test title is required.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+
+    const durationMinutes = Number(testData.durationMinutes);
+    if (!Number.isFinite(durationMinutes) || durationMinutes <= 0) {
+      const msg = 'कृपया टेस्ट की अवधि (duration) 0 मिनट से अधिक रखें। (Duration must be greater than 0 minutes.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+
+    if (testData.negativeMarkingEnabled && (!Number.isFinite(Number(testData.negativeMarks)) || Number(testData.negativeMarks) < 0)) {
+      const msg = 'ऋणात्मक अंकन (negative marks) शून्य या सकारात्मक होना चाहिए।';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+
+    const rawQuestions = Array.isArray(testData.questions) ? testData.questions : [];
+    if (rawQuestions.length === 0) {
+      const msg = 'खाली प्रश्न-पत्र सहेजा नहीं जा सकता। कृपया कम से कम 1 वैध प्रश्न जोड़ें। (At least 1 valid MCQ is required; empty papers cannot be saved.)';
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+    if (rawQuestions.length > MAX_TOTAL_TEST_QUESTIONS) {
+      const msg = `एक टेस्ट में अधिकतम ${MAX_TOTAL_TEST_QUESTIONS} प्रश्न ही जोड़े जा सकते हैं। (Maximum ${MAX_TOTAL_TEST_QUESTIONS} questions per assessment.)`;
+      showActionBanner('error', msg);
+      throw new Error(msg);
+    }
+
+    const seenQIds = new Set<string>();
+    for (const q of rawQuestions) {
+      if (!isValidMcqForPersistence(q)) {
+        const msg = 'टेस्ट के सभी प्रश्नों में 4 वैध विकल्प (A–D, बिना Option E के) और उत्तर कुंजी होनी आवश्यक है।';
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      }
+      if (q.marks !== undefined) {
+        const mCheck = validatePositiveMarks(q.marks);
+        if (!mCheck.valid) {
+          showActionBanner('error', mCheck.error!);
+          throw new Error(mCheck.error!);
+        }
+      }
+      if (q.id && seenQIds.has(q.id)) {
+        const msg = 'टेस्ट में डुप्लिकेट प्रश्न आईडी मौजूद हैं। (Duplicate questions are not allowed.)';
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      }
+      if (q.id) seenQIds.add(q.id);
+    }
+
     const creatorName = firebaseUser?.displayName || (verifiedRole === 'admin' ? 'Administrator' : 'Educator');
     const creatorUid = auth.currentUser?.uid || 'Faculty Educator';
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
 
-    // Mandatory Rule: Teacher submissions MUST ALWAYS start in 'Pending Approval' with 'Pending' approvalStatus.
-    // Only an Admin creating a test directly in the Admin Panel can publish directly if specifically requested.
+    // Mandatory Rule: Teacher submissions MUST start in 'Pending Approval' (or preserved as 'Draft' if drafted).
+    // Only an Admin creating a test directly in the Admin Panel can publish directly when requested.
+    const requestedDraft = testData.status === 'Draft';
     const willPublishDirectly = isSysAdmin && testData.status === 'Published';
-    const initialStatus: TestStatus = willPublishDirectly ? 'Published' : 'Pending Approval';
+    const initialStatus: TestStatus = willPublishDirectly
+      ? 'Published'
+      : requestedDraft
+      ? 'Draft'
+      : 'Pending Approval';
     const initialApprovalStatus: 'Pending' | 'Approved' = willPublishDirectly ? 'Approved' : 'Pending';
     const nowIso = new Date().toISOString();
 
-    const sanitizedQuestions = (testData.questions || []).map(q =>
+    const sanitizedQuestions = rawQuestions.map((q, idx) =>
       sanitizeQuestionForFirestore(q, creatorUid, creatorName, {
+        id: q.id || `q-test-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
         createdBy: q.createdBy || creatorUid,
         createdByName: q.createdByName || creatorName
       })
     );
 
-    const computedTotalQuestions = sanitizedQuestions.length > 0 ? sanitizedQuestions.length : Number(testData.totalQuestions) || 0;
-    const computedMaxMarks =
-      sanitizedQuestions.length > 0
-        ? calculateTestTotalMarks(sanitizedQuestions)
-        : Number(testData.maxMarks) > 0
-        ? Number(testData.maxMarks)
-        : computedTotalQuestions * DEFAULT_QUESTION_MARKS;
+    const computedTotalQuestions = sanitizedQuestions.length;
+    const computedMaxMarks = calculateTestTotalMarks(sanitizedQuestions);
     const markingScheme = summarizeTestMarkingScheme(
       sanitizedQuestions,
       testData.marksPerCorrect || DEFAULT_QUESTION_MARKS
@@ -2504,10 +2589,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const newTest: Test = stripUndefinedDeep({
       ...testData,
+      title: trimmedTitle,
+      durationMinutes,
       questions: sanitizedQuestions,
       totalQuestions: computedTotalQuestions,
       maxMarks: computedMaxMarks,
-      marksPerCorrect: sanitizedQuestions.length > 0 ? markingScheme.minMark : testData.marksPerCorrect || DEFAULT_QUESTION_MARKS,
+      marksPerCorrect: markingScheme.minMark,
       id: `test-${Date.now()}`,
       createdAt: nowIso,
       submittedAt: nowIso,
@@ -2531,15 +2618,6 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       questionStorage: sanitizedTest.questionStorage,
       chunkCount: sanitizedTest.chunkCount
     };
-    setTests(prev => [createdLocalTest, ...prev]);
-    const logSuccess = () =>
-      addAuditLog({
-        actor: getActorName(),
-        actorRole: isSysAdmin ? 'Admin' : 'Teacher',
-        action: willPublishDirectly ? 'Created & Published Test' : 'Submitted Assessment for Admin Approval',
-        target: testData.title,
-        status: 'Success'
-      });
 
     if (auth.currentUser) {
       try {
@@ -2553,24 +2631,35 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           );
         }
         await batch.commit();
-        logSuccess();
       } catch (err) {
         console.error('Create test error:', err);
-        setTests(prev => prev.filter(t => t.id !== newTest.id));
-        const errMsg = 'टेस्ट Firestore में सहेजने में त्रुटि हुई। (Failed to save test.)';
+        const detail = err instanceof Error ? err.message : 'Firestore write rejected';
+        const errMsg = `टेस्ट Firestore में सहेजा नहीं जा सका (${detail})।`;
         showActionBanner('error', errMsg);
         throw new Error(errMsg);
       }
-    } else {
-      logSuccess();
     }
+
+    setTests(prev => [createdLocalTest, ...prev]);
+    addAuditLog({
+      actor: getActorName(),
+      actorRole: isSysAdmin ? 'Admin' : 'Teacher',
+      action: willPublishDirectly
+        ? 'Created & Published Test'
+        : requestedDraft
+        ? 'Saved Assessment Draft'
+        : 'Submitted Assessment for Admin Approval',
+      target: trimmedTitle,
+      status: 'Success'
+    });
   };
 
-  const approveTest = (testId: string) => {
+  const approveTest = async (testId: string): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
-      console.warn('Access Denied: Only authenticated administrators can approve and publish assessments.');
-      return;
+      const msg = 'Access Denied: Only authenticated administrators can approve and publish assessments.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
     const adminUid = auth.currentUser?.uid || 'admin-root';
     const adminName = firebaseUser?.displayName || 'Institutional Administrator';
@@ -2579,21 +2668,16 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const testTitle = previousTest?.title || testId;
 
     if (!auth.currentUser) {
-      setTests(prev =>
-        prev.map(t =>
-          t.id === testId
-            ? {
-                ...t,
-                status: 'Published' as const,
-                approvalStatus: 'Approved' as const,
-                approvedBy: adminUid,
-                approvedByName: adminName,
-                approvedAt: approvedTimestamp,
-                hasPrivateAnswerKeys: true
-              }
-            : t
-        )
-      );
+      if (!previousTest) throw new Error('Assessment not found.');
+      const plan = prepareTestForApprovalAndPublish({
+        rawTest: previousTest,
+        effectiveQuestions: previousTest.questions || [],
+        rawKeyDoc: undefined,
+        adminUid,
+        adminName,
+        approvedTimestamp
+      });
+      setTests(prev => prev.map(t => (t.id === testId ? { ...t, ...plan.statePatch } : t)));
       addAuditLog({
         actor: adminName,
         actorRole: 'Admin',
@@ -2604,7 +2688,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    (async () => {
+    try {
       const [freshTestSnap, freshKeysSnap] = await Promise.all([
         getDocFromServer(doc(db, 'tests', testId)),
         getDocFromServer(doc(db, 'testAnswerKeys', testId))
@@ -2624,184 +2708,69 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         ? await fetchTestCandidateChunks(testId, { allowCacheFallback: false })
         : [];
       const effectiveQuestions = rawInlineQuestions.length > 0 ? rawInlineQuestions : chunkQuestions;
-      const effectiveTest: Test = { ...rawTest, questions: effectiveQuestions };
-
-      const structuralCheck = evaluateCandidateTestEligibility(
-        {
-          ...effectiveTest,
-          status: 'Published',
-          hasPrivateAnswerKeys: true,
-          totalQuestions: effectiveQuestions.length,
-          maxMarks: calculateTestTotalMarks(effectiveQuestions),
-          chunkCount:
-            effectiveQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS
-              ? Math.ceil(effectiveQuestions.length / MAX_INLINE_PUBLIC_QUESTIONS)
-              : 0,
-          questionStorage:
-            effectiveQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS ? 'chunks' : 'inline'
-        },
-        { allowDemo: false }
-      );
-      const blockingReasons = structuralCheck.reasons.filter(r => r !== 'outside_schedule_window');
-      if (blockingReasons.length > 0) {
-        throw new Error(
-          blockingReasons.includes('empty_questions')
-            ? 'Cannot publish test: at least 1 valid MCQ is required.'
-            : 'Cannot publish test: question structure, options A-D, or duration is invalid.'
-        );
-      }
 
       const rawKeyDoc: TestAnswerKeyDoc | null = freshKeysSnap.exists()
         ? (freshKeysSnap.data() as TestAnswerKeyDoc)
         : null;
 
-      const existingKeyCheck = validateCompletePrivateAnswerKeys(effectiveTest, rawKeyDoc);
-      const hasAllInlineKeys =
-        effectiveQuestions.length > 0 &&
-        effectiveQuestions.every(
-          q => q.correctAnswer === 'A' || q.correctAnswer === 'B' || q.correctAnswer === 'C' || q.correctAnswer === 'D'
-        );
-
-      if (!existingKeyCheck.valid && !hasAllInlineKeys) {
-        throw new Error(
-          'Cannot publish test: private answer keys are incomplete or missing.'
-        );
-      }
-
-      const batch = writeBatch(db);
-      let finalQuestionStorage: 'inline' | 'chunks' =
-        rawTest.questionStorage === 'chunks' ? 'chunks' : 'inline';
-      let finalChunkCount = Number(rawTest.chunkCount) || 0;
-
-      const hasInlineSecrets = rawInlineQuestions.some(q => {
-        const rec = q as unknown as Record<string, unknown>;
-        return 'correctAnswer' in rec || 'explanation' in rec;
+      const plan = prepareTestForApprovalAndPublish({
+        rawTest,
+        effectiveQuestions,
+        rawKeyDoc,
+        adminUid,
+        adminName,
+        approvedTimestamp
       });
 
-      if (!existingKeyCheck.valid && hasAllInlineKeys) {
-        const { sanitizedTest, answerKeyDoc, candidateChunks, staleChunkIds } =
-          splitTestForPrivateAnswerKeys(effectiveTest, approvedTimestamp);
-        finalQuestionStorage = sanitizedTest.questionStorage || 'inline';
-        finalChunkCount = sanitizedTest.chunkCount ?? 0;
-        batch.set(doc(db, 'testAnswerKeys', testId), stripUndefinedDeep(answerKeyDoc));
-        for (const chunk of candidateChunks) {
-          batch.set(
-            doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
-            stripUndefinedDeep(chunk.doc)
-          );
-        }
-        if (rawTest.questionStorage === 'chunks' || (Number(rawTest.chunkCount) || 0) > 0) {
-          for (const staleId of staleChunkIds) {
-            batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
-          }
-        }
-        batch.update(doc(db, 'tests', testId), {
-          status: 'Published',
-          approvalStatus: 'Approved',
-          approvedBy: adminUid,
-          approvedByName: adminName,
-          approvedAt: approvedTimestamp,
-          questions: stripUndefinedDeep(sanitizedTest.questions),
-          questionStorage: finalQuestionStorage,
-          chunkCount: finalChunkCount,
-          totalQuestions: sanitizedTest.totalQuestions,
-          maxMarks: sanitizedTest.maxMarks,
-          hasPrivateAnswerKeys: true,
-          answerKeyMigratedAt: rawTest.answerKeyMigratedAt || approvedTimestamp
-        });
-      } else if (rawInlineQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS || hasInlineSecrets) {
-        const hydrated = hydrateTestWithPrivateAnswerKeys(effectiveTest, rawKeyDoc);
-        if (!hydrated) {
-          throw new Error('Cannot publish test: private answer keys are incomplete or missing.');
-        }
-        const { sanitizedTest, candidateChunks, staleChunkIds } = splitTestForPrivateAnswerKeys(
-          hydrated,
-          approvedTimestamp
-        );
-        finalQuestionStorage = sanitizedTest.questionStorage || 'inline';
-        finalChunkCount = sanitizedTest.chunkCount ?? 0;
-        for (const chunk of candidateChunks) {
-          batch.set(
-            doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
-            stripUndefinedDeep(chunk.doc)
-          );
-        }
-        if (rawTest.questionStorage === 'chunks' || (Number(rawTest.chunkCount) || 0) > 0) {
-          for (const staleId of staleChunkIds) {
-            batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
-          }
-        }
-        batch.update(doc(db, 'tests', testId), {
-          status: 'Published',
-          approvalStatus: 'Approved',
-          approvedBy: adminUid,
-          approvedByName: adminName,
-          approvedAt: approvedTimestamp,
-          questions: stripUndefinedDeep(sanitizedTest.questions),
-          questionStorage: finalQuestionStorage,
-          chunkCount: finalChunkCount,
-          totalQuestions: sanitizedTest.totalQuestions,
-          maxMarks: sanitizedTest.maxMarks,
-          hasPrivateAnswerKeys: true,
-          answerKeyMigratedAt: rawTest.answerKeyMigratedAt || approvedTimestamp
-        });
-      } else {
-        const sanitizedQuestions = sanitizeQuestionsForCandidatePure(rawInlineQuestions);
-        batch.update(doc(db, 'tests', testId), {
-          status: 'Published',
-          approvalStatus: 'Approved',
-          approvedBy: adminUid,
-          approvedByName: adminName,
-          approvedAt: approvedTimestamp,
-          questions: stripUndefinedDeep(sanitizedQuestions),
-          hasPrivateAnswerKeys: true
-        });
+      const batch = writeBatch(db);
+      if (plan.answerKeyWrite) {
+        batch.set(doc(db, 'testAnswerKeys', testId), stripUndefinedDeep(plan.answerKeyWrite));
       }
+      for (const chunk of plan.chunkWrites) {
+        batch.set(
+          doc(db, 'tests', testId, 'candidateChunks', chunk.chunkId),
+          stripUndefinedDeep(chunk.doc)
+        );
+      }
+      for (const staleId of plan.staleChunkIds) {
+        batch.delete(doc(db, 'tests', testId, 'candidateChunks', staleId));
+      }
+      batch.update(
+        doc(db, 'tests', testId),
+        stripUndefinedDeep(plan.firestoreTestUpdate) as UpdateData<DocumentData>
+      );
 
       await batch.commit();
 
       setTests(prev =>
-        prev.map(t =>
-          t.id === testId
-            ? {
-                ...t,
-                status: 'Published' as const,
-                approvalStatus: 'Approved' as const,
-                approvedBy: adminUid,
-                approvedByName: adminName,
-                approvedAt: approvedTimestamp,
-                questionStorage: finalQuestionStorage,
-                chunkCount: finalChunkCount,
-                hasPrivateAnswerKeys: true
-              }
-            : t
-        )
+        prev.map(t => (t.id === testId ? { ...t, ...plan.statePatch } : t))
       );
       addAuditLog({
         actor: adminName,
         actorRole: 'Admin',
-        action: 'Approved & Published Assessment',
+        action: plan.migratedLegacyKeys
+          ? 'Approved, Migrated Answer Keys & Published Assessment'
+          : 'Approved & Published Assessment',
         target: rawTest.title || testTitle,
         status: 'Success'
       });
-    })().catch(err => {
+    } catch (err) {
       console.error('Approve test error:', err);
-      if (previousTest) {
-        setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
-      }
       const msg =
-        err instanceof Error && err.message.includes('private answer keys')
+        err instanceof Error && err.message.trim()
           ? err.message
           : 'टेस्ट स्वीकृत (Approve) करने में त्रुटि हुई।';
       showActionBanner('error', msg);
-    });
+      throw err instanceof Error ? err : new Error(msg);
+    }
   };
 
-  const rejectTest = (testId: string, reason?: string) => {
+  const rejectTest = async (testId: string, reason?: string): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
-      console.warn('Access Denied: Only authenticated administrators can moderate assessments.');
-      return;
+      const msg = 'Access Denied: Only authenticated administrators can moderate assessments.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
     const adminUid = auth.currentUser?.uid || 'admin-root';
     const adminName = firebaseUser?.displayName || 'Institutional Administrator';
@@ -2809,6 +2778,23 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const finalReason = reason?.trim() || 'Did not meet institutional quality standards.';
     const previousTest = tests.find(t => t.id === testId);
     const testTitle = previousTest?.title || testId;
+
+    if (auth.currentUser) {
+      await updateDoc(doc(db, 'tests', testId), {
+        status: 'Rejected',
+        approvalStatus: 'Rejected',
+        rejectedBy: adminUid,
+        rejectedByName: adminName,
+        rejectedAt: rejectedTimestamp,
+        rejectionReason: finalReason
+      }).catch(err => {
+        console.error('Reject test error:', err);
+        const detail = err instanceof Error ? err.message : 'Firestore error';
+        const msg = `टेस्ट अस्वीकार करने में त्रुटि हुई: ${detail}`;
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      });
+    }
 
     setTests(prev =>
       prev.map(t =>
@@ -2825,138 +2811,129 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           : t
       )
     );
-    const logSuccess = () =>
-      addAuditLog({
-        actor: adminName,
-        actorRole: 'Admin',
-        action: `Rejected Assessment: ${finalReason}`,
-        target: testTitle,
-        status: 'Warning'
-      });
-
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), {
-        status: 'Rejected',
-        approvalStatus: 'Rejected',
-        rejectedBy: adminUid,
-        rejectedByName: adminName,
-        rejectedAt: rejectedTimestamp,
-        rejectionReason: finalReason
-      })
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Reject test error:', err);
-          if (previousTest) {
-            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
-          }
-          showActionBanner('error', 'टेस्ट अस्वीकार करने में त्रुटि हुई।');
-        });
-    } else {
-      logSuccess();
-    }
+    addAuditLog({
+      actor: adminName,
+      actorRole: 'Admin',
+      action: `Rejected Assessment: ${finalReason}`,
+      target: testTitle,
+      status: 'Warning'
+    });
   };
 
-  const publishTest = (testId: string) => {
-    approveTest(testId);
+  const publishTest = async (testId: string): Promise<void> => {
+    await approveTest(testId);
   };
 
-  const unpublishTest = (testId: string) => {
+  const unpublishTest = async (testId: string): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
-      console.warn('Access Denied: Only authenticated administrators can unpublish assessments.');
-      return;
+      const msg = 'Access Denied: Only authenticated administrators can unpublish assessments.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
     const previousTest = tests.find(t => t.id === testId);
     const testTitle = previousTest?.title || testId;
+
+    if (auth.currentUser) {
+      await updateDoc(doc(db, 'tests', testId), { status: 'Draft' }).catch(err => {
+        console.error('Unpublish test error:', err);
+        const detail = err instanceof Error ? err.message : 'Firestore error';
+        const msg = `टेस्ट अनपब्लिश करने में त्रुटि हुई: ${detail}`;
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      });
+    }
+
     setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Draft' as const } : t)));
-    const logSuccess = () =>
-      addAuditLog({
-        actor: getActorName('Admin'),
-        actorRole: 'Admin',
-        action: 'Unpublished Assessment to Draft',
-        target: testTitle,
-        status: 'Notice'
-      });
-
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), { status: 'Draft' })
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Unpublish test error:', err);
-          if (previousTest) {
-            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
-          }
-          showActionBanner('error', 'टेस्ट अनपब्लिश करने में त्रुटि हुई।');
-        });
-    } else {
-      logSuccess();
-    }
+    addAuditLog({
+      actor: getActorName('Admin'),
+      actorRole: 'Admin',
+      action: 'Unpublished Assessment to Draft',
+      target: testTitle,
+      status: 'Notice'
+    });
   };
 
-  const scheduleTest = (testId: string, startDate: string, endDate: string) => {
+  const scheduleTest = async (testId: string, startDate: string, endDate: string): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
-      console.warn('Access Denied: Only authenticated administrators can schedule assessments.');
-      return;
+      const msg = 'Access Denied: Only authenticated administrators can schedule assessments.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
     const previousTest = tests.find(t => t.id === testId);
     const testTitle = previousTest?.title || testId;
-    setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Scheduled' as const, startDate, endDate } : t)));
-    const logSuccess = () =>
-      addAuditLog({
-        actor: getActorName('Admin'),
-        actorRole: 'Admin',
-        action: `Scheduled Assessment for ${startDate} to ${endDate}`,
-        target: testTitle,
-        status: 'Success'
-      });
+    const schedulePlan = prepareScheduleTestUpdate({
+      test: previousTest,
+      startDate,
+      endDate
+    });
 
     if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), { status: 'Scheduled', startDate, endDate })
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Schedule test error:', err);
-          if (previousTest) {
-            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
-          }
-          showActionBanner('error', 'टेस्ट शेड्यूल करने में त्रुटि हुई।');
-        });
-    } else {
-      logSuccess();
+      await updateDoc(doc(db, 'tests', testId), {
+        status: schedulePlan.nextStatus,
+        approvalStatus: 'Approved',
+        startDate: schedulePlan.startDate,
+        endDate: schedulePlan.endDate
+      }).catch(err => {
+        console.error('Schedule test error:', err);
+        const detail = err instanceof Error ? err.message : 'Firestore error';
+        const msg = `टेस्ट शेड्यूल करने में त्रुटि हुई: ${detail}`;
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      });
     }
+
+    setTests(prev =>
+      prev.map(t =>
+        t.id === testId
+          ? {
+              ...t,
+              status: schedulePlan.nextStatus,
+              approvalStatus: 'Approved',
+              startDate: schedulePlan.startDate,
+              endDate: schedulePlan.endDate
+            }
+          : t
+      )
+    );
+    addAuditLog({
+      actor: getActorName('Admin'),
+      actorRole: 'Admin',
+      action: `Scheduled Live Window (${schedulePlan.startDate} to ${schedulePlan.endDate})`,
+      target: testTitle,
+      status: 'Success'
+    });
   };
 
-  const archiveTest = (testId: string) => {
+  const archiveTest = async (testId: string): Promise<void> => {
     const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
     if (!isSysAdmin) {
-      console.warn('Access Denied: Only authenticated administrators can archive assessments.');
-      return;
+      const msg = 'Access Denied: Only authenticated administrators can archive assessments.';
+      showActionBanner('error', msg);
+      throw new Error(msg);
     }
     const previousTest = tests.find(t => t.id === testId);
     const testTitle = previousTest?.title || testId;
+
+    if (auth.currentUser) {
+      await updateDoc(doc(db, 'tests', testId), { status: 'Archived' }).catch(err => {
+        console.error('Archive test error:', err);
+        const detail = err instanceof Error ? err.message : 'Firestore error';
+        const msg = `टेस्ट आर्काइव करने में त्रुटि हुई: ${detail}`;
+        showActionBanner('error', msg);
+        throw new Error(msg);
+      });
+    }
+
     setTests(prev => prev.map(t => (t.id === testId ? { ...t, status: 'Archived' as const } : t)));
-    const logSuccess = () =>
-      addAuditLog({
-        actor: getActorName('Admin'),
-        actorRole: 'Admin',
-        action: 'Archived Assessment from Catalog',
-        target: testTitle,
-        status: 'Warning'
-      });
-
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'tests', testId), { status: 'Archived' })
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Archive test error:', err);
-          if (previousTest) {
-            setTests(prev => prev.map(t => (t.id === testId ? previousTest : t)));
-          }
-          showActionBanner('error', 'टेस्ट आर्काइव करने में त्रुटि हुई।');
-        });
-    } else {
-      logSuccess();
-    }
+    addAuditLog({
+      actor: getActorName('Admin'),
+      actorRole: 'Admin',
+      action: 'Archived Assessment from Catalog',
+      target: testTitle,
+      status: 'Warning'
+    });
   };
 
   const updateTest = async (testId: string, updatedData: Partial<Test>) => {
@@ -2971,18 +2948,64 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw new Error('Unauthorized: You can only edit tests you created.');
     }
 
-    // Critical security: If a teacher modifies a test, preserve createdBy UID.
-    // If test was already 'Published', modifying it resets status to 'Pending Approval' for moderation.
-    let newStatus = isSysAdmin ? (updatedData.status || existingTest.status) : 'Pending Approval';
-    let newApprovalStatus = isSysAdmin
-      ? (updatedData.approvalStatus || existingTest.approvalStatus)
+    if (updatedData.durationMinutes !== undefined) {
+      const dur = Number(updatedData.durationMinutes);
+      if (!Number.isFinite(dur) || dur <= 0) {
+        throw new Error('Duration must be greater than 0 minutes.');
+      }
+    }
+
+    const baseQuestionsForSplit = Array.isArray(updatedData.questions)
+      ? updatedData.questions
+      : existingTest.questions || [];
+
+    if (
+      updatedData.questions !== undefined &&
+      updatedData.questions.length === 0
+    ) {
+      throw new Error('Cannot save an empty paper with 0 questions.');
+    }
+
+    if (
+      updatedData.questions === undefined &&
+      (!existingTest.hasPrivateAnswerKeys || baseQuestionsForSplit.length === 0) &&
+      (Number(existingTest.totalQuestions) > 0 || existingTest.questionStorage === 'chunks') &&
+      baseQuestionsForSplit.length === 0
+    ) {
+      throw new Error('Test questions are not hydrated yet; reload before saving updates.');
+    }
+
+    if (Array.isArray(updatedData.questions)) {
+      if (updatedData.questions.length > MAX_TOTAL_TEST_QUESTIONS) {
+        throw new Error(`Maximum ${MAX_TOTAL_TEST_QUESTIONS} questions allowed per assessment.`);
+      }
+      for (const q of updatedData.questions) {
+        if (!isValidMcqForPersistence(q)) {
+          throw new Error('All questions require valid statement, options A–D (no Option E), and answer key A–D.');
+        }
+      }
+    }
+
+    // Preserve 'Draft' when teacher updates an unsubmitted Draft; otherwise reset to Pending Approval.
+    let newStatus: TestStatus = isSysAdmin
+      ? updatedData.status || existingTest.status
+      : existingTest.status === 'Draft' && updatedData.status !== 'Pending Approval'
+      ? 'Draft'
+      : 'Pending Approval';
+    let newApprovalStatus: 'Pending' | 'Approved' | 'Rejected' = isSysAdmin
+      ? updatedData.approvalStatus || existingTest.approvalStatus || 'Approved'
       : 'Pending';
 
     const normalizedQuestionsUpdate = Array.isArray(updatedData.questions)
       ? updatedData.questions.map(q =>
-          sanitizeQuestionForFirestore(q, q.createdBy || existingTest.createdBy, q.createdByName || existingTest.teacherName || 'Educator', {
-            testId: existingTest.id
-          })
+          sanitizeQuestionForFirestore(
+            q,
+            q.createdBy || existingTest.createdBy,
+            q.createdByName || existingTest.teacherName || 'Educator',
+            {
+              testId: existingTest.id
+            }
+          )
         )
       : undefined;
 
@@ -2993,7 +3016,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             questions: normalizedQuestionsUpdate,
             totalQuestions: normalizedQuestionsUpdate.length,
             maxMarks: calculateTestTotalMarks(normalizedQuestionsUpdate),
-            marksPerCorrect: summarizeTestMarkingScheme(normalizedQuestionsUpdate, existingTest.marksPerCorrect || DEFAULT_QUESTION_MARKS).minMark
+            marksPerCorrect: summarizeTestMarkingScheme(
+              normalizedQuestionsUpdate,
+              existingTest.marksPerCorrect || DEFAULT_QUESTION_MARKS
+            ).minMark
           }
         : {}),
       status: newStatus,
@@ -3018,6 +3044,15 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           ...sanitized,
           questions: normalizedQuestionsUpdate || existingTest.questions || []
         } as Test;
+        const missingExistingKey = (mergedFullTest.questions || []).find(q => {
+          const k = typeof q?.correctAnswer === 'string' ? q.correctAnswer.trim().toUpperCase() : '';
+          return k !== 'A' && k !== 'B' && k !== 'C' && k !== 'D';
+        });
+        if (missingExistingKey) {
+          throw new Error(
+            'Cannot update test: private answer keys for existing questions are not loaded. Reload before saving.'
+          );
+        }
         const { sanitizedTest, answerKeyDoc, candidateChunks, staleChunkIds } =
           splitTestForPrivateAnswerKeys(mergedFullTest);
         nextStorageMeta = {
@@ -3034,6 +3069,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             chunkCount: sanitizedTest.chunkCount,
             totalQuestions: sanitizedTest.totalQuestions,
             maxMarks: sanitizedTest.maxMarks,
+            marksPerCorrect: sanitizedTest.marksPerCorrect,
             hasPrivateAnswerKeys: true
           }) as UpdateData<DocumentData>
         );

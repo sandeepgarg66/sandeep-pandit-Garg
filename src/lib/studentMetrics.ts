@@ -2,8 +2,8 @@ import type {
   StudentProfile,
   TestAttempt,
   UserAccount
-} from '../types/quiz';
-import { isEmailPasswordAuthEnabled } from './authConfig';
+} from '../types/quiz.ts';
+import { isEmailPasswordAuthEnabled } from './authConfig.ts';
 
 export interface StudentRosterItem {
   id: string;

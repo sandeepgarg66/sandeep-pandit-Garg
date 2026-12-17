@@ -20,24 +20,54 @@ import {
   DEFAULT_QUESTION_MARKS,
   formatMarksBadge
 } from '../../lib/questionMarks';
-import { evaluateEducatorTestHealth } from '../../lib/testEligibility';
+import { evaluateEducatorTestHealth, summarizeLegacyMigrationWarnings } from '../../lib/testEligibility';
+import { MAX_INLINE_PUBLIC_QUESTIONS, normalizeOptionKey } from '../../lib/testAnswerKeys';
 
 export const TestApprovalsView: React.FC = () => {
   const { tests, approveTest, rejectTest, dataLoading, dataError, retryLoadData } = useQuiz();
   const [expandedTestId, setExpandedTestId] = useState<string | null>(null);
   const [rejectingTestId, setRejectingTestId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [processingTestId, setProcessingTestId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const pendingTests = tests.filter(t => t.status === 'Pending Approval');
+  const legacyPendingSummary = summarizeLegacyMigrationWarnings(pendingTests);
 
   const toggleExpand = (id: string) => {
     setExpandedTestId(prev => (prev === id ? null : id));
   };
 
-  const handleConfirmReject = (id: string) => {
-    rejectTest(id, rejectReason || 'Did not meet institutional quality standards.');
-    setRejectingTestId(null);
-    setRejectReason('');
+  const handleApprove = async (id: string) => {
+    if (processingTestId) return;
+    setActionError(null);
+    setProcessingTestId(id);
+    try {
+      await approveTest(id);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to approve and publish test.'
+      );
+    } finally {
+      setProcessingTestId(null);
+    }
+  };
+
+  const handleConfirmReject = async (id: string) => {
+    if (processingTestId) return;
+    setActionError(null);
+    setProcessingTestId(id);
+    try {
+      await rejectTest(id, rejectReason || 'Did not meet institutional quality standards.');
+      setRejectingTestId(null);
+      setRejectReason('');
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to reject test submission.'
+      );
+    } finally {
+      setProcessingTestId(null);
+    }
   };
 
   return (
@@ -73,6 +103,41 @@ export const TestApprovalsView: React.FC = () => {
         </div>
       </div>
 
+      {legacyPendingSummary.totalUnmigratedCount > 0 && (
+        <div className="glass-panel p-4 rounded-2xl border border-amber-500/35 bg-amber-500/10 flex items-start gap-3 text-xs">
+          <AlertTriangle className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-bold text-amber-200">
+              Legacy Answer-Key Migration Notice ({legacyPendingSummary.totalUnmigratedCount} Pending Submission{legacyPendingSummary.totalUnmigratedCount === 1 ? '' : 's'})
+            </div>
+            <p className="text-[11px] text-amber-100/90 leading-relaxed">
+              {legacyPendingSummary.migratableFromInlineCount > 0
+                ? `${legacyPendingSummary.migratableFromInlineCount} submission(s) include complete inline A–D keys and will automatically migrate to private server storage on approval. `
+                : ''}
+              {legacyPendingSummary.missingKeysCompletelyCount > 0
+                ? `${legacyPendingSummary.missingKeysCompletelyCount} submission(s) lack answer keys completely and must be updated by the educator or rejected before publishing.`
+                : ''}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-3"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-300 hover:text-white font-bold text-[11px] shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Pending Tests List */}
       {dataLoading && tests.length === 0 ? (
         <div className="glass-panel p-12 rounded-3xl border border-white/10 text-center text-xs text-slate-400">
@@ -107,8 +172,18 @@ export const TestApprovalsView: React.FC = () => {
           {pendingTests.map(test => {
             const isExpanded = expandedTestId === test.id;
             const isRejecting = rejectingTestId === test.id;
+            const isBusy = processingTestId === test.id;
             const health = evaluateEducatorTestHealth(test);
-            const hasEmptyQuestions = !Array.isArray(test.questions) || test.questions.length === 0;
+            const qCount = test.questions.length || Number(test.totalQuestions) || 0;
+            const hasEmptyQuestions = qCount === 0;
+            const hasInlineKeys =
+              Array.isArray(test.questions) &&
+              test.questions.length > 0 &&
+              test.questions.every(q => normalizeOptionKey(q.correctAnswer) !== null);
+            const cannotApprove =
+              hasEmptyQuestions ||
+              health.code === 'invalid_config' ||
+              (health.code === 'unmigrated_legacy' && !hasInlineKeys);
 
             return (
               <div
@@ -123,12 +198,23 @@ export const TestApprovalsView: React.FC = () => {
                         {test.category}
                       </span>
                       <span className="text-xs text-slate-400 font-medium">{test.subject}</span>
+                      {qCount > MAX_INLINE_PUBLIC_QUESTIONS && (
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                          Chunked ({qCount} Qs)
+                        </span>
+                      )}
                       {health.code !== 'unpublished' && health.code !== 'ready' && (
                         <span
                           title={health.actionableHint}
-                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                            health.code === 'unmigrated_legacy' && hasInlineKeys
+                              ? 'bg-amber-500/15 text-amber-200 border-amber-500/30'
+                              : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                          }`}
                         >
-                          {health.label}
+                          {health.code === 'unmigrated_legacy' && hasInlineKeys
+                            ? 'Legacy — Auto-Migrates on Approval'
+                            : health.label}
                         </span>
                       )}
                     </div>
@@ -140,7 +226,7 @@ export const TestApprovalsView: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
                       <span>By: <strong className="text-slate-200">{test.teacherName || test.createdBy}</strong></span>
                       <span>•</span>
-                      <span>{test.questions.length} {test.questions.length === 1 ? 'Question' : 'Questions'}</span>
+                      <span>{qCount} {qCount === 1 ? 'Question' : 'Questions'}</span>
                       <span>•</span>
                       <span>{test.durationMinutes} mins</span>
                       <span>•</span>
@@ -161,20 +247,32 @@ export const TestApprovalsView: React.FC = () => {
                     </button>
 
                     <button
-                      onClick={() => setRejectingTestId(test.id)}
-                      className="px-3.5 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold border border-rose-500/30 transition cursor-pointer"
+                      onClick={() => {
+                        setActionError(null);
+                        setRejectingTestId(test.id);
+                      }}
+                      disabled={processingTestId !== null}
+                      className="px-3.5 py-2 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 disabled:opacity-40 disabled:cursor-not-allowed text-rose-300 text-xs font-semibold border border-rose-500/30 transition cursor-pointer"
                     >
                       Reject
                     </button>
 
                     <button
-                      onClick={() => approveTest(test.id)}
-                      disabled={hasEmptyQuestions}
-                      title={hasEmptyQuestions ? 'Cannot publish an assessment with 0 questions.' : 'Approve & Publish'}
+                      onClick={() => void handleApprove(test.id)}
+                      disabled={cannotApprove || processingTestId !== null}
+                      title={
+                        hasEmptyQuestions
+                          ? 'Cannot publish an assessment with 0 questions.'
+                          : health.code === 'unmigrated_legacy' && !hasInlineKeys
+                          ? 'Missing private answer keys. Educator must re-save questions before approval.'
+                          : cannotApprove
+                          ? health.actionableHint
+                          : 'Approve & Publish'
+                      }
                       className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg transition flex items-center gap-1.5 cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>Approve & Publish</span>
+                      <span>{isBusy ? 'Approving…' : 'Approve & Publish'}</span>
                     </button>
                   </div>
                 </div>
@@ -195,15 +293,17 @@ export const TestApprovalsView: React.FC = () => {
                     <div className="flex justify-end gap-2">
                       <button
                         onClick={() => setRejectingTestId(null)}
-                        className="px-3 py-1.5 rounded-lg bg-white/5 text-slate-300 text-xs font-semibold"
+                        disabled={isBusy}
+                        className="px-3 py-1.5 rounded-lg bg-white/5 text-slate-300 text-xs font-semibold disabled:opacity-50"
                       >
                         Cancel
                       </button>
                       <button
-                        onClick={() => handleConfirmReject(test.id)}
-                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+                        onClick={() => void handleConfirmReject(test.id)}
+                        disabled={isBusy}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
                       >
-                        Confirm Rejection
+                        {isBusy ? 'Rejecting…' : 'Confirm Rejection'}
                       </button>
                     </div>
                   </div>

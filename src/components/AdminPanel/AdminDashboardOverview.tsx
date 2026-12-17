@@ -1,23 +1,22 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Users,
   GraduationCap,
   FileCheck2,
   AlertTriangle,
   Award,
-  Layers,
   Database,
   ArrowRight,
   CheckCircle2,
-  XCircle,
   Activity,
-  Flame,
   ShieldCheck,
   Zap,
   Shield,
   Clock,
   Ban,
-  UserCheck
+  UserCheck,
+  RefreshCw,
+  Server
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { AdminTab } from './AdminSidebar';
@@ -27,6 +26,12 @@ import {
   computeUserManagementStats
 } from '../../lib/roleManagementRules';
 import { calculateTestTotalMarks } from '../../lib/questionMarks';
+import {
+  evaluateEducatorTestHealth,
+  evaluateOfficialLaunchReadiness,
+  summarizeLegacyMigrationWarnings
+} from '../../lib/testEligibility';
+import { normalizeOptionKey } from '../../lib/testAnswerKeys';
 
 interface AdminDashboardOverviewProps {
   setActiveTab: (tab: AdminTab) => void;
@@ -48,15 +53,56 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
     dataLoading,
     dataError,
     isCatalogFromCache,
+    officialExamServerStatus,
+    retryExamServerCheck,
     approveTest,
     rejectTest,
     firebaseUser
   } = useQuiz();
 
+  const [moderatingTestId, setModeratingTestId] = useState<string | null>(null);
+  const [moderationError, setModerationError] = useState<string | null>(null);
+
   const pendingTests = tests.filter(t => t.status === 'Pending Approval');
-  const publishedTests = tests.filter(t => t.status === 'Published');
   const pendingTeachers = teachers.filter(t => t.status === 'Pending');
   const userStats = computeUserManagementStats(allUsers, teachers);
+  const launchReadiness = evaluateOfficialLaunchReadiness({
+    tests,
+    officialExamServerStatus,
+    dataLoading,
+    dataError
+  });
+  const legacySummary = summarizeLegacyMigrationWarnings(tests);
+
+  const handleQuickApprove = async (testId: string) => {
+    if (moderatingTestId) return;
+    setModerationError(null);
+    setModeratingTestId(testId);
+    try {
+      await approveTest(testId);
+    } catch (err) {
+      setModerationError(
+        err instanceof Error ? err.message : 'Unable to approve and publish test.'
+      );
+    } finally {
+      setModeratingTestId(null);
+    }
+  };
+
+  const handleQuickReject = async (testId: string) => {
+    if (moderatingTestId) return;
+    setModerationError(null);
+    setModeratingTestId(testId);
+    try {
+      await rejectTest(testId);
+    } catch (err) {
+      setModerationError(
+        err instanceof Error ? err.message : 'Unable to reject test.'
+      );
+    } finally {
+      setModeratingTestId(null);
+    }
+  };
 
   const openDirectory = (roleFilter: DirectoryRoleFilter = 'all', statusFilter: DirectoryStatusFilter = 'all') => {
     if (onOpenUserDirectory) {
@@ -246,8 +292,14 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
             <span className="text-[11px] font-semibold text-slate-400 uppercase">Published Tests</span>
             <FileCheck2 className="w-4 h-4 text-emerald-400" />
           </div>
-          <div className="text-2xl font-mono font-extrabold text-emerald-400">{publishedTests.length}</div>
-          <div className="text-[10px] text-slate-400">Active in student catalog</div>
+          <div className="text-2xl font-mono font-extrabold text-emerald-400">
+            {launchReadiness.readyPublishedCount}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            {launchReadiness.totalPublishedDocsCount !== launchReadiness.readyPublishedCount
+              ? `${launchReadiness.totalPublishedDocsCount} published doc(s) • ${launchReadiness.readyPublishedCount} candidate-eligible`
+              : 'Active in student catalog'}
+          </div>
         </div>
 
         <div className="glass-card p-5 rounded-2xl border border-white/5 space-y-1 hover:border-[#FF8C32]/30 transition">
@@ -304,6 +356,161 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
         </div>
       </div>
 
+      {/* Official Launch Readiness & Legacy Key Migration Status */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div
+          className={`glass-panel p-5 rounded-2xl border flex flex-col justify-between gap-3 ${
+            launchReadiness.overallStatus === 'server_unavailable'
+              ? 'border-rose-500/35 bg-rose-950/15'
+              : launchReadiness.overallStatus === 'no_published_tests'
+              ? 'border-amber-500/35 bg-amber-950/10'
+              : launchReadiness.overallStatus === 'ready'
+              ? 'border-emerald-500/30 bg-emerald-950/10'
+              : 'border-white/10'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Server
+                  className={`w-4 h-4 ${
+                    launchReadiness.serverStatus === 'unavailable'
+                      ? 'text-rose-400'
+                      : launchReadiness.serverStatus === 'ready'
+                      ? 'text-emerald-400'
+                      : 'text-amber-300'
+                  }`}
+                />
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
+                  Official Launch Readiness
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                    launchReadiness.overallStatus === 'ready'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : launchReadiness.overallStatus === 'server_unavailable'
+                      ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                      : 'bg-amber-500/15 text-amber-200 border-amber-500/30'
+                  }`}
+                >
+                  {launchReadiness.headline}
+                </span>
+              </div>
+              <p className="text-xs text-slate-200 leading-relaxed">{launchReadiness.detail}</p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void retryExamServerCheck()}
+              className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Recheck Server</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] pt-1">
+            <div className="p-2 rounded-xl bg-black/25 border border-white/5">
+              <div className="text-slate-400 text-[10px]">Grading Server</div>
+              <div
+                className={`font-mono font-bold ${
+                  launchReadiness.serverStatus === 'ready'
+                    ? 'text-emerald-300'
+                    : launchReadiness.serverStatus === 'unavailable'
+                    ? 'text-rose-300'
+                    : 'text-amber-300'
+                }`}
+              >
+                {launchReadiness.serverStatus === 'ready'
+                  ? 'ONLINE'
+                  : launchReadiness.serverStatus === 'unavailable'
+                  ? 'OFFLINE'
+                  : 'CHECKING'}
+              </div>
+            </div>
+            <div className="p-2 rounded-xl bg-black/25 border border-white/5">
+              <div className="text-slate-400 text-[10px]">Candidate-Ready</div>
+              <div className="font-mono font-bold text-white">
+                {launchReadiness.readyPublishedCount}
+              </div>
+            </div>
+            <div className="p-2 rounded-xl bg-black/25 border border-white/5">
+              <div className="text-slate-400 text-[10px]">Pending / Draft</div>
+              <div className="font-mono font-bold text-amber-300">
+                {launchReadiness.pendingApprovalCount} / {launchReadiness.draftCount}
+              </div>
+            </div>
+            <div className="p-2 rounded-xl bg-black/25 border border-white/5">
+              <div className="text-slate-400 text-[10px]">Outside Window</div>
+              <div className="font-mono font-bold text-cyan-300">
+                {launchReadiness.scheduledOutsideWindowCount}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          className={`glass-panel p-5 rounded-2xl border flex flex-col justify-between gap-3 ${
+            legacySummary.totalUnmigratedCount > 0
+              ? 'border-amber-500/35 bg-amber-500/10'
+              : 'border-white/10'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <AlertTriangle
+                  className={`w-4 h-4 ${
+                    legacySummary.totalUnmigratedCount > 0 ? 'text-amber-300' : 'text-emerald-400'
+                  }`}
+                />
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
+                  Private Answer-Key Migration Status
+                </span>
+              </div>
+              {legacySummary.totalUnmigratedCount > 0 ? (
+                <p className="text-xs text-amber-100 leading-relaxed">
+                  <strong>{legacySummary.totalUnmigratedCount}</strong> active test(s) still lack private server answer keys
+                  {legacySummary.publishedHiddenCount > 0
+                    ? ` (${legacySummary.publishedHiddenCount} marked Published but hidden from candidates)`
+                    : ''}.
+                  {' '}
+                  {legacySummary.migratableFromInlineCount > 0
+                    ? `${legacySummary.migratableFromInlineCount} can auto-migrate on Publish/Approve.`
+                    : ''}
+                  {legacySummary.missingKeysCompletelyCount > 0
+                    ? ` ${legacySummary.missingKeysCompletelyCount} lack inline keys and require re-saving questions.`
+                    : ''}
+                </p>
+              ) : (
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  All active assessments have private server answer keys configured for official exam grading.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('tests')}
+              className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold cursor-pointer transition"
+            >
+              Open Test Catalog
+            </button>
+            {legacySummary.pendingUnmigratedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('approvals')}
+                className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-200 text-[11px] font-bold cursor-pointer transition"
+              >
+                Review Pending Legacy ({legacySummary.pendingUnmigratedCount})
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* Two Column Layout: Pending Approvals & Recent Audit Logs */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Left: Test Approvals Queue Quick View */}
@@ -324,6 +531,22 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
               </button>
             </div>
 
+            {moderationError && (
+              <div
+                role="alert"
+                className="mb-3 p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2"
+              >
+                <span>{moderationError}</span>
+                <button
+                  type="button"
+                  onClick={() => setModerationError(null)}
+                  className="text-[11px] font-bold text-rose-300 hover:text-white cursor-pointer shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             {dataLoading && tests.length === 0 ? (
               <div className="p-8 text-center rounded-2xl bg-white/5 border border-white/5 text-xs text-slate-400">
                 Loading pending approvals…
@@ -340,43 +563,74 @@ export const AdminDashboardOverview: React.FC<AdminDashboardOverviewProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
-                {pendingTests.slice(0, 3).map(test => (
+                {pendingTests.slice(0, 3).map(test => {
+                  const health = evaluateEducatorTestHealth(test);
+                  const qCount = test.questions.length || Number(test.totalQuestions) || 0;
+                  const hasInlineKeys =
+                    Array.isArray(test.questions) &&
+                    test.questions.length > 0 &&
+                    test.questions.every(q => normalizeOptionKey(q.correctAnswer) !== null);
+                  const isBlocked =
+                    qCount === 0 ||
+                    health.code === 'invalid_config' ||
+                    (health.code === 'unmigrated_legacy' && !hasInlineKeys);
+                  const isBusy = moderatingTestId === test.id;
+
+                  return (
                   <div
                     key={test.id}
                     className="p-4 rounded-2xl bg-white/5 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:border-amber-500/40 transition"
                   >
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[9px] font-bold uppercase text-amber-300 bg-amber-500/20 px-2 py-0.5 rounded">
                           {test.category}
                         </span>
                         <span className="text-[11px] text-slate-400">{test.subject}</span>
+                        {health.code !== 'unpublished' && health.code !== 'ready' && (
+                          <span
+                            title={health.actionableHint}
+                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                              health.code === 'unmigrated_legacy' && hasInlineKeys
+                                ? 'bg-amber-500/15 text-amber-200 border-amber-500/30'
+                                : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                            }`}
+                          >
+                            {health.code === 'unmigrated_legacy' && hasInlineKeys
+                              ? 'Legacy — Auto-Migrates'
+                              : health.label}
+                          </span>
+                        )}
                       </div>
                       <h4 className="font-heading font-bold text-sm text-white mt-1">
                         {test.title}
                       </h4>
                       <p className="text-[11px] text-slate-400">
-                        By {test.teacherName || test.createdBy} • {test.durationMinutes} mins • {calculateTestTotalMarks(test.questions, test.maxMarks)} marks
+                        By {test.teacherName || test.createdBy} • {qCount} Qs • {test.durationMinutes} mins • {calculateTestTotalMarks(test.questions, test.maxMarks)} marks
                       </p>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
                       <button
-                        onClick={() => rejectTest(test.id)}
-                        className="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 text-xs font-semibold border border-rose-500/30 transition cursor-pointer"
+                        onClick={() => void handleQuickReject(test.id)}
+                        disabled={moderatingTestId !== null}
+                        className="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 disabled:opacity-40 disabled:cursor-not-allowed text-rose-300 text-xs font-semibold border border-rose-500/30 transition cursor-pointer"
                       >
-                        Reject
+                        {isBusy ? 'Working…' : 'Reject'}
                       </button>
                       <button
-                        onClick={() => approveTest(test.id)}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shadow cursor-pointer flex items-center gap-1"
+                        onClick={() => void handleQuickApprove(test.id)}
+                        disabled={isBlocked || moderatingTestId !== null}
+                        title={isBlocked ? health.actionableHint : 'Approve & Publish'}
+                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold transition shadow cursor-pointer flex items-center gap-1"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        Approve
+                        <span>{isBusy ? 'Working…' : 'Approve'}</span>
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

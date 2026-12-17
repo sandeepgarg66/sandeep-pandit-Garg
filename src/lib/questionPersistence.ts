@@ -3,7 +3,8 @@ import { normalizeStatementKey } from './questionParser.ts';
 import {
   DEFAULT_QUESTION_MARKS,
   resolveQuestionMarks,
-  calculateTestTotalMarks
+  calculateTestTotalMarks,
+  summarizeTestMarkingScheme
 } from './questionMarks.ts';
 import { MAX_TOTAL_TEST_QUESTIONS } from './testAnswerKeys.ts';
 
@@ -178,6 +179,7 @@ export interface PreparedAppendTestPayload {
   combinedQuestions: Question[];
   totalQuestions: number;
   maxMarks: number;
+  marksPerCorrect: number;
   nextStatus: TestStatus;
   nextApprovalStatus: 'Pending' | 'Approved' | 'Rejected';
   movedFromPublishedToPending: boolean;
@@ -205,9 +207,31 @@ export function prepareAppendQuestionsToTest(params: {
     throw new Error('Archived टेस्ट में नए प्रश्न नहीं जोड़े जा सकते। (Cannot append questions to an Archived test.)');
   }
 
-  const existingIds = new Set(targetTest.questions.map(q => q.id));
+  const existingQuestions = Array.isArray(targetTest.questions) ? targetTest.questions : [];
+  if (
+    existingQuestions.length === 0 &&
+    (Number(targetTest.totalQuestions) > 0 ||
+      targetTest.questionStorage === 'chunks' ||
+      (Number(targetTest.chunkCount) || 0) > 0)
+  ) {
+    throw new Error(
+      'टेस्ट के मौजूदा प्रश्न पूरी तरह लोड नहीं हुए हैं। डेटा रीफ़्रेश करने के बाद पुनः प्रयास करें। (Existing assessment questions are not hydrated yet; reload before appending.)'
+    );
+  }
+
+  const missingExistingKey = existingQuestions.find(q => {
+    const k = typeof q?.correctAnswer === 'string' ? q.correctAnswer.trim().toUpperCase() : '';
+    return k !== 'A' && k !== 'B' && k !== 'C' && k !== 'D';
+  });
+  if (missingExistingKey) {
+    throw new Error(
+      'टेस्ट की मौजूदा प्राइवेट उत्तर कुंजी (answer keys) लोड नहीं हुई हैं, इसलिए मौजूदा प्रश्नों की कुंजी बदलने से बचने हेतु अपडेट रोका गया है। (Private answer keys for existing questions are missing or not loaded; reload or re-migrate before appending.)'
+    );
+  }
+
+  const existingIds = new Set(existingQuestions.map(q => q.id));
   const existingStatements = new Set<string>();
-  for (const existingQ of targetTest.questions) {
+  for (const existingQ of existingQuestions) {
     const norm = normalizeStatementKey(existingQ.statement || '');
     if (norm) existingStatements.add(norm);
   }
@@ -245,7 +269,7 @@ export function prepareAppendQuestionsToTest(params: {
     appendedQuestions.push(sanitized);
   });
 
-  const existingSanitized = targetTest.questions.map(q =>
+  const existingSanitized = existingQuestions.map(q =>
     stripUndefinedDeep(
       sanitizeQuestionForFirestore(q, q.createdBy || targetTest.createdBy || callerUid, q.createdByName || authorName, {
         id: q.id,
@@ -263,9 +287,14 @@ export function prepareAppendQuestionsToTest(params: {
     );
   }
   const maxMarks = calculateTestTotalMarks(combinedQuestions);
+  const marksPerCorrect = summarizeTestMarkingScheme(
+    combinedQuestions,
+    targetTest.marksPerCorrect || DEFAULT_QUESTION_MARKS
+  ).minMark;
 
   // Enforce Admin-Only Test Approval Workflow:
-  // If a Teacher modifies a Published / Approved / Rejected test, it moves to Pending Approval (never auto-published).
+  // If a Teacher modifies a Published / Approved / Rejected / Pending / Scheduled test, it moves to Pending Approval (never auto-published).
+  // Draft remains Draft until submitted.
   let nextStatus: TestStatus = targetTest.status;
   let nextApprovalStatus: 'Pending' | 'Approved' | 'Rejected' = targetTest.approvalStatus || 'Pending';
   let movedFromPublishedToPending = false;
@@ -281,6 +310,7 @@ export function prepareAppendQuestionsToTest(params: {
     questions: combinedQuestions,
     totalQuestions,
     maxMarks,
+    marksPerCorrect,
     createdBy: targetTest.createdBy,
     status: nextStatus,
     approvalStatus: nextApprovalStatus,
@@ -297,6 +327,7 @@ export function prepareAppendQuestionsToTest(params: {
     questions: combinedQuestions,
     totalQuestions,
     maxMarks,
+    marksPerCorrect,
     status: nextStatus,
     approvalStatus: nextApprovalStatus,
     submittedAt: nowIso,
@@ -317,6 +348,7 @@ export function prepareAppendQuestionsToTest(params: {
     combinedQuestions,
     totalQuestions,
     maxMarks,
+    marksPerCorrect,
     nextStatus,
     nextApprovalStatus,
     movedFromPublishedToPending,

@@ -280,6 +280,67 @@ export function validateCompletePrivateAnswerKeys(
   return { valid: true, questionKeys: verifiedKeys };
 }
 
+export type AnswerKeyParityResult =
+  | { valid: true; questionKeys: Record<string, PrivateQuestionKey>; hasStaleExtraKeys: boolean }
+  | {
+      valid: false;
+      reason: string;
+      mismatchType: 'missing_keys' | 'count_mismatch' | 'marks_mismatch';
+    };
+
+/**
+ * Strictly checks parity between attached assessment questions and `testAnswerKeys/{testId}`:
+ * - Every question has a valid A-D key
+ * - Stored `questionCount` and `questionKeys` map size align
+ * - Per-question marks in candidate questions match private key marks (prevents server vs catalog maxMarks drift)
+ */
+export function checkPrivateAnswerKeyParity(
+  test: Pick<Test | ActiveExamTest, 'id' | 'questions'>,
+  answerKeyDoc: TestAnswerKeyDoc | null | undefined
+): AnswerKeyParityResult {
+  const baseCheck = validateCompletePrivateAnswerKeys(test, answerKeyDoc);
+  if (!baseCheck.valid) {
+    return {
+      valid: false,
+      reason: baseCheck.reason,
+      mismatchType: 'missing_keys'
+    };
+  }
+
+  const questions = Array.isArray(test.questions) ? test.questions : [];
+  const docKeyEntries = Object.keys(answerKeyDoc?.questionKeys || {});
+  const hasStaleExtraKeys =
+    docKeyEntries.length !== questions.length ||
+    (typeof answerKeyDoc?.questionCount === 'number' && answerKeyDoc.questionCount !== questions.length);
+
+  for (const q of questions) {
+    const priv = baseCheck.questionKeys[q.id];
+    const qMarks = roundMarks(resolveQuestionMarks(q.marks, DEFAULT_QUESTION_MARKS));
+    const privMarks = roundMarks(resolveQuestionMarks(priv.marks, DEFAULT_QUESTION_MARKS));
+    if (q.marks !== undefined && Math.abs(qMarks - privMarks) > 0.01) {
+      return {
+        valid: false,
+        reason: `Marks mismatch on question "${q.id}": candidate question has ${qMarks} marks while private answer key has ${privMarks} marks.`,
+        mismatchType: 'marks_mismatch'
+      };
+    }
+  }
+
+  if (hasStaleExtraKeys) {
+    return {
+      valid: false,
+      reason: `Private answer key count (${docKeyEntries.length}) does not match test questions count (${questions.length}).`,
+      mismatchType: 'count_mismatch'
+    };
+  }
+
+  return {
+    valid: true,
+    questionKeys: baseCheck.questionKeys,
+    hasStaleExtraKeys: false
+  };
+}
+
 /**
  * Hydrates a sanitized Test with private answer keys (used ONLY for authorized Educators,
  * Admins, or post-submission candidate review). Returns null if keys are missing/incomplete.

@@ -3,26 +3,27 @@ import {
   FileSpreadsheet,
   Plus,
   Search,
-  Filter,
-  Calendar,
-  Clock,
-  Award,
-  CheckCircle,
-  Eye,
   Trash2,
   Archive,
-  ArrowUpRight,
-  X
+  X,
+  AlertTriangle
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
-import { Test, TestCategory, TestStatus } from '../../types/quiz';
+import { Test, TestCategory } from '../../types/quiz';
 import {
   calculateTestTotalMarks,
   summarizeTestMarkingScheme,
   validatePositiveMarks
 } from '../../lib/questionMarks';
-import { MAX_TOTAL_TEST_QUESTIONS } from '../../lib/testAnswerKeys';
-import { evaluateEducatorTestHealth } from '../../lib/testEligibility';
+import {
+  MAX_INLINE_PUBLIC_QUESTIONS,
+  MAX_TOTAL_TEST_QUESTIONS,
+  normalizeOptionKey
+} from '../../lib/testAnswerKeys';
+import {
+  evaluateEducatorTestHealth,
+  summarizeLegacyMigrationWarnings
+} from '../../lib/testEligibility';
 
 export const TestManagementView: React.FC = () => {
   const {
@@ -47,6 +48,11 @@ export const TestManagementView: React.FC = () => {
   const [schedulingTestId, setSchedulingTestId] = useState<string | null>(null);
   const [scheduleStart, setScheduleStart] = useState('');
   const [scheduleEnd, setScheduleEnd] = useState('');
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [isScheduling, setIsScheduling] = useState(false);
+  const [isCreatingTest, setIsCreatingTest] = useState(false);
+  const [busyTestId, setBusyTestId] = useState<string | null>(null);
+  const [catalogActionError, setCatalogActionError] = useState<string | null>(null);
 
   // Form State for Admin New Test Creation
   const [newTitle, setNewTitle] = useState('');
@@ -57,6 +63,8 @@ export const TestManagementView: React.FC = () => {
   const [newNegativeMarking, setNewNegativeMarking] = useState(true);
   const [newNegativeMarks, setNewNegativeMarks] = useState(0.5);
   const [createTestError, setCreateTestError] = useState<string | null>(null);
+
+  const legacySummary = summarizeLegacyMigrationWarnings(tests);
 
   const filteredTests = tests.filter(test => {
     const matchesSearch =
@@ -69,8 +77,18 @@ export const TestManagementView: React.FC = () => {
 
   const handleCreateTestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingTest) return;
     setCreateTestError(null);
-    if (!newTitle.trim()) return;
+    if (!newTitle.trim()) {
+      setCreateTestError('Please provide an assessment title.');
+      return;
+    }
+
+    const durationNum = Number(newDuration);
+    if (!Number.isFinite(durationNum) || durationNum <= 0) {
+      setCreateTestError('Duration must be greater than 0 minutes.');
+      return;
+    }
 
     const marksCheck = validatePositiveMarks(newMarksPerCorrect);
     if (!marksCheck.valid || marksCheck.value === undefined) {
@@ -98,6 +116,7 @@ export const TestManagementView: React.FC = () => {
       testQuestions.length * marksCheck.value
     );
 
+    setIsCreatingTest(true);
     try {
       await createTest({
         title: newTitle.trim(),
@@ -105,7 +124,7 @@ export const TestManagementView: React.FC = () => {
         category: newCategory,
         subject: newSubject,
         topic: 'Comprehensive Assessment',
-        durationMinutes: Number(newDuration),
+        durationMinutes: durationNum,
         totalQuestions: testQuestions.length,
         maxMarks: computedMaxMarks,
         marksPerCorrect: testQuestions.length > 0 ? summary.minMark : marksCheck.value,
@@ -123,13 +142,51 @@ export const TestManagementView: React.FC = () => {
       setCreateTestError(
         err instanceof Error ? err.message : 'टेस्ट सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
       );
+    } finally {
+      setIsCreatingTest(false);
     }
   };
 
-  const handleScheduleSubmit = (testId: string) => {
-    if (!scheduleStart || !scheduleEnd) return;
-    scheduleTest(testId, scheduleStart, scheduleEnd);
-    setSchedulingTestId(null);
+  const openScheduleModal = (test: Test) => {
+    setScheduleError(null);
+    setScheduleStart(test.startDate || '');
+    setScheduleEnd(test.endDate || '');
+    setSchedulingTestId(test.id);
+  };
+
+  const handleScheduleSubmit = async (testId: string) => {
+    if (isScheduling) return;
+    setScheduleError(null);
+    if (!scheduleStart || !scheduleEnd) {
+      setScheduleError('Please select both start and deadline date/time values.');
+      return;
+    }
+    setIsScheduling(true);
+    try {
+      await scheduleTest(testId, scheduleStart, scheduleEnd);
+      setSchedulingTestId(null);
+    } catch (err) {
+      setScheduleError(
+        err instanceof Error ? err.message : 'Unable to save schedule window.'
+      );
+    } finally {
+      setIsScheduling(false);
+    }
+  };
+
+  const runCatalogAction = async (testId: string, fn: () => Promise<void>) => {
+    if (busyTestId) return;
+    setCatalogActionError(null);
+    setBusyTestId(testId);
+    try {
+      await fn();
+    } catch (err) {
+      setCatalogActionError(
+        err instanceof Error ? err.message : 'Unable to complete catalog operation.'
+      );
+    } finally {
+      setBusyTestId(null);
+    }
   };
 
   return (
@@ -146,13 +203,54 @@ export const TestManagementView: React.FC = () => {
         </div>
 
         <button
-          onClick={() => setIsCreateModalOpen(true)}
+          onClick={() => {
+            setCreateTestError(null);
+            setIsCreateModalOpen(true);
+          }}
           className="px-4 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-500 text-slate-950 font-bold text-xs shadow-lg transition flex items-center gap-2 cursor-pointer self-start sm:self-auto"
         >
           <Plus className="w-4 h-4" />
           <span>Create New Test</span>
         </button>
       </div>
+
+      {legacySummary.totalUnmigratedCount > 0 && (
+        <div className="glass-panel p-4 rounded-2xl border border-amber-500/35 bg-amber-500/10 flex items-start gap-3 text-xs">
+          <AlertTriangle className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-bold text-amber-200">
+              Legacy Answer-Key Migration Warning ({legacySummary.totalUnmigratedCount} Assessment{legacySummary.totalUnmigratedCount === 1 ? '' : 's'})
+            </div>
+            <p className="text-[11px] text-amber-100/90 leading-relaxed">
+              {legacySummary.publishedHiddenCount > 0
+                ? `${legacySummary.publishedHiddenCount} test(s) marked Published lack private server answer keys and remain hidden from candidates until migrated. `
+                : ''}
+              {legacySummary.migratableFromInlineCount > 0
+                ? `Click Publish on legacy tests with inline keys to migrate keys to private storage. `
+                : ''}
+              {legacySummary.missingKeysCompletelyCount > 0
+                ? `${legacySummary.missingKeysCompletelyCount} legacy test(s) have no recoverable answer keys and must have questions re-saved first.`
+                : ''}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {catalogActionError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-3"
+        >
+          <span>{catalogActionError}</span>
+          <button
+            type="button"
+            onClick={() => setCatalogActionError(null)}
+            className="text-rose-300 hover:text-white font-bold text-[11px] shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="glass-panel p-4 rounded-2xl border border-white/10 flex flex-col md:flex-row items-center justify-between gap-4">
@@ -239,6 +337,21 @@ export const TestManagementView: React.FC = () => {
               ) : (
                 filteredTests.map(test => {
                   const health = evaluateEducatorTestHealth(test);
+                  const qCount = test.questions.length || Number(test.totalQuestions) || 0;
+                  const hasInlineKeys =
+                    Array.isArray(test.questions) &&
+                    test.questions.length > 0 &&
+                    test.questions.every(q => normalizeOptionKey(q.correctAnswer) !== null);
+                  const publishBlocked =
+                    qCount === 0 ||
+                    health.code === 'invalid_config' ||
+                    (health.code === 'unmigrated_legacy' && !hasInlineKeys);
+                  const canMigrateAndPublish =
+                    test.status === 'Published' &&
+                    health.code === 'unmigrated_legacy' &&
+                    hasInlineKeys;
+                  const isBusy = busyTestId === test.id;
+
                   return (
                 <tr key={test.id} className="hover:bg-white/5 transition">
                   <td className="px-5 py-3.5">
@@ -246,6 +359,11 @@ export const TestManagementView: React.FC = () => {
                     <div className="text-[11px] text-slate-400">
                       Author: <span className="text-slate-300">{test.teacherName || test.createdBy}</span> • Max Marks: {calculateTestTotalMarks(test.questions, test.maxMarks)}
                     </div>
+                    {(test.startDate || test.endDate) && (
+                      <div className="text-[10px] font-mono text-cyan-300/90 mt-0.5">
+                        Window: {test.startDate || 'Open'} → {test.endDate || 'No End'}
+                      </div>
+                    )}
                   </td>
                   <td className="px-5 py-3.5">
                     <span className="text-[10px] font-bold uppercase text-[#FF8C32] bg-[#FF8C32]/10 px-2 py-0.5 rounded border border-[#FF8C32]/20">
@@ -254,7 +372,10 @@ export const TestManagementView: React.FC = () => {
                     <div className="text-xs text-slate-300 mt-1">{test.subject}</div>
                   </td>
                   <td className="px-5 py-3.5 text-center font-mono font-bold text-white">
-                    {test.questions.length} Qs
+                    <div>{qCount} Qs</div>
+                    {qCount > MAX_INLINE_PUBLIC_QUESTIONS && (
+                      <div className="text-[9px] text-cyan-300 font-semibold">Chunked</div>
+                    )}
                   </td>
                   <td className="px-5 py-3.5 text-center font-mono text-slate-300">
                     {test.durationMinutes} mins
@@ -294,41 +415,57 @@ export const TestManagementView: React.FC = () => {
                   </td>
                   <td className="px-5 py-3.5 text-right">
                     <div className="flex items-center justify-end gap-1.5">
-                      {test.status !== 'Published' ? (
+                      {test.status !== 'Published' || canMigrateAndPublish ? (
                         <button
-                          onClick={() => publishTest(test.id)}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition cursor-pointer"
+                          onClick={() => void runCatalogAction(test.id, () => publishTest(test.id))}
+                          disabled={publishBlocked || busyTestId !== null}
+                          title={
+                            publishBlocked
+                              ? health.actionableHint
+                              : canMigrateAndPublish
+                              ? 'Migrate legacy answer keys & publish'
+                              : 'Publish test'
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-emerald-950/40 hover:bg-emerald-900/60 disabled:opacity-40 disabled:cursor-not-allowed text-emerald-300 text-xs font-semibold border border-emerald-500/30 transition cursor-pointer"
                         >
-                          Publish
+                          {isBusy ? 'Working…' : canMigrateAndPublish ? 'Migrate & Publish' : 'Publish'}
                         </button>
                       ) : (
                         <button
-                          onClick={() => unpublishTest(test.id)}
-                          className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-semibold border border-white/10 transition cursor-pointer"
+                          onClick={() => void runCatalogAction(test.id, () => unpublishTest(test.id))}
+                          disabled={busyTestId !== null}
+                          className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-300 text-xs font-semibold border border-white/10 transition cursor-pointer"
                         >
-                          Unpublish
+                          {isBusy ? 'Working…' : 'Unpublish'}
                         </button>
                       )}
 
                       <button
-                        onClick={() => setSchedulingTestId(test.id)}
-                        className="px-2.5 py-1 rounded-lg bg-cyan-950/40 hover:bg-cyan-900/60 text-cyan-300 text-xs font-semibold border border-cyan-500/30 transition cursor-pointer"
-                        title="Set Exam Window"
+                        onClick={() => openScheduleModal(test)}
+                        disabled={busyTestId !== null || (test.status !== 'Published' && test.status !== 'Scheduled')}
+                        className="px-2.5 py-1 rounded-lg bg-cyan-950/40 hover:bg-cyan-900/60 disabled:opacity-40 disabled:cursor-not-allowed text-cyan-300 text-xs font-semibold border border-cyan-500/30 transition cursor-pointer"
+                        title={
+                          test.status !== 'Published' && test.status !== 'Scheduled'
+                            ? 'Publish assessment first before scheduling its availability window.'
+                            : 'Set Exam Window'
+                        }
                       >
                         Schedule
                       </button>
 
                       <button
-                        onClick={() => archiveTest(test.id)}
-                        className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition cursor-pointer"
+                        onClick={() => void runCatalogAction(test.id, () => archiveTest(test.id))}
+                        disabled={busyTestId !== null}
+                        className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-400 hover:text-white transition cursor-pointer"
                         title="Archive"
                       >
                         <Archive className="w-3.5 h-3.5" />
                       </button>
 
                       <button
-                        onClick={() => deleteTest(test.id)}
-                        className="p-1.5 rounded-lg bg-rose-950/30 hover:bg-rose-900/60 text-rose-300 hover:text-rose-200 transition cursor-pointer"
+                        onClick={() => void runCatalogAction(test.id, () => deleteTest(test.id))}
+                        disabled={busyTestId !== null}
+                        className="p-1.5 rounded-lg bg-rose-950/30 hover:bg-rose-900/60 disabled:opacity-40 text-rose-300 hover:text-rose-200 transition cursor-pointer"
                         title="Delete"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -353,12 +490,20 @@ export const TestManagementView: React.FC = () => {
                 Schedule Examination Window
               </h3>
               <button
+                type="button"
+                disabled={isScheduling}
                 onClick={() => setSchedulingTestId(null)}
-                className="p-1 text-slate-400 hover:text-white"
+                className="p-1 text-slate-400 hover:text-white disabled:opacity-40"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {scheduleError && (
+              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-xs text-rose-200 font-semibold">
+                {scheduleError}
+              </div>
+            )}
 
             <div className="space-y-3 text-xs">
               <div>
@@ -366,7 +511,10 @@ export const TestManagementView: React.FC = () => {
                 <input
                   type="datetime-local"
                   value={scheduleStart}
-                  onChange={e => setScheduleStart(e.target.value)}
+                  onChange={e => {
+                    setScheduleStart(e.target.value);
+                    setScheduleError(null);
+                  }}
                   className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
                 />
               </div>
@@ -375,7 +523,10 @@ export const TestManagementView: React.FC = () => {
                 <input
                   type="datetime-local"
                   value={scheduleEnd}
-                  onChange={e => setScheduleEnd(e.target.value)}
+                  onChange={e => {
+                    setScheduleEnd(e.target.value);
+                    setScheduleError(null);
+                  }}
                   className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-white"
                 />
               </div>
@@ -383,16 +534,20 @@ export const TestManagementView: React.FC = () => {
 
             <div className="flex justify-end gap-2 pt-2">
               <button
+                type="button"
+                disabled={isScheduling}
                 onClick={() => setSchedulingTestId(null)}
-                className="px-4 py-2 rounded-xl bg-white/10 text-white font-semibold text-xs"
+                className="px-4 py-2 rounded-xl bg-white/10 text-white font-semibold text-xs disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                onClick={() => handleScheduleSubmit(schedulingTestId)}
-                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs"
+                type="button"
+                disabled={isScheduling}
+                onClick={() => void handleScheduleSubmit(schedulingTestId)}
+                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold text-xs cursor-pointer"
               >
-                Save Schedule
+                {isScheduling ? 'Saving…' : 'Save Schedule'}
               </button>
             </div>
           </div>
@@ -408,8 +563,10 @@ export const TestManagementView: React.FC = () => {
                 Create Institutional Test
               </h3>
               <button
+                type="button"
+                disabled={isCreatingTest}
                 onClick={() => setIsCreateModalOpen(false)}
-                className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                className="p-1 text-slate-400 hover:text-white cursor-pointer disabled:opacity-40"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -548,16 +705,18 @@ export const TestManagementView: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={isCreatingTest}
                   onClick={() => setIsCreateModalOpen(false)}
-                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold cursor-pointer"
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-500 text-slate-950 font-bold shadow-lg cursor-pointer"
+                  disabled={isCreatingTest}
+                  className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-500 disabled:opacity-50 text-slate-950 font-bold shadow-lg cursor-pointer"
                 >
-                  Create & Publish
+                  {isCreatingTest ? 'Saving…' : 'Create & Publish'}
                 </button>
               </div>
             </form>

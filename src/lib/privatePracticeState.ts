@@ -4,8 +4,8 @@ import type {
   Question,
   Test,
   TestAttempt
-} from '../types/quiz';
-import { isStudentFacingQuestionTextUsable } from './studentMetrics';
+} from '../types/quiz.ts';
+import { isStudentFacingQuestionTextUsable } from './studentMetrics.ts';
 
 export type VerifiedAccountRole = 'student' | 'teacher' | 'admin' | null;
 export type VerifiedAccountStatus = 'Active' | 'Suspended' | null;

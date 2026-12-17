@@ -1,5 +1,5 @@
-import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz';
-import { stripUndefinedDeep } from './questionPersistence';
+import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz.ts';
+import { stripUndefinedDeep } from './questionPersistence.ts';
 
 /**
  * Public client feature flag controlling whether Email/Password Sign-In,

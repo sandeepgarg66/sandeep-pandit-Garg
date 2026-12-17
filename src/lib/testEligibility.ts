@@ -1,7 +1,29 @@
-import type { PlatformSettings, Test } from '../types/quiz.ts';
+import type {
+  CandidateQuestionChunkDoc,
+  PlatformSettings,
+  Question,
+  Test,
+  TestAnswerKeyDoc
+} from '../types/quiz.ts';
 import { isDemoTestRecord } from './demoMode.ts';
-import { calculateTestTotalMarks, parsePositiveMarks, roundMarks } from './questionMarks.ts';
-import { MAX_INLINE_PUBLIC_QUESTIONS, MAX_TOTAL_TEST_QUESTIONS } from './testAnswerKeys.ts';
+import {
+  DEFAULT_QUESTION_MARKS,
+  calculateTestTotalMarks,
+  parsePositiveMarks,
+  roundMarks,
+  summarizeTestMarkingScheme
+} from './questionMarks.ts';
+import {
+  ALL_CANDIDATE_CHUNK_IDS,
+  MAX_INLINE_PUBLIC_QUESTIONS,
+  MAX_TOTAL_TEST_QUESTIONS,
+  checkPrivateAnswerKeyParity,
+  hydrateTestWithPrivateAnswerKeys,
+  normalizeOptionKey,
+  sanitizeQuestionsForCandidatePure,
+  splitTestForPrivateAnswerKeys,
+  validateCompletePrivateAnswerKeys
+} from './testAnswerKeys.ts';
 
 const VALID_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -364,4 +386,512 @@ export function shouldShowHomepageBanner(params: {
   }
 
   return true;
+}
+
+const APPROVAL_OPTION_E_LEAK_REGEX =
+  /\b(?:option\s*e|unattempted|no\s*response|skip\s*question)\b|अनुत्तरित/i;
+
+export interface PreparedTestApprovalPlan {
+  firestoreTestUpdate: Record<string, unknown>;
+  answerKeyWrite: TestAnswerKeyDoc | null;
+  chunkWrites: Array<{ chunkId: string; doc: CandidateQuestionChunkDoc }>;
+  staleChunkIds: string[];
+  statePatch: Partial<Test>;
+  migratedLegacyKeys: boolean;
+  questionStorage: 'inline' | 'chunks';
+  chunkCount: number;
+  totalQuestions: number;
+  maxMarks: number;
+  marksPerCorrect: number;
+}
+
+/**
+ * Pure workflow planner for Admin `approveTest` / `publishTest`.
+ * Enforces:
+ * - Non-empty valid A-D MCQs (no Option E leakage)
+ * - Valid duration, negative marks, and schedule window
+ * - Parity between `tests` metadata (`totalQuestions`, `maxMarks`, `marksPerCorrect`, `questionStorage`, `chunkCount`),
+ *   `candidateChunks`, and `testAnswerKeys`
+ * - Safe inline legacy private-key migration when inline A-D keys exist, failing closed otherwise
+ * - Clears stale rejection fields when approved & published
+ */
+export function prepareTestForApprovalAndPublish(params: {
+  rawTest: Test;
+  effectiveQuestions: Question[];
+  rawKeyDoc: TestAnswerKeyDoc | null | undefined;
+  adminUid: string;
+  adminName: string;
+  approvedTimestamp: string;
+}): PreparedTestApprovalPlan {
+  const { rawTest, effectiveQuestions, rawKeyDoc, adminUid, adminName, approvedTimestamp } = params;
+
+  if (!rawTest || typeof rawTest !== 'object') {
+    throw new Error('Assessment document not found.');
+  }
+  if (!String(rawTest.title || '').trim()) {
+    throw new Error('Cannot publish test: title is required.');
+  }
+
+  const questions = Array.isArray(effectiveQuestions) ? effectiveQuestions : [];
+  if (questions.length === 0) {
+    throw new Error('Cannot publish test: at least 1 valid MCQ is required (empty papers cannot be published).');
+  }
+  if (questions.length > MAX_TOTAL_TEST_QUESTIONS) {
+    throw new Error(`Cannot publish test: question count (${questions.length}) exceeds maximum of ${MAX_TOTAL_TEST_QUESTIONS}.`);
+  }
+
+  for (const q of questions) {
+    const opts = q?.options;
+    if (
+      !opts ||
+      APPROVAL_OPTION_E_AK_CHECK(opts.A) ||
+      APPROVAL_OPTION_E_AK_CHECK(opts.B) ||
+      APPROVAL_OPTION_E_AK_CHECK(opts.C) ||
+      APPROVAL_OPTION_E_AK_CHECK(opts.D)
+    ) {
+      throw new Error(
+        `Cannot publish test: question "${q?.id || 'unknown'}" contains an invalid Option E / Unattempted label inside options A-D.`
+      );
+    }
+  }
+
+  const computedTotalQuestions = questions.length;
+  const computedMaxMarks = calculateTestTotalMarks(questions);
+  const computedMarksPerCorrect = summarizeTestMarkingScheme(
+    questions,
+    rawTest.marksPerCorrect || DEFAULT_QUESTION_MARKS
+  ).minMark;
+  const expectedStorage: 'inline' | 'chunks' =
+    computedTotalQuestions > MAX_INLINE_PUBLIC_QUESTIONS ? 'chunks' : 'inline';
+  const expectedChunkCount =
+    expectedStorage === 'chunks'
+      ? Math.ceil(computedTotalQuestions / MAX_INLINE_PUBLIC_QUESTIONS)
+      : 0;
+
+  const structuralCheck = evaluateCandidateTestEligibility(
+    {
+      ...rawTest,
+      questions,
+      status: 'Published',
+      hasPrivateAnswerKeys: true,
+      totalQuestions: computedTotalQuestions,
+      maxMarks: computedMaxMarks,
+      chunkCount: expectedChunkCount,
+      questionStorage: expectedStorage
+    },
+    { allowDemo: false }
+  );
+
+  const blockingReasons = structuralCheck.reasons.filter(r => r !== 'outside_schedule_window');
+  if (blockingReasons.length > 0) {
+    if (blockingReasons.includes('invalid_schedule_window')) {
+      throw new Error('Cannot publish test: schedule start date/time must be valid and before the end deadline.');
+    }
+    if (blockingReasons.includes('invalid_duration')) {
+      throw new Error('Cannot publish test: durationMinutes must be greater than 0.');
+    }
+    if (blockingReasons.includes('invalid_negative_marks')) {
+      throw new Error('Cannot publish test: negative marking penalty cannot be negative.');
+    }
+    if (blockingReasons.includes('duplicate_question_id')) {
+      throw new Error('Cannot publish test: duplicate question IDs detected inside assessment.');
+    }
+    throw new Error('Cannot publish test: question structure, options A-D, or marks are invalid.');
+  }
+
+  const rawInlineQuestions = Array.isArray(rawTest.questions) ? rawTest.questions : [];
+  const hasInlineSecrets = rawInlineQuestions.some(q => {
+    const rec = q as unknown as Record<string, unknown>;
+    return 'correctAnswer' in rec || 'explanation' in rec;
+  });
+  const hasAllInlineKeys = questions.every(q => normalizeOptionKey(q?.correctAnswer) !== null);
+
+  const keyBaseCheck = validateCompletePrivateAnswerKeys(
+    { id: rawTest.id, questions },
+    rawKeyDoc
+  );
+
+  let hydratedQuestions: Question[] = questions;
+  let answerKeyWrite: TestAnswerKeyDoc | null = null;
+  let chunkWrites: Array<{ chunkId: string; doc: CandidateQuestionChunkDoc }> = [];
+  let staleChunkIds: string[] = [];
+  let migratedLegacyKeys = false;
+  let sanitizedInlineQuestions: Question[] = [];
+
+  if (!keyBaseCheck.valid) {
+    if (!hasAllInlineKeys) {
+      throw new Error(
+        'Cannot publish test: private answer keys are incomplete or missing. Please migrate or re-save answer keys before publishing.'
+      );
+    }
+    const split = splitTestForPrivateAnswerKeys(
+      {
+        ...rawTest,
+        questions,
+        marksPerCorrect: computedMarksPerCorrect
+      },
+      approvedTimestamp
+    );
+    answerKeyWrite = split.answerKeyDoc;
+    chunkWrites = split.candidateChunks;
+    staleChunkIds = split.staleChunkIds;
+    sanitizedInlineQuestions = split.sanitizedTest.questions;
+    hydratedQuestions = questions;
+    migratedLegacyKeys = true;
+  } else {
+    const parity = checkPrivateAnswerKeyParity({ id: rawTest.id, questions }, rawKeyDoc);
+    if (!parity.valid && parity.mismatchType === 'marks_mismatch') {
+      throw new Error(`Cannot publish test: ${parity.reason}`);
+    }
+
+    const hydrated = hydrateTestWithPrivateAnswerKeys(
+      { ...rawTest, questions },
+      rawKeyDoc
+    );
+    if (!hydrated) {
+      throw new Error('Cannot publish test: private answer keys are incomplete or missing.');
+    }
+    hydratedQuestions = hydrated.questions;
+
+    const needsStorageMigrationOrResync =
+      expectedStorage === 'chunks' ||
+      rawTest.questionStorage === 'chunks' ||
+      (Number(rawTest.chunkCount) || 0) !== expectedChunkCount ||
+      rawInlineQuestions.length > MAX_INLINE_PUBLIC_QUESTIONS ||
+      hasInlineSecrets ||
+      !parity.valid ||
+      rawTest.hasPrivateAnswerKeys !== true;
+
+    if (needsStorageMigrationOrResync) {
+      const split = splitTestForPrivateAnswerKeys(
+        {
+          ...hydrated,
+          marksPerCorrect: computedMarksPerCorrect
+        },
+        approvedTimestamp
+      );
+      if (!parity.valid) {
+        answerKeyWrite = split.answerKeyDoc;
+      }
+      if (expectedStorage === 'chunks' || rawTest.questionStorage === 'chunks' || (Number(rawTest.chunkCount) || 0) > 0) {
+        chunkWrites = split.candidateChunks;
+        staleChunkIds = split.staleChunkIds;
+      }
+      sanitizedInlineQuestions = split.sanitizedTest.questions;
+    } else {
+      sanitizedInlineQuestions = sanitizeQuestionsForCandidatePure(questions) as unknown as Question[];
+    }
+  }
+
+  const firestoreTestUpdate: Record<string, unknown> = {
+    status: 'Published',
+    approvalStatus: 'Approved',
+    approvedBy: adminUid,
+    approvedByName: adminName,
+    approvedAt: approvedTimestamp,
+    rejectedBy: null,
+    rejectedByName: null,
+    rejectedAt: null,
+    rejectionReason: null,
+    questions: sanitizedInlineQuestions,
+    questionStorage: expectedStorage,
+    chunkCount: expectedChunkCount,
+    totalQuestions: computedTotalQuestions,
+    maxMarks: computedMaxMarks,
+    marksPerCorrect: computedMarksPerCorrect,
+    hasPrivateAnswerKeys: true,
+    answerKeyMigratedAt: rawTest.answerKeyMigratedAt || approvedTimestamp
+  };
+
+  if (expectedStorage === 'inline' && (rawTest.questionStorage === 'chunks' || (Number(rawTest.chunkCount) || 0) > 0)) {
+    staleChunkIds = [...ALL_CANDIDATE_CHUNK_IDS];
+  }
+
+  const statePatch: Partial<Test> = {
+    status: 'Published',
+    approvalStatus: 'Approved',
+    approvedBy: adminUid,
+    approvedByName: adminName,
+    approvedAt: approvedTimestamp,
+    rejectedBy: undefined,
+    rejectedByName: undefined,
+    rejectedAt: undefined,
+    rejectionReason: undefined,
+    questions: hydratedQuestions,
+    questionStorage: expectedStorage,
+    chunkCount: expectedChunkCount,
+    totalQuestions: computedTotalQuestions,
+    maxMarks: computedMaxMarks,
+    marksPerCorrect: computedMarksPerCorrect,
+    hasPrivateAnswerKeys: true,
+    answerKeyMigratedAt: rawTest.answerKeyMigratedAt || approvedTimestamp
+  };
+
+  return {
+    firestoreTestUpdate,
+    answerKeyWrite,
+    chunkWrites,
+    staleChunkIds,
+    statePatch,
+    migratedLegacyKeys,
+    questionStorage: expectedStorage,
+    chunkCount: expectedChunkCount,
+    totalQuestions: computedTotalQuestions,
+    maxMarks: computedMaxMarks,
+    marksPerCorrect: computedMarksPerCorrect
+  };
+}
+
+function APPROVAL_OPTION_E_AK_CHECK(value: unknown): boolean {
+  return typeof value !== 'string' || !value.trim() || APPROVAL_OPTION_E_LEAK_REGEX.test(value);
+}
+
+/**
+ * Validates schedule window and ensures scheduled assessments stay `Published`
+ * (readable in Firestore rules during their `[startDate, endDate]` availability window)
+ * without bypassing approval, empty-paper, or private-key requirements.
+ */
+export function prepareScheduleTestUpdate(params: {
+  test: Test | undefined;
+  startDate: string;
+  endDate: string;
+}): { startDate: string; endDate: string; nextStatus: 'Published' } {
+  const { test } = params;
+  if (!test) {
+    throw new Error('Assessment not found.');
+  }
+  const startDate = String(params.startDate || '').trim();
+  const endDate = String(params.endDate || '').trim();
+  if (!startDate || !endDate) {
+    throw new Error('Please provide both start and end dates for the schedule window.');
+  }
+  const startParsed = parseScheduleTimestampMs(startDate, false);
+  const endParsed = parseScheduleTimestampMs(endDate, true);
+  if (!startParsed.valid || !endParsed.valid || startParsed.ms === null || endParsed.ms === null) {
+    throw new Error('Please enter valid start and end date/time values.');
+  }
+  if (startParsed.ms > endParsed.ms) {
+    throw new Error('Schedule start date/time must be earlier than or equal to the end deadline.');
+  }
+
+  const health = evaluateEducatorTestHealth(test);
+  if (health.code === 'unmigrated_legacy') {
+    throw new Error('Cannot schedule legacy test without private answer keys. Approve & migrate keys first.');
+  }
+  if (health.code === 'empty_questions') {
+    throw new Error('Cannot schedule an empty assessment (0 questions). Add MCQs first.');
+  }
+  if (health.code === 'count_or_marks_mismatch' || health.code === 'invalid_config') {
+    if (!health.reasons.includes('invalid_schedule_window') || health.reasons.length > 1) {
+      throw new Error(`Cannot schedule test: ${health.actionableHint}`);
+    }
+  }
+
+  if (test.status !== 'Published' && test.status !== 'Scheduled') {
+    throw new Error(
+      `Cannot schedule a "${test.status}" assessment directly. Approve & Publish it first, then set its schedule window.`
+    );
+  }
+
+  return {
+    startDate,
+    endDate,
+    nextStatus: 'Published'
+  };
+}
+
+export interface LegacyMigrationWarningSummary {
+  totalUnmigratedCount: number;
+  publishedHiddenCount: number;
+  pendingUnmigratedCount: number;
+  migratableFromInlineCount: number;
+  missingKeysCompletelyCount: number;
+  affectedTestIds: string[];
+}
+
+export function summarizeLegacyMigrationWarnings(
+  tests: ReadonlyArray<Partial<Test>> | null | undefined
+): LegacyMigrationWarningSummary {
+  if (!Array.isArray(tests)) {
+    return {
+      totalUnmigratedCount: 0,
+      publishedHiddenCount: 0,
+      pendingUnmigratedCount: 0,
+      migratableFromInlineCount: 0,
+      missingKeysCompletelyCount: 0,
+      affectedTestIds: []
+    };
+  }
+
+  let totalUnmigratedCount = 0;
+  let publishedHiddenCount = 0;
+  let pendingUnmigratedCount = 0;
+  let migratableFromInlineCount = 0;
+  let missingKeysCompletelyCount = 0;
+  const affectedTestIds: string[] = [];
+
+  for (const t of tests) {
+    if (!t || isDemoTestRecord(t) || t.status === 'Archived') continue;
+    if (t.hasPrivateAnswerKeys === true) continue;
+
+    totalUnmigratedCount++;
+    if (t.id) affectedTestIds.push(t.id);
+    if (t.status === 'Published') publishedHiddenCount++;
+    if (t.status === 'Pending Approval') pendingUnmigratedCount++;
+
+    const qs: Partial<Question>[] = Array.isArray(t.questions) ? t.questions : [];
+    const hasInlineKeys =
+      qs.length > 0 && qs.every((q: Partial<Question>) => normalizeOptionKey(q?.correctAnswer) !== null);
+    if (hasInlineKeys) {
+      migratableFromInlineCount++;
+    } else {
+      missingKeysCompletelyCount++;
+    }
+  }
+
+  return {
+    totalUnmigratedCount,
+    publishedHiddenCount,
+    pendingUnmigratedCount,
+    migratableFromInlineCount,
+    missingKeysCompletelyCount,
+    affectedTestIds
+  };
+}
+
+export interface OfficialLaunchReadinessSummary {
+  overallStatus: 'checking' | 'server_unavailable' | 'no_published_tests' | 'ready';
+  serverStatus: 'checking' | 'ready' | 'unavailable';
+  catalogStatus: 'loading' | 'error' | 'no_published_tests' | 'ready';
+  readyPublishedCount: number;
+  totalPublishedDocsCount: number;
+  pendingApprovalCount: number;
+  draftCount: number;
+  scheduledOutsideWindowCount: number;
+  unmigratedLegacyCount: number;
+  blockerReasons: Array<
+    'catalog_error' | 'exam_server_unavailable' | 'no_published_tests' | 'unmigrated_legacy_keys'
+  >;
+  headline: string;
+  detail: string;
+}
+
+/**
+ * Clearly separates Official Exam Server availability (`adminSdkConfigured` / `/api/health`)
+ * from catalog publication readiness (`0` candidate-eligible published tests vs Draft/Pending/Legacy),
+ * so an offline server is never misreported as "unpublished tests" and vice versa.
+ */
+export function evaluateOfficialLaunchReadiness(params: {
+  tests: ReadonlyArray<Partial<Test>> | null | undefined;
+  officialExamServerStatus: 'checking' | 'ready' | 'unavailable';
+  dataLoading?: boolean;
+  dataError?: string | null;
+  nowMs?: number;
+}): OfficialLaunchReadinessSummary {
+  const list = Array.isArray(params.tests) ? params.tests.filter(t => t && !isDemoTestRecord(t)) : [];
+  const nowMs = params.nowMs ?? Date.now();
+  const readyPublishedCount = filterEligibleCandidatePublishedTests(list, { allowDemo: false, nowMs }).length;
+  const totalPublishedDocsCount = list.filter(t => t.status === 'Published').length;
+  const pendingApprovalCount = list.filter(t => t.status === 'Pending Approval').length;
+  const draftCount = list.filter(t => t.status === 'Draft').length;
+  const scheduledOutsideWindowCount = list.filter(
+    t => t.status === 'Published' && evaluateEducatorTestHealth(t, nowMs).code === 'outside_schedule_window'
+  ).length;
+  const legacySummary = summarizeLegacyMigrationWarnings(list);
+
+  const catalogStatus: OfficialLaunchReadinessSummary['catalogStatus'] = params.dataError
+    ? 'error'
+    : params.dataLoading && list.length === 0
+    ? 'loading'
+    : readyPublishedCount > 0
+    ? 'ready'
+    : 'no_published_tests';
+
+  const blockerReasons: OfficialLaunchReadinessSummary['blockerReasons'] = [];
+  if (params.dataError) blockerReasons.push('catalog_error');
+  if (params.officialExamServerStatus === 'unavailable') blockerReasons.push('exam_server_unavailable');
+  if (catalogStatus === 'no_published_tests') blockerReasons.push('no_published_tests');
+  if (legacySummary.totalUnmigratedCount > 0) blockerReasons.push('unmigrated_legacy_keys');
+
+  if (params.officialExamServerStatus === 'checking') {
+    return {
+      overallStatus: 'checking',
+      serverStatus: 'checking',
+      catalogStatus,
+      readyPublishedCount,
+      totalPublishedDocsCount,
+      pendingApprovalCount,
+      draftCount,
+      scheduledOutsideWindowCount,
+      unmigratedLegacyCount: legacySummary.totalUnmigratedCount,
+      blockerReasons,
+      headline: 'Checking Official Exam Server',
+      detail:
+        readyPublishedCount > 0
+          ? `${readyPublishedCount} published test(s) ready in catalog; verifying official grading server.`
+          : 'Verifying official grading server status and published catalog.'
+    };
+  }
+
+  if (params.officialExamServerStatus === 'unavailable') {
+    return {
+      overallStatus: 'server_unavailable',
+      serverStatus: 'unavailable',
+      catalogStatus,
+      readyPublishedCount,
+      totalPublishedDocsCount,
+      pendingApprovalCount,
+      draftCount,
+      scheduledOutsideWindowCount,
+      unmigratedLegacyCount: legacySummary.totalUnmigratedCount,
+      blockerReasons,
+      headline: 'Official Exam Server Unavailable',
+      detail:
+        readyPublishedCount > 0
+          ? `Server Admin SDK is offline/unconfigured (${readyPublishedCount} published test(s) exist in catalog, Practice Hub stays usable).`
+          : `Server Admin SDK is offline/unconfigured AND 0 candidate-ready published tests (${pendingApprovalCount} pending, ${draftCount} draft).`
+    };
+  }
+
+  if (readyPublishedCount === 0) {
+    const breakdownParts: string[] = [];
+    if (pendingApprovalCount > 0) breakdownParts.push(`${pendingApprovalCount} pending approval`);
+    if (draftCount > 0) breakdownParts.push(`${draftCount} draft`);
+    if (scheduledOutsideWindowCount > 0) breakdownParts.push(`${scheduledOutsideWindowCount} outside schedule window`);
+    if (legacySummary.publishedHiddenCount > 0) {
+      breakdownParts.push(`${legacySummary.publishedHiddenCount} published awaiting key migration`);
+    }
+    const breakdownText =
+      breakdownParts.length > 0 ? breakdownParts.join(', ') : 'no tests created yet';
+
+    return {
+      overallStatus: 'no_published_tests',
+      serverStatus: 'ready',
+      catalogStatus,
+      readyPublishedCount,
+      totalPublishedDocsCount,
+      pendingApprovalCount,
+      draftCount,
+      scheduledOutsideWindowCount,
+      unmigratedLegacyCount: legacySummary.totalUnmigratedCount,
+      blockerReasons,
+      headline: 'No Ready Published Tests',
+      detail: `Official exam server is online, but 0 tests are candidate-eligible (${breakdownText}).`
+    };
+  }
+
+  return {
+    overallStatus: 'ready',
+    serverStatus: 'ready',
+    catalogStatus: 'ready',
+    readyPublishedCount,
+    totalPublishedDocsCount,
+    pendingApprovalCount,
+    draftCount,
+    scheduledOutsideWindowCount,
+    unmigratedLegacyCount: legacySummary.totalUnmigratedCount,
+    blockerReasons,
+    headline: 'Official Exams Ready',
+    detail: `${readyPublishedCount} candidate-eligible published test(s) active with server grading online.`
+  };
 }

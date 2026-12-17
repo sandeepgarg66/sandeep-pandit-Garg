@@ -33,7 +33,11 @@ import {
   validatePositiveMarks
 } from '../../lib/questionMarks';
 import { MAX_TOTAL_TEST_QUESTIONS } from '../../lib/testAnswerKeys';
-import { evaluateEducatorTestHealth } from '../../lib/testEligibility';
+import {
+  evaluateEducatorTestHealth,
+  summarizeLegacyMigrationWarnings
+} from '../../lib/testEligibility';
+import { isValidMcqForPersistence } from '../../lib/questionPersistence';
 
 export const TeacherDashboard: React.FC = () => {
   const {
@@ -86,7 +90,10 @@ export const TeacherDashboard: React.FC = () => {
   const [editingBankQuestion, setEditingBankQuestion] = useState<Question | null>(null);
   const [editMarksInput, setEditMarksInput] = useState('1');
   const [editQuestionError, setEditQuestionError] = useState<string | null>(null);
+  const [isSavingEditQuestion, setIsSavingEditQuestion] = useState(false);
   const [deleteTestTarget, setDeleteTestTarget] = useState<Test | null>(null);
+  const [isDeletingTest, setIsDeletingTest] = useState(false);
+  const [deleteTestError, setDeleteTestError] = useState<string | null>(null);
   const [deleteQuestionTarget, setDeleteQuestionTarget] = useState<Question | null>(null);
 
   // STRICT TEACHER ISOLATION:
@@ -96,6 +103,11 @@ export const TeacherDashboard: React.FC = () => {
     if (!currentTeacherUid) return [];
     return tests.filter(t => t.createdBy === currentTeacherUid);
   }, [tests, currentTeacherUid]);
+
+  const legacyMigrationSummary = useMemo(
+    () => summarizeLegacyMigrationWarnings(myTests),
+    [myTests]
+  );
 
   // 2. My Questions Bank: only questions created by the currently authenticated teacher
   // Questions with no verified owner or created by another teacher are strictly excluded!
@@ -180,6 +192,11 @@ export const TeacherDashboard: React.FC = () => {
       return;
     }
 
+    if (!Number.isFinite(Number(testDuration)) || Number(testDuration) <= 0) {
+      setValidationError('कृपया टेस्ट की समय-सीमा 0 मिनट से अधिक दर्ज करें। (Duration must be greater than 0 minutes.)');
+      return;
+    }
+
     if (selectedQuestionObjects.length === 0) {
       setValidationError('Question Bank Selection Required: You must select at least 1 question from your Question Bank to create a test.');
       return;
@@ -187,6 +204,14 @@ export const TeacherDashboard: React.FC = () => {
 
     if (selectedQuestionObjects.length > MAX_TOTAL_TEST_QUESTIONS) {
       setValidationError(`एक टेस्ट में अधिकतम ${MAX_TOTAL_TEST_QUESTIONS} प्रश्न ही शामिल किए जा सकते हैं। (Maximum ${MAX_TOTAL_TEST_QUESTIONS} questions allowed per test.)`);
+      return;
+    }
+
+    const invalidQuestion = selectedQuestionObjects.find(q => !isValidMcqForPersistence(q));
+    if (invalidQuestion) {
+      setValidationError(
+        `Invalid MCQ detected ("${invalidQuestion.statement.slice(0, 40)}..."): all options A–D must be non-empty without Option E labels and have a valid A–D key.`
+      );
       return;
     }
 
@@ -258,16 +283,24 @@ export const TeacherDashboard: React.FC = () => {
       return;
     }
 
+    const candidateQ = {
+      statement: qStatement.trim(),
+      options: { A: optA.trim(), B: optB.trim(), C: optC.trim(), D: optD.trim() },
+      correctAnswer: correctKey,
+      explanation: qExplanation.trim(),
+      subject: qSubject.trim(),
+      topic: 'General Topic',
+      difficulty: qDifficulty,
+      marks: marksCheck.value
+    };
+    if (!isValidMcqForPersistence(candidateQ)) {
+      setQBuilderError('कृपया प्रश्न, 4 वैध विकल्प (A–D, बिना Option E के) और उत्तर कुंजी दर्ज करें।');
+      return;
+    }
+
     try {
       await addQuestion({
-        statement: qStatement.trim(),
-        options: { A: optA.trim(), B: optB.trim(), C: optC.trim(), D: optD.trim() },
-        correctAnswer: correctKey,
-        explanation: qExplanation.trim(),
-        subject: qSubject.trim(),
-        topic: 'General Topic',
-        difficulty: qDifficulty,
-        marks: marksCheck.value,
+        ...candidateQ,
         createdBy: currentTeacherUid,
         createdByName: firebaseUser?.displayName || 'Faculty Educator'
       });
@@ -412,6 +445,22 @@ export const TeacherDashboard: React.FC = () => {
       {/* Tab 1: My Tests Catalog (Strictly Isolated to Current Teacher) */}
       {activeTab === 'tests' && (
         <div className="space-y-4">
+          {legacyMigrationSummary.totalUnmigratedCount > 0 && (
+            <div className="p-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-amber-100 flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs space-y-1">
+                <div className="font-bold text-white">
+                  Legacy Answer-Key Migration Warning ({legacyMigrationSummary.totalUnmigratedCount} Test{legacyMigrationSummary.totalUnmigratedCount > 1 ? 's' : ''})
+                </div>
+                <p className="text-amber-100/90 leading-relaxed">
+                  {legacyMigrationSummary.publishedHiddenCount > 0
+                    ? `${legacyMigrationSummary.publishedHiddenCount} legacy assessment(s) lack private server answer keys (hasPrivateAnswerKeys) and remain hidden from students until an Administrator approves/migrates keys.`
+                    : `${legacyMigrationSummary.totalUnmigratedCount} assessment(s) require private answer-key migration before candidates can start them.`}
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className="glass-panel rounded-2xl border border-white/10 overflow-hidden">
             <div className="overflow-x-auto scrollbar-thin scrollbar-thumb-white/10">
               <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[760px]">
@@ -445,6 +494,7 @@ export const TeacherDashboard: React.FC = () => {
                       const isRejected = t.status === 'Rejected';
                       const hasAdminApproval = Boolean(t.approvedBy || t.approvalStatus === 'Approved');
                       const health = evaluateEducatorTestHealth(t);
+                      const questionCountDisplay = t.questions.length || Number(t.totalQuestions) || 0;
 
                       return (
                         <tr key={t.id} className="hover:bg-white/5 transition">
@@ -452,6 +502,7 @@ export const TeacherDashboard: React.FC = () => {
                             <div>{t.title}</div>
                             <span className="text-[10px] text-slate-400 font-normal">
                               Author: {t.teacherName || firebaseUser?.displayName || 'Educator'}
+                              {(t.startDate || t.endDate) && ` • Window: ${t.startDate || 'Now'} → ${t.endDate || 'Open'}`}
                             </span>
                           </td>
                           <td className="px-5 py-3.5 text-[#FF8C32] whitespace-nowrap">
@@ -461,7 +512,7 @@ export const TeacherDashboard: React.FC = () => {
                             {t.subject}
                           </td>
                           <td className="px-5 py-3.5 text-center font-mono whitespace-nowrap">
-                            {t.questions.length} Qs <span className="text-slate-400 text-[11px]">({t.maxMarks} M)</span>
+                            {questionCountDisplay} Qs <span className="text-slate-400 text-[11px]">({t.maxMarks} M)</span>
                           </td>
                           <td className="px-5 py-3.5 text-center whitespace-nowrap">
                             <div className="flex flex-col items-center gap-1">
@@ -1297,24 +1348,42 @@ export const TeacherDashboard: React.FC = () => {
             <p className="text-xs text-slate-300 leading-relaxed">
               Are you sure you want to permanently delete <strong>"{deleteTestTarget.title}"</strong>? This action cannot be undone.
             </p>
+            {deleteTestError && (
+              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold">
+                {deleteTestError}
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setDeleteTestTarget(null)}
-                className="px-4 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-semibold cursor-pointer"
+                disabled={isDeletingTest}
+                onClick={() => {
+                  setDeleteTestTarget(null);
+                  setDeleteTestError(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-white/10 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => {
+                disabled={isDeletingTest}
+                onClick={async () => {
                   const target = deleteTestTarget;
-                  setDeleteTestTarget(null);
-                  deleteTest(target.id);
+                  setDeleteTestError(null);
+                  setIsDeletingTest(true);
+                  try {
+                    await deleteTest(target.id);
+                    setDeleteTestTarget(null);
+                  } catch (err) {
+                    setDeleteTestError(err instanceof Error ? err.message : 'टेस्ट हटाने में त्रुटि हुई।');
+                  } finally {
+                    setIsDeletingTest(false);
+                  }
                 }}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
               >
-                Delete Permanently
+                {isDeletingTest ? 'Deleting…' : 'Delete Permanently'}
               </button>
             </div>
           </div>
@@ -1339,10 +1408,15 @@ export const TeacherDashboard: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  deleteQuestion(deleteQuestionTarget.id);
-                  setSelectedQuestionIds(prev => prev.filter(id => id !== deleteQuestionTarget.id));
-                  setDeleteQuestionTarget(null);
+                onClick={async () => {
+                  const qId = deleteQuestionTarget.id;
+                  try {
+                    await deleteQuestion(qId);
+                    setSelectedQuestionIds(prev => prev.filter(id => id !== qId));
+                    setDeleteQuestionTarget(null);
+                  } catch {
+                    setDeleteQuestionTarget(null);
+                  }
                 }}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
               >
@@ -1359,6 +1433,7 @@ export const TeacherDashboard: React.FC = () => {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              if (isSavingEditQuestion) return;
               setEditQuestionError(null);
               const marksCheck = validatePositiveMarks(editMarksInput);
               if (!marksCheck.valid || marksCheck.value === undefined) {
@@ -1368,21 +1443,36 @@ export const TeacherDashboard: React.FC = () => {
                 );
                 return;
               }
+              const patchedPayload = {
+                statement: editingBankQuestion.statement.trim(),
+                options: {
+                  A: editingBankQuestion.options.A.trim(),
+                  B: editingBankQuestion.options.B.trim(),
+                  C: editingBankQuestion.options.C.trim(),
+                  D: editingBankQuestion.options.D.trim()
+                },
+                correctAnswer: editingBankQuestion.correctAnswer,
+                explanation: editingBankQuestion.explanation.trim(),
+                subject: editingBankQuestion.subject.trim(),
+                difficulty: editingBankQuestion.difficulty,
+                marks: marksCheck.value
+              };
+              if (!isValidMcqForPersistence(patchedPayload)) {
+                setEditQuestionError(
+                  'कृपया मान्य प्रश्न, 4 रिक्त-रहित विकल्प (A–D, बिना Option E के) और उत्तर कुंजी (A–D) दर्ज करें।'
+                );
+                return;
+              }
+              setIsSavingEditQuestion(true);
               try {
-                await updateQuestion(editingBankQuestion.id, {
-                  statement: editingBankQuestion.statement.trim(),
-                  options: editingBankQuestion.options,
-                  correctAnswer: editingBankQuestion.correctAnswer,
-                  explanation: editingBankQuestion.explanation.trim(),
-                  subject: editingBankQuestion.subject.trim(),
-                  difficulty: editingBankQuestion.difficulty,
-                  marks: marksCheck.value
-                });
+                await updateQuestion(editingBankQuestion.id, patchedPayload);
                 setEditingBankQuestion(null);
               } catch (err) {
                 setEditQuestionError(
                   err instanceof Error ? err.message : 'प्रश्न अपडेट करने में त्रुटि हुई।'
                 );
+              } finally {
+                setIsSavingEditQuestion(false);
               }
             }}
             className="glass-panel p-6 sm:p-8 rounded-3xl border border-white/20 max-w-xl w-full space-y-4 max-h-[90vh] overflow-y-auto custom-scrollbar text-xs"

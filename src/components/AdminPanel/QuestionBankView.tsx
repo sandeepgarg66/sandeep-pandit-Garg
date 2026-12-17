@@ -20,6 +20,7 @@ import {
   resolveQuestionMarks,
   validatePositiveMarks
 } from '../../lib/questionMarks';
+import { isValidMcqForPersistence } from '../../lib/questionPersistence';
 
 export const QuestionBankView: React.FC = () => {
   const { questions, addQuestion, updateQuestion, deleteQuestion, subjects } = useQuiz();
@@ -30,6 +31,7 @@ export const QuestionBankView: React.FC = () => {
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   // Form State
   const [statement, setStatement] = useState('');
@@ -94,8 +96,8 @@ export const QuestionBankView: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving) return;
     setFormError(null);
-    if (!statement || !optA || !optB || !optC || !optD) return;
 
     const marksCheck = validatePositiveMarks(marksInput);
     if (!marksCheck.valid || marksCheck.value === undefined) {
@@ -105,40 +107,43 @@ export const QuestionBankView: React.FC = () => {
       return;
     }
 
-    if (editingQuestionId) {
-      try {
-        await updateQuestion(editingQuestionId, {
-          statement,
-          statementHindi: statementHindi || undefined,
-          options: { A: optA, B: optB, C: optC, D: optD },
-          correctAnswer,
-          explanation,
-          subject,
-          topic: topic || 'Core Subject Unit',
-          difficulty,
-          marks: marksCheck.value
-        });
-        setIsModalOpen(false);
-      } catch (err) {
-        setFormError(err instanceof Error ? err.message : 'प्रश्न अपडेट करने में त्रुटि हुई।');
+    const payload = {
+      statement: statement.trim(),
+      statementHindi: statementHindi.trim() || undefined,
+      options: { A: optA.trim(), B: optB.trim(), C: optC.trim(), D: optD.trim() },
+      correctAnswer,
+      explanation: explanation.trim(),
+      subject: subject.trim(),
+      topic: topic.trim() || 'Core Subject Unit',
+      difficulty,
+      marks: marksCheck.value
+    };
+
+    if (!isValidMcqForPersistence(payload)) {
+      setFormError(
+        'कृपया प्रश्न, 4 रिक्त-रहित विकल्प (A–D, बिना Option E के) और उत्तर कुंजी (A–D) दर्ज करें।'
+      );
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      if (editingQuestionId) {
+        await updateQuestion(editingQuestionId, payload);
+      } else {
+        await addQuestion(payload);
       }
-    } else {
-      try {
-        await addQuestion({
-          statement,
-          statementHindi: statementHindi || undefined,
-          options: { A: optA, B: optB, C: optC, D: optD },
-          correctAnswer,
-          explanation,
-          subject,
-          topic: topic || 'Core Subject Unit',
-          difficulty,
-          marks: marksCheck.value
-        });
-        setIsModalOpen(false);
-      } catch (err) {
-        setFormError(err instanceof Error ? err.message : 'प्रश्न सहेजने में त्रुटि हुई।');
-      }
+      setIsModalOpen(false);
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : editingQuestionId
+          ? 'प्रश्न अपडेट करने में त्रुटि हुई।'
+          : 'प्रश्न सहेजने में त्रुटि हुई।'
+      );
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -520,16 +525,18 @@ export const QuestionBankView: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={isSaving}
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 rounded-xl bg-white/10 text-white font-semibold cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-white/10 text-white font-semibold cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold shadow-lg cursor-pointer"
+                  disabled={isSaving}
+                  className="px-5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold shadow-lg cursor-pointer"
                 >
-                  {editingQuestionId ? 'Save Changes' : 'Save Question'}
+                  {isSaving ? 'Saving…' : editingQuestionId ? 'Save Changes' : 'Save Question'}
                 </button>
               </div>
             </form>
