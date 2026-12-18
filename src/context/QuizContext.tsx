@@ -53,9 +53,15 @@ import {
   buildOnboardingPayloads,
   isVerifiedRootOwner,
   PROFILE_SYNC_RETRY_MESSAGE,
-  resolveAccountAccessState,
   stripUndefinedDeep
 } from '../lib/authConfig';
+import {
+  buildAccessTokenRefreshKey,
+  createAccessSnapshotState,
+  resolveLiveAccountAccessState,
+  shouldForceTokenRefreshForAccessChange,
+  type LiveAccessSnapshotState
+} from '../lib/teacherAccessSync';
 import { hydrateStudentProfileFromSources } from '../lib/studentMetrics';
 import {
   ExamApiError,
@@ -469,6 +475,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
   const lastAuthUidRef = useRef<string | null>(null);
   const authEpochRef = useRef<number>(0);
+  const lastAuthTokenKeyRef = useRef<string | null>(null);
   const healthCheckEpochRef = useRef<number>(0);
   const examSessionEpochRef = useRef<number>(0);
   const submissionAttemptIdRef = useRef<number>(0);
@@ -812,6 +819,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (lastAuthUidRef.current !== nextUid) {
         lastAuthUidRef.current = nextUid;
+        lastAuthTokenKeyRef.current = null;
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -849,39 +857,27 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         try {
           const isOwnerEmail = isVerifiedRootOwner(user);
           const nowIso = new Date().toISOString();
+          const snapshotState: LiveAccessSnapshotState = createAccessSnapshotState();
+          // Reset token-change baseline for this auth epoch so initial listener convergence does not force an extra refresh.
+          lastAuthTokenKeyRef.current = null;
 
-          const applyRoleFromDoc = async (
-            uData: Record<string, unknown> | null,
-            tData: Record<string, unknown> | null = null,
-            userDocLoadFailed = false
-          ) => {
-            let hasAdminClaim = false;
-            try {
-              const tokenResult = await user.getIdTokenResult();
-              hasAdminClaim = tokenResult.claims?.admin === true || tokenResult.claims?.role === 'admin';
-            } catch {
-              hasAdminClaim = false;
-            }
+          let hasAdminClaim = false;
+          try {
+            const tokenResult = await user.getIdTokenResult();
+            hasAdminClaim = tokenResult.claims?.admin === true || tokenResult.claims?.role === 'admin';
+          } catch {
+            hasAdminClaim = false;
+          }
+          if (!isCurrentSessionValid()) return;
+
+          const applyResolvedAccess = () => {
             if (!isCurrentSessionValid()) return;
-
-            let resolvedTeacherDoc = tData;
-            if (!userDocLoadFailed && !isOwnerEmail && uData?.role === 'teacher' && resolvedTeacherDoc === null) {
-              try {
-                const tchDoc = await getDoc(doc(db, 'teacherProfiles', user.uid));
-                resolvedTeacherDoc = tchDoc.exists() ? (tchDoc.data() as Record<string, unknown>) : null;
-              } catch {
-                resolvedTeacherDoc = null;
-              }
-            }
-            if (!isCurrentSessionValid()) return;
-
-            const resolution = resolveAccountAccessState({
+            const resolution = resolveLiveAccountAccessState({
               isRootOwner: isOwnerEmail,
               hasAdminClaim,
-              userDoc: uData,
-              teacherProfileDoc: resolvedTeacherDoc,
-              userDocLoadFailed
+              snapshotState
             });
+            if (!resolution) return;
 
             setVerifiedRole(resolution.verifiedRole);
             setAccountStatus(resolution.accountStatus);
@@ -916,6 +912,22 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               }
               return resolution.preferredPanelRole;
             });
+
+            // Only baseline or refresh ID tokens once the required snapshots for this role have settled.
+            const isAccessSettled =
+              isOwnerEmail ||
+              snapshotState.userDocLoadFailed ||
+              resolution.verifiedRole !== 'teacher' ||
+              snapshotState.teacherProfileLoaded ||
+              snapshotState.teacherProfileLoadFailed;
+
+            if (isAccessSettled) {
+              const nextTokenKey = buildAccessTokenRefreshKey(resolution);
+              if (shouldForceTokenRefreshForAccessChange(lastAuthTokenKeyRef.current, nextTokenKey)) {
+                user.getIdToken(true).catch(() => {});
+              }
+              lastAuthTokenKeyRef.current = nextTokenKey;
+            }
           };
 
           if (isOwnerEmail) {
@@ -949,10 +961,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             try {
               const initialSnap = await getDoc(doc(db, 'users', user.uid));
               if (!isCurrentSessionValid()) return;
+              snapshotState.userDocLoaded = true;
+              snapshotState.userDocLoadFailed = false;
               if (initialSnap.exists()) {
                 const initialData = initialSnap.data() as Record<string, unknown>;
-                await applyRoleFromDoc(initialData, null, false);
-                if (!isCurrentSessionValid()) return;
+                snapshotState.userDoc = initialData;
+                applyResolvedAccess();
                 // Record lastLoginAt safely ONLY when verified role already exists (never overwrite missing role with 'student')
                 const existingRole = initialData?.role;
                 if (existingRole === 'admin' || existingRole === 'teacher' || existingRole === 'student') {
@@ -969,12 +983,16 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                   ).catch(() => {});
                 }
               } else {
-                await applyRoleFromDoc(null, null, false);
+                snapshotState.userDoc = null;
+                applyResolvedAccess();
               }
             } catch (e) {
               if (!isCurrentSessionValid()) return;
               console.warn('User role fetch error:', e);
-              await applyRoleFromDoc(null, null, true);
+              snapshotState.userDocLoaded = false;
+              snapshotState.userDoc = null;
+              snapshotState.userDocLoadFailed = true;
+              applyResolvedAccess();
             }
           }
           if (!isCurrentSessionValid()) return;
@@ -984,34 +1002,47 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             doc(db, 'users', user.uid),
             snapshot => {
               if (!isCurrentSessionValid()) return;
-              if (snapshot.exists()) {
-                applyRoleFromDoc(snapshot.data() as Record<string, unknown>, null, false);
-                user.getIdToken(true).catch(() => {});
-              } else {
-                applyRoleFromDoc(null, null, false);
-              }
+              snapshotState.userDocLoaded = true;
+              snapshotState.userDocLoadFailed = false;
+              snapshotState.userDoc = snapshot.exists()
+                ? (snapshot.data() as Record<string, unknown>)
+                : null;
+              applyResolvedAccess();
             },
             err => {
               if (!isCurrentSessionValid()) return;
               console.warn('User role listener warning:', err);
-              setProfileLoadError(PROFILE_SYNC_RETRY_MESSAGE);
+              snapshotState.userDocLoadFailed = true;
+              applyResolvedAccess();
             }
           );
 
-          // Live listener on teacherProfiles/{uid} for immediate Teacher approval reflection
+          // Live listener on teacherProfiles/{uid} reconciled with users/{uid} (never elevates on its own)
           unsubscribeTeacherDoc = onSnapshot(
             doc(db, 'teacherProfiles', user.uid),
             snapshot => {
               if (!isCurrentSessionValid()) return;
-              if (snapshot.exists() && snapshot.data()?.status) {
-                setTeacherStatus(snapshot.data().status);
-              }
+              snapshotState.teacherProfileLoaded = true;
+              snapshotState.teacherProfileLoadFailed = false;
+              snapshotState.teacherProfileExists = snapshot.exists();
+              snapshotState.teacherProfileDoc = snapshot.exists()
+                ? (snapshot.data() as Record<string, unknown>)
+                : null;
+              applyResolvedAccess();
             },
-            () => {}
+            err => {
+              if (!isCurrentSessionValid()) return;
+              console.warn('Teacher profile listener warning:', err);
+              snapshotState.teacherProfileLoaded = true;
+              snapshotState.teacherProfileExists = false;
+              snapshotState.teacherProfileDoc = null;
+              snapshotState.teacherProfileLoadFailed = true;
+              applyResolvedAccess();
+            }
           );
 
           if (isOwnerEmail) {
-            await applyRoleFromDoc({ role: 'admin', accountStatus: 'Active' }, null, false);
+            applyResolvedAccess();
             if (!isCurrentSessionValid()) return;
           }
 
@@ -1061,6 +1092,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         }
       } else {
         lastAuthUidRef.current = null;
+        lastAuthTokenKeyRef.current = null;
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -1130,20 +1162,39 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       );
       if (!isStillCurrent()) return;
       const uData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
-      let tData: Record<string, unknown> | null = null;
+      const snapshotState: LiveAccessSnapshotState = {
+        userDocLoaded: true,
+        userDoc: uData,
+        userDocLoadFailed: false,
+        teacherProfileLoaded: false,
+        teacherProfileExists: false,
+        teacherProfileDoc: null,
+        teacherProfileLoadFailed: false
+      };
       if (!isOwnerEmail && uData?.role === 'teacher') {
-        const tSnap = await getDoc(doc(db, 'teacherProfiles', user.uid)).catch(() => null);
-        tData = tSnap && tSnap.exists() ? (tSnap.data() as Record<string, unknown>) : null;
+        try {
+          const tSnap = await getDoc(doc(db, 'teacherProfiles', user.uid));
+          snapshotState.teacherProfileLoaded = true;
+          snapshotState.teacherProfileExists = tSnap.exists();
+          snapshotState.teacherProfileDoc = tSnap.exists()
+            ? (tSnap.data() as Record<string, unknown>)
+            : null;
+          snapshotState.teacherProfileLoadFailed = false;
+        } catch {
+          snapshotState.teacherProfileLoaded = true;
+          snapshotState.teacherProfileExists = false;
+          snapshotState.teacherProfileDoc = null;
+          snapshotState.teacherProfileLoadFailed = true;
+        }
       }
       if (!isStillCurrent()) return;
 
-      const resolution = resolveAccountAccessState({
+      const resolution = resolveLiveAccountAccessState({
         isRootOwner: isOwnerEmail,
         hasAdminClaim,
-        userDoc: uData,
-        teacherProfileDoc: tData,
-        userDocLoadFailed: false
+        snapshotState
       });
+      if (!resolution) return;
 
       setVerifiedRole(resolution.verifiedRole);
       setAccountStatus(resolution.accountStatus);
@@ -1151,6 +1202,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setTeacherRejectionReason(resolution.teacherRejectionReason);
       setIsRoleSelectionModalOpen(resolution.needsRoleSelection);
       setProfileLoadError(resolution.profileError);
+      lastAuthTokenKeyRef.current = buildAccessTokenRefreshKey(resolution);
 
       if (resolution.accountStatus === 'Suspended' || resolution.verifiedRole === null) {
         setCompletedAttempts([]);
@@ -1209,6 +1261,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setExamSubmitError(null);
       await logOutUser();
       lastAuthUidRef.current = null;
+      lastAuthTokenKeyRef.current = null;
       activeExamTestRef.current = null;
       setActiveExam(createIdleActiveExamState());
       setFirebaseUser(null);
