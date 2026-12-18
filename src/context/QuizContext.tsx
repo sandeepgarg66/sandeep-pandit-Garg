@@ -62,6 +62,11 @@ import {
   shouldForceTokenRefreshForAccessChange,
   type LiveAccessSnapshotState
 } from '../lib/teacherAccessSync';
+import {
+  runGuardedAdminDirectoryRefresh,
+  shouldRunPostMutationAdminRefresh,
+  type AdminDirectoryRuntimeState
+} from '../lib/adminDirectoryRefresh';
 import { hydrateStudentProfileFromSources } from '../lib/studentMetrics';
 import {
   ExamApiError,
@@ -476,6 +481,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const lastAuthUidRef = useRef<string | null>(null);
   const authEpochRef = useRef<number>(0);
   const lastAuthTokenKeyRef = useRef<string | null>(null);
+  const adminDirectoryRefreshEpochRef = useRef<number>(0);
   const healthCheckEpochRef = useRef<number>(0);
   const examSessionEpochRef = useRef<number>(0);
   const submissionAttemptIdRef = useRef<number>(0);
@@ -532,6 +538,38 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
   const [isRoleSelectionModalOpen, setIsRoleSelectionModalOpen] = useState(false);
 
+  const verifiedRoleRef = useRef<UserRole | null>(verifiedRole);
+  verifiedRoleRef.current = verifiedRole;
+  const accountStatusRef = useRef<'Active' | 'Suspended' | null>(accountStatus);
+  accountStatusRef.current = accountStatus;
+  const adminAllAttemptsRef = useRef<TestAttempt[]>(adminAllAttempts);
+  adminAllAttemptsRef.current = adminAllAttempts;
+  const platformSettingsRef = useRef<PlatformSettings>(platformSettings);
+  platformSettingsRef.current = platformSettings;
+
+  const clearAdminDirectoryCache = useCallback(() => {
+    adminDirectoryRefreshEpochRef.current += 1;
+    setTeachers([]);
+    setAuditLogs([]);
+    setAdminAllAttempts([]);
+    setAllUsers([]);
+    setAllStudents([]);
+    setAuthMetadataMap({});
+  }, []);
+
+  const getAdminDirectoryRuntimeState = useCallback((): AdminDirectoryRuntimeState => {
+    const authUid = auth.currentUser?.uid || null;
+    const syncedUid =
+      authUid && lastAuthUidRef.current && authUid !== lastAuthUidRef.current ? null : authUid;
+    return {
+      authEpoch: authEpochRef.current,
+      currentUid: syncedUid,
+      verifiedRole: verifiedRoleRef.current,
+      accountStatus: accountStatusRef.current,
+      activeRefreshId: adminDirectoryRefreshEpochRef.current
+    };
+  }, []);
+
   const openAuthModal = (m: 'login' | 'register') => {
     setAuthModalMode(m);
     setIsAuthModalOpen(true);
@@ -549,17 +587,19 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         uid: firebaseUser?.uid
       });
 
+      const isAdminAccessAllowed = Boolean(
+        firebaseUser?.uid && verifiedRole === 'admin' && accountStatus !== 'Suspended'
+      );
+
+      // Fail closed immediately on losing admin access (including demotion to approved teacher)
+      if (!isAdminAccessAllowed) {
+        clearAdminDirectoryCache();
+      }
       // Fail closed immediately on role downgrade, role loss, suspension, or unverified session
       // so private or unpublished records from a prior user/role never linger in memory.
       if (!educatorAccessAllowed) {
         setQuestions([]);
         setTests(prev => sanitizeRetainedPublicTests(prev));
-        setTeachers([]);
-        setAuditLogs([]);
-        setAdminAllAttempts([]);
-        setAllUsers([]);
-        setAllStudents([]);
-        setAuthMetadataMap({});
       }
       if (!firebaseUser?.uid || verifiedRole === null || accountStatus === 'Suspended') {
         setCompletedAttempts([]);
@@ -820,6 +860,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (lastAuthUidRef.current !== nextUid) {
         lastAuthUidRef.current = nextUid;
         lastAuthTokenKeyRef.current = null;
+        verifiedRoleRef.current = null;
+        accountStatusRef.current = null;
+        latestLeaderboardDocsRef.current = [];
+        latestRankMapRef.current = {};
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -838,18 +882,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setTests([]);
         setQuestions([]);
         setCompletedAttempts([]);
-        setAdminAllAttempts([]);
         setBookmarks([]);
-        setTeachers([]);
-        setAuditLogs([]);
         setNotifications([]);
-        setAllUsers([]);
-        setAllStudents([]);
+        clearAdminDirectoryCache();
         setIsCatalogFromCache(false);
         setDataError(null);
         setDataErrorType(null);
         setStudentProfile(INITIAL_STUDENT_PROFILE);
         setProfileLoadError(null);
+      } else {
+        // Invalidate in-flight admin directory refreshes even for same-UID re-login sessions
+        adminDirectoryRefreshEpochRef.current += 1;
       }
       setFirebaseUser(user);
 
@@ -879,6 +922,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             });
             if (!resolution) return;
 
+            verifiedRoleRef.current = resolution.verifiedRole;
+            accountStatusRef.current = resolution.accountStatus;
             setVerifiedRole(resolution.verifiedRole);
             setAccountStatus(resolution.accountStatus);
             setTeacherStatus(resolution.teacherStatus);
@@ -886,15 +931,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             setIsRoleSelectionModalOpen(resolution.needsRoleSelection);
             setProfileLoadError(resolution.profileError);
 
+            if (resolution.verifiedRole !== 'admin' || resolution.accountStatus === 'Suspended') {
+              clearAdminDirectoryCache();
+            }
+
             if (resolution.accountStatus === 'Suspended' || resolution.verifiedRole === null) {
               setCompletedAttempts([]);
               setBookmarks([]);
               setQuestions([]);
-              setTeachers([]);
-              setAuditLogs([]);
-              setAdminAllAttempts([]);
-              setAllUsers([]);
-              setAllStudents([]);
               setNotifications([]);
               setStudentProfile(INITIAL_STUDENT_PROFILE);
               if (resolution.accountStatus === 'Suspended') {
@@ -1093,6 +1137,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } else {
         lastAuthUidRef.current = null;
         lastAuthTokenKeyRef.current = null;
+        verifiedRoleRef.current = null;
+        accountStatusRef.current = null;
+        latestLeaderboardDocsRef.current = [];
+        latestRankMapRef.current = {};
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -1115,13 +1163,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setDataError(null);
         setDataErrorType(null);
         setCompletedAttempts([]);
-        setAdminAllAttempts([]);
         setBookmarks([]);
-        setTeachers([]);
-        setAuditLogs([]);
         setNotifications([]);
-        setAllUsers([]);
-        setAllStudents([]);
+        clearAdminDirectoryCache();
         setStudentProfile(INITIAL_STUDENT_PROFILE);
         setIsRoleSelectionModalOpen(false);
         setAuthLoading(false);
@@ -1196,6 +1240,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       });
       if (!resolution) return;
 
+      verifiedRoleRef.current = resolution.verifiedRole;
+      accountStatusRef.current = resolution.accountStatus;
       setVerifiedRole(resolution.verifiedRole);
       setAccountStatus(resolution.accountStatus);
       setTeacherStatus(resolution.teacherStatus);
@@ -1204,15 +1250,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setProfileLoadError(resolution.profileError);
       lastAuthTokenKeyRef.current = buildAccessTokenRefreshKey(resolution);
 
+      if (resolution.verifiedRole !== 'admin' || resolution.accountStatus === 'Suspended') {
+        clearAdminDirectoryCache();
+      }
+
       if (resolution.accountStatus === 'Suspended' || resolution.verifiedRole === null) {
         setCompletedAttempts([]);
         setBookmarks([]);
         setQuestions([]);
-        setTeachers([]);
-        setAuditLogs([]);
-        setAdminAllAttempts([]);
-        setAllUsers([]);
-        setAllStudents([]);
         setNotifications([]);
         setStudentProfile(INITIAL_STUDENT_PROFILE);
         if (resolution.accountStatus === 'Suspended') {
@@ -1262,6 +1307,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       await logOutUser();
       lastAuthUidRef.current = null;
       lastAuthTokenKeyRef.current = null;
+      verifiedRoleRef.current = null;
+      accountStatusRef.current = null;
+      latestLeaderboardDocsRef.current = [];
+      latestRankMapRef.current = {};
       activeExamTestRef.current = null;
       setActiveExam(createIdleActiveExamState());
       setFirebaseUser(null);
@@ -1277,13 +1326,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setDataError(null);
       setDataErrorType(null);
       setCompletedAttempts([]);
-      setAdminAllAttempts([]);
       setBookmarks([]);
-      setTeachers([]);
-      setAuditLogs([]);
       setNotifications([]);
-      setAllUsers([]);
-      setAllStudents([]);
+      clearAdminDirectoryCache();
       setStudentProfile(INITIAL_STUDENT_PROFILE);
       setIsRoleSelectionModalOpen(false);
       setActiveSection('home');
@@ -3218,35 +3263,46 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     });
   };
 
-  const refreshAdminDirectoryData = async () => {
-    if (verifiedRole !== 'admin' || accountStatus === 'Suspended') return;
-    const { apiFetchAuthMetadata } = await import('../lib/adminRoleApi');
-    const [realUsers, realTeachers, realLogs, realNotifs, allAttempts, lbDocs, authMeta] = await Promise.all([
-      fetchRealUsers(),
-      fetchRealTeachers(),
-      fetchRealAuditLogs(),
-      fetchRealNotifications(),
-      fetchAllTestAttempts().catch(() => adminAllAttempts),
-      fetchLeaderboardEntries().catch(() => latestLeaderboardDocsRef.current),
-      apiFetchAuthMetadata().catch(() => ({ adminSdkConfigured: false, metadata: {} }))
-    ]);
-    latestLeaderboardDocsRef.current = lbDocs || [];
-    const computedBoards = computeLeaderboardsFromDocs(lbDocs || [], platformSettings);
-    latestRankMapRef.current = computedBoards.rankByStudentId;
-    const realStudents = await fetchRealStudents({
-      attempts: allAttempts || [],
-      rankByStudentId: computedBoards.rankByStudentId,
-      leaderboardDocs: lbDocs || []
+  const refreshAdminDirectoryData = useCallback(async () => {
+    await runGuardedAdminDirectoryRefresh<AdminStudentItem>({
+      getRuntimeState: getAdminDirectoryRuntimeState,
+      beginRefresh: () => ++adminDirectoryRefreshEpochRef.current,
+      getFallbackAttempts: () => adminAllAttemptsRef.current,
+      getFallbackLeaderboardDocs: () => latestLeaderboardDocsRef.current,
+      getPlatformSettings: () => platformSettingsRef.current,
+      loadAuthMetadata: async () => {
+        const { apiFetchAuthMetadata } = await import('../lib/adminRoleApi');
+        return apiFetchAuthMetadata();
+      },
+      fetchUsers: fetchRealUsers,
+      fetchTeachers: fetchRealTeachers,
+      fetchAuditLogs: fetchRealAuditLogs,
+      fetchNotifications: fetchRealNotifications,
+      fetchAttempts: fetchAllTestAttempts,
+      fetchLeaderboardDocs: fetchLeaderboardEntries,
+      computeLeaderboards: computeLeaderboardsFromDocs,
+      fetchStudents: fetchRealStudents,
+      publish: staged => {
+        latestLeaderboardDocsRef.current = staged.leaderboardDocs;
+        latestRankMapRef.current = staged.rankByStudentId;
+        setAllUsers(staged.users);
+        setTeachers(staged.teachers);
+        setAllStudents(staged.students);
+        setAdminAllAttempts(staged.attempts);
+        setAuditLogs(staged.auditLogs);
+        if (staged.notifications) setNotifications(staged.notifications);
+        setAdminSdkConfigured(staged.adminSdkConfigured);
+        setAuthMetadataMap(staged.authMetadata);
+      }
     });
-    setAllUsers(realUsers || []);
-    setTeachers(realTeachers || []);
-    setAllStudents(realStudents || []);
-    setAdminAllAttempts(allAttempts || []);
-    setAuditLogs(realLogs || []);
-    if (realNotifs) setNotifications(realNotifs);
-    setAdminSdkConfigured(authMeta.adminSdkConfigured);
-    setAuthMetadataMap(authMeta.metadata || {});
-  };
+  }, [getAdminDirectoryRuntimeState]);
+
+  const shouldRefreshAfterAdminMutation = (startAuthEpoch: number, startUid: string | null) =>
+    shouldRunPostMutationAdminRefresh({
+      startAuthEpoch,
+      startUid,
+      current: getAdminDirectoryRuntimeState()
+    });
 
   const changeUserRoleViaBackend = async (params: {
     targetUid: string;
@@ -3255,10 +3311,19 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     reason?: string;
     confirmAdminPrivilegeChange?: boolean;
   }) => {
+    const startAuthEpoch = authEpochRef.current;
+    const startUid = auth.currentUser?.uid || lastAuthUidRef.current;
     const { apiChangeUserRole } = await import('../lib/adminRoleApi');
     const res = await apiChangeUserRole(params);
-    await refreshAdminDirectoryData();
-    if (auth.currentUser?.uid === params.targetUid) {
+    if (shouldRefreshAfterAdminMutation(startAuthEpoch, startUid)) {
+      await refreshAdminDirectoryData();
+    }
+    if (
+      startUid &&
+      authEpochRef.current === startAuthEpoch &&
+      auth.currentUser?.uid === startUid &&
+      auth.currentUser.uid === params.targetUid
+    ) {
       await auth.currentUser.getIdToken(true);
     }
     return { customClaimsSynced: res.customClaimsSynced, auditLog: res.auditLog };
@@ -3269,9 +3334,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     newStatus: 'Active' | 'Suspended';
     reason?: string;
   }) => {
+    const startAuthEpoch = authEpochRef.current;
+    const startUid = auth.currentUser?.uid || lastAuthUidRef.current;
     const { apiChangeUserStatus } = await import('../lib/adminRoleApi');
     const res = await apiChangeUserStatus(params);
-    await refreshAdminDirectoryData();
+    if (shouldRefreshAfterAdminMutation(startAuthEpoch, startUid)) {
+      await refreshAdminDirectoryData();
+    }
     return { customClaimsSynced: res.customClaimsSynced, auditLog: res.auditLog };
   };
 
@@ -3281,9 +3350,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     reason?: string;
     confirmAdminPrivilegeChange?: boolean;
   }) => {
+    const startAuthEpoch = authEpochRef.current;
+    const startUid = auth.currentUser?.uid || lastAuthUidRef.current;
     const { apiReviewTeacherRequest } = await import('../lib/adminRoleApi');
     const res = await apiReviewTeacherRequest(params);
-    await refreshAdminDirectoryData();
+    if (shouldRefreshAfterAdminMutation(startAuthEpoch, startUid)) {
+      await refreshAdminDirectoryData();
+    }
     return { customClaimsSynced: res.customClaimsSynced, auditLog: res.auditLog };
   };
 
@@ -3292,9 +3365,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     confirmDelete: boolean;
     reason?: string;
   }) => {
+    const startAuthEpoch = authEpochRef.current;
+    const startUid = auth.currentUser?.uid || lastAuthUidRef.current;
     const { apiDeleteUserAccount } = await import('../lib/adminRoleApi');
     const res = await apiDeleteUserAccount(params);
-    await refreshAdminDirectoryData();
+    if (shouldRefreshAfterAdminMutation(startAuthEpoch, startUid)) {
+      await refreshAdminDirectoryData();
+    }
     return { auditLog: res.auditLog };
   };
 
