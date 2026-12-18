@@ -113,14 +113,25 @@ export function isTrustedGoogleServerRuntime(
   );
 }
 
+interface ReadinessCacheEntry {
+  verified: boolean;
+  checkedAtMs: number;
+  source: AdminCredentialSource;
+  projectId: string;
+  databaseId: string;
+}
+
 let adminApp: App | null = null;
 let adminAuth: Auth | null = null;
 let adminAuthPromise: Promise<Auth> | null = null;
 let adminDb: Firestore | null = null;
+let adminConfig: FirebaseAppletConfig | null = null;
 let adminInitAttempted = false;
 let credentialSource: AdminCredentialSource = 'none';
-let adcVerifiedCache: { verified: boolean; checkedAtMs: number } | null = null;
-let adcProbeInFlight: Promise<boolean> | null = null;
+let readinessCache: ReadinessCacheEntry | null = null;
+let readinessProbeInFlight: Promise<boolean> | null = null;
+let readinessProbeToken: object | null = null;
+let readinessGeneration = 0;
 
 export async function loadAdminAuthModule(): Promise<typeof import('firebase-admin/auth')> {
   return import('firebase-admin/auth');
@@ -143,10 +154,13 @@ async function getLazyAdminAuth(app: App): Promise<Auth> {
 }
 
 export function _resetAdminSdkStateForTests(): void {
+  readinessGeneration += 1;
   adminInitAttempted = false;
   credentialSource = 'none';
-  adcVerifiedCache = null;
-  adcProbeInFlight = null;
+  adminConfig = null;
+  readinessCache = null;
+  readinessProbeInFlight = null;
+  readinessProbeToken = null;
   adminAuth = null;
   adminAuthPromise = null;
   adminDb = null;
@@ -177,26 +191,122 @@ export function isPermissionOrAuthProbeFailure(err: unknown): boolean {
   );
 }
 
+function findMatchingManagedAdminApp(expectedProjectId: string): {
+  app: App | null;
+  conflict: boolean;
+} {
+  // Never fall back to getApps()[0]: unrelated apps (e.g., emulator apps or other projects) must stay isolated.
+  const existing = getApps().find(a => a.name === MANAGED_ADMIN_APP_NAME);
+  if (!existing) {
+    return { app: null, conflict: false };
+  }
+  const existingProjectId =
+    typeof existing.options?.projectId === 'string' ? existing.options.projectId.trim() : '';
+  if (existingProjectId !== expectedProjectId) {
+    return { app: null, conflict: true };
+  }
+  return { app: existing, conflict: false };
+}
+
+function verifyFirestoreTargetMatchesConfig(db: Firestore, config: FirebaseAppletConfig): boolean {
+  const dbInternal = db as unknown as {
+    _settings?: { projectId?: string; databaseId?: string };
+    _projectId?: string;
+    databaseId?: string;
+  };
+  const actualProjectId = dbInternal._settings?.projectId || dbInternal._projectId || '';
+  const actualDatabaseId = dbInternal.databaseId || dbInternal._settings?.databaseId || '';
+  if (actualProjectId && actualProjectId !== config.projectId) {
+    return false;
+  }
+  if (actualDatabaseId && actualDatabaseId !== config.firestoreDatabaseId) {
+    return false;
+  }
+  return true;
+}
+
+function classifyReadinessProbeFailure(err: unknown): string {
+  if (!err || typeof err !== 'object') return 'probe_error';
+  const rec = err as { code?: unknown; message?: unknown };
+  const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
+  if (msg.includes('timed out')) return 'timeout';
+  if (
+    rec.code === 7 ||
+    rec.code === 'permission-denied' ||
+    rec.code === 'auth/insufficient-permission' ||
+    msg.includes('permission_denied') ||
+    msg.includes('missing or insufficient permissions')
+  ) {
+    return 'permission_denied';
+  }
+  if (rec.code === 16 || rec.code === 'unauthenticated' || msg.includes('unauthenticated')) {
+    return 'unauthenticated';
+  }
+  return 'probe_error';
+}
+
+function resetFailedInitState(): {
+  app: null;
+  db: null;
+  source: 'none';
+  config: null;
+} {
+  adminApp = null;
+  adminAuth = null;
+  adminAuthPromise = null;
+  adminDb = null;
+  adminConfig = null;
+  readinessCache = null;
+  credentialSource = 'none';
+  return { app: null, db: null, source: 'none', config: null };
+}
+
 function tryInitAdminSdk(): {
   app: App | null;
   db: Firestore | null;
   source: AdminCredentialSource;
+  config: FirebaseAppletConfig | null;
 } {
   if (adminInitAttempted) {
-    return { app: adminApp, db: adminDb, source: credentialSource };
+    return { app: adminApp, db: adminDb, source: credentialSource, config: adminConfig };
   }
   adminInitAttempted = true;
 
   const rawCreds = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   const config = loadFirebaseConfig();
+  if (!config.projectId) {
+    console.warn('[firebaseAdmin] Missing projectId in firebase-applet-config.json; Admin SDK disabled.');
+    return resetFailedInitState();
+  }
 
   if (rawCreds) {
     try {
-      const serviceAccount = rawCreds.startsWith('{')
+      const parsed = rawCreds.startsWith('{')
         ? JSON.parse(rawCreds)
         : JSON.parse(fs.readFileSync(path.resolve(process.cwd(), rawCreds), 'utf-8'));
 
-      const existing = getApps().find(a => a.name === MANAGED_ADMIN_APP_NAME) || getApps()[0];
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        console.warn('[firebaseAdmin] FIREBASE_SERVICE_ACCOUNT_JSON must be a JSON object.');
+        return resetFailedInitState();
+      }
+      const serviceAccount = parsed as Record<string, unknown>;
+      const certProjectId =
+        typeof serviceAccount.project_id === 'string' ? serviceAccount.project_id.trim() : '';
+      if (certProjectId && certProjectId !== config.projectId) {
+        console.warn(
+          '[firebaseAdmin] FIREBASE_SERVICE_ACCOUNT_JSON project_id does not match configured projectId; refusing initialization.'
+        );
+        return resetFailedInitState();
+      }
+
+      const { app: existing, conflict } = findMatchingManagedAdminApp(config.projectId);
+      if (conflict) {
+        console.warn(
+          '[firebaseAdmin] Existing managed admin app targets a different projectId; refusing reuse.'
+        );
+        return resetFailedInitState();
+      }
+
       adminApp =
         existing ||
         initializeApp(
@@ -208,25 +318,25 @@ function tryInitAdminSdk(): {
         );
 
       adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
+      adminConfig = config;
       credentialSource = 'service_account';
-      return { app: adminApp, db: adminDb, source: credentialSource };
-    } catch (err) {
-      console.warn(
-        'FIREBASE_SERVICE_ACCOUNT_JSON present but could not initialize Admin SDK:',
-        err instanceof Error ? err.message : 'Invalid credential format'
-      );
-      adminApp = null;
-      adminAuth = null;
-      adminAuthPromise = null;
-      adminDb = null;
-      credentialSource = 'none';
-      return { app: null, db: null, source: 'none' };
+      return { app: adminApp, db: adminDb, source: credentialSource, config: adminConfig };
+    } catch {
+      console.warn('[firebaseAdmin] FIREBASE_SERVICE_ACCOUNT_JSON present but could not initialize Admin SDK.');
+      return resetFailedInitState();
     }
   }
 
   if (isTrustedGoogleServerRuntime(process.env)) {
     try {
-      const existing = getApps().find(a => a.name === MANAGED_ADMIN_APP_NAME);
+      const { app: existing, conflict } = findMatchingManagedAdminApp(config.projectId);
+      if (conflict) {
+        console.warn(
+          '[firebaseAdmin] Existing managed admin app targets a different projectId; refusing reuse.'
+        );
+        return resetFailedInitState();
+      }
+
       adminApp =
         existing ||
         initializeApp(
@@ -238,24 +348,16 @@ function tryInitAdminSdk(): {
         );
 
       adminDb = getFirestore(adminApp, config.firestoreDatabaseId);
+      adminConfig = config;
       credentialSource = 'adc';
-      return { app: adminApp, db: adminDb, source: credentialSource };
-    } catch (err) {
-      console.warn(
-        'Trusted Google server runtime detected, but ADC Admin SDK initialization failed:',
-        err instanceof Error ? err.message : 'ADC unavailable'
-      );
-      adminApp = null;
-      adminAuth = null;
-      adminAuthPromise = null;
-      adminDb = null;
-      credentialSource = 'none';
-      return { app: null, db: null, source: 'none' };
+      return { app: adminApp, db: adminDb, source: credentialSource, config: adminConfig };
+    } catch {
+      console.warn('[firebaseAdmin] Trusted Google server runtime detected, but ADC Admin SDK initialization failed.');
+      return resetFailedInitState();
     }
   }
 
-  credentialSource = 'none';
-  return { app: null, db: null, source: 'none' };
+  return resetFailedInitState();
 }
 
 export async function probeManagedFirestoreAccess(db: Firestore): Promise<boolean> {
@@ -277,56 +379,121 @@ export async function probeManagedFirestoreAccess(db: Firestore): Promise<boolea
   }
 }
 
+async function runBoundedProbe(
+  db: Firestore,
+  probeFn: (db: Firestore) => Promise<boolean>
+): Promise<boolean> {
+  if (probeFn === probeManagedFirestoreAccess) {
+    return probeManagedFirestoreAccess(db);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Admin Firestore readiness probe timed out.')), ADC_PROBE_TIMEOUT_MS);
+  });
+  try {
+    return Boolean(await Promise.race([probeFn(db), timeoutPromise]));
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isReadinessCacheFresh(
+  cache: ReadinessCacheEntry | null,
+  source: AdminCredentialSource,
+  config: FirebaseAppletConfig
+): cache is ReadinessCacheEntry {
+  if (!cache) return false;
+  if (
+    cache.source !== source ||
+    cache.projectId !== config.projectId ||
+    cache.databaseId !== config.firestoreDatabaseId
+  ) {
+    return false;
+  }
+  const ttl = cache.verified ? ADC_VERIFIED_TTL_MS : ADC_FAILED_TTL_MS;
+  return Date.now() - cache.checkedAtMs < ttl;
+}
+
 export async function verifyAdminSdkReadiness(options?: {
   forceRefresh?: boolean;
   probeDb?: (db: Firestore) => Promise<boolean>;
 }): Promise<boolean> {
-  const { app, db, source } = tryInitAdminSdk();
-  if (!app || !db || source === 'none') {
+  const { app, db, source, config } = tryInitAdminSdk();
+  if (!app || !db || source === 'none' || !config) {
+    readinessCache = null;
     return false;
   }
 
-  if (source === 'service_account') {
-    if (options?.probeDb) {
-      try {
-        return Boolean(await options.probeDb(db));
-      } catch {
+  // Both explicit service_account and managed ADC MUST pass a bounded, cached, read-only named-DB proof.
+  if (!options?.forceRefresh && isReadinessCacheFresh(readinessCache, source, config)) {
+    return readinessCache.verified;
+  }
+
+  if (!options?.forceRefresh && readinessProbeInFlight) {
+    return readinessProbeInFlight;
+  }
+
+  const probeGeneration = options?.forceRefresh ? ++readinessGeneration : readinessGeneration;
+  if (options?.forceRefresh) {
+    readinessCache = null;
+  }
+
+  const probeToken = {};
+  const probeFn = options?.probeDb ?? probeManagedFirestoreAccess;
+  const probePromise = (async () => {
+    try {
+      if (!verifyFirestoreTargetMatchesConfig(db, config)) {
+        console.warn('[firebaseAdmin] Readiness probe failed closed: target_mismatch');
+        if (probeGeneration === readinessGeneration) {
+          readinessCache = {
+            verified: false,
+            checkedAtMs: Date.now(),
+            source,
+            projectId: config.projectId,
+            databaseId: config.firestoreDatabaseId
+          };
+        }
         return false;
       }
-    }
-    return true;
-  }
 
-  // Managed ADC MUST pass a genuine non-mutating Firestore access check; never trust presence alone.
-  const nowMs = Date.now();
-  if (!options?.forceRefresh && adcVerifiedCache) {
-    const ttl = adcVerifiedCache.verified ? ADC_VERIFIED_TTL_MS : ADC_FAILED_TTL_MS;
-    if (nowMs - adcVerifiedCache.checkedAtMs < ttl) {
-      return adcVerifiedCache.verified;
-    }
-  }
-
-  if (adcProbeInFlight && !options?.forceRefresh) {
-    return adcProbeInFlight;
-  }
-
-  const probeFn = options?.probeDb ?? probeManagedFirestoreAccess;
-  adcProbeInFlight = (async () => {
-    try {
-      const ok = Boolean(await probeFn(db));
-      adcVerifiedCache = { verified: ok, checkedAtMs: Date.now() };
+      const ok = Boolean(await runBoundedProbe(db, probeFn));
+      if (!ok) {
+        console.warn('[firebaseAdmin] Readiness probe failed closed: probe_returned_false');
+      }
+      if (probeGeneration === readinessGeneration) {
+        readinessCache = {
+          verified: ok,
+          checkedAtMs: Date.now(),
+          source,
+          projectId: config.projectId,
+          databaseId: config.firestoreDatabaseId
+        };
+      }
       return ok;
     } catch (err) {
-      const reason = err instanceof Error ? err.message.split('\n')[0] : 'Permission denied or unreachable';
-      console.warn(`[firebaseAdmin] Managed ADC readiness probe failed closed: ${reason}`);
-      adcVerifiedCache = { verified: false, checkedAtMs: Date.now() };
+      const category = classifyReadinessProbeFailure(err);
+      console.warn(`[firebaseAdmin] Readiness probe failed closed: ${category}`);
+      if (probeGeneration === readinessGeneration) {
+        readinessCache = {
+          verified: false,
+          checkedAtMs: Date.now(),
+          source,
+          projectId: config.projectId,
+          databaseId: config.firestoreDatabaseId
+        };
+      }
       return false;
     } finally {
-      adcProbeInFlight = null;
+      if (readinessProbeToken === probeToken) {
+        readinessProbeInFlight = null;
+        readinessProbeToken = null;
+      }
     }
   })();
 
-  return adcProbeInFlight;
+  readinessProbeToken = probeToken;
+  readinessProbeInFlight = probePromise;
+  return probePromise;
 }
 
 export function getAdminCredentialSource(): AdminCredentialSource {
@@ -335,12 +502,10 @@ export function getAdminCredentialSource(): AdminCredentialSource {
 }
 
 export function isAdminSdkConfigured(): boolean {
-  const { app, db, source } = tryInitAdminSdk();
-  if (!app || !db || source === 'none') return false;
-  if (source === 'service_account') return true;
-  // In managed ADC mode, only report ready after a genuine cached check succeeded.
+  const { app, db, source, config } = tryInitAdminSdk();
+  if (!app || !db || source === 'none' || !config) return false;
   return Boolean(
-    adcVerifiedCache?.verified && Date.now() - adcVerifiedCache.checkedAtMs < ADC_VERIFIED_TTL_MS
+    isReadinessCacheFresh(readinessCache, source, config) && readinessCache.verified
   );
 }
 
