@@ -6,7 +6,7 @@ import {
   validateStatusChangeRequest,
   type RoleActionId
 } from '../src/lib/roleManagementRules.ts';
-import type { RoleStoreAdapter, VerifiedCallerToken } from './firebaseAdmin.ts';
+import { RoleStoreHttpError, type RoleStoreAdapter, type VerifiedCallerToken } from './firebaseAdmin.ts';
 
 export class RoleServiceHttpError extends Error {
   status: number;
@@ -700,8 +700,34 @@ export async function executeDeleteUserAccount(params: {
     category: 'account_status'
   };
 
-  if (store.deleteAccountData) {
-    await store.deleteAccountData(targetUid, auditLog);
+  if (typeof store.deleteAccountData !== 'function') {
+    throw new RoleServiceHttpError(
+      503,
+      'Account deletion is unavailable because server-side Firebase Admin Auth access is not configured. No account data was deleted.'
+    );
+  }
+
+  let deleted: boolean;
+  try {
+    deleted = await store.deleteAccountData(targetUid, auditLog);
+  } catch (err) {
+    if (err instanceof RoleServiceHttpError) {
+      throw err;
+    }
+    if (err instanceof RoleStoreHttpError) {
+      throw new RoleServiceHttpError(err.status, err.message);
+    }
+    throw new RoleServiceHttpError(
+      500,
+      'Account deletion could not be completed safely. Verify the account state before retrying.'
+    );
+  }
+
+  if (deleted !== true) {
+    throw new RoleServiceHttpError(
+      503,
+      'Account deletion is unavailable because server-side Firebase Admin Auth access is not configured. No account data was deleted.'
+    );
   }
 
   return { success: true, targetUid, auditLog };

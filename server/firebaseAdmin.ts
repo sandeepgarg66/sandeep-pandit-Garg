@@ -57,6 +57,15 @@ export interface VerifiedCallerToken {
   claims: Record<string, unknown>;
 }
 
+export class RoleStoreHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'RoleStoreHttpError';
+    this.status = status;
+  }
+}
+
 export interface RoleStoreAdapter {
   readonly mode: 'admin_sdk' | 'verified_token_rest';
   readonly customClaimsSupported: boolean;
@@ -480,15 +489,21 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
 // ---------------------------------------------------------------------------
 // Store Adapter 1: Firebase Admin SDK
 // ---------------------------------------------------------------------------
-class AdminSdkRoleStore implements RoleStoreAdapter {
+export class AdminSdkRoleStore implements RoleStoreAdapter {
   readonly mode = 'admin_sdk' as const;
   readonly customClaimsSupported = true;
   private app: App;
   private db: Firestore;
+  private getAuthFn: () => Promise<Pick<Auth, 'setCustomUserClaims' | 'revokeRefreshTokens' | 'deleteUser' | 'listUsers'>>;
 
-  constructor(app: App, db: Firestore) {
+  constructor(
+    app: App,
+    db: Firestore,
+    getAuthFn?: () => Promise<Pick<Auth, 'setCustomUserClaims' | 'revokeRefreshTokens' | 'deleteUser' | 'listUsers'>>
+  ) {
     this.app = app;
     this.db = db;
+    this.getAuthFn = getAuthFn ?? (() => getLazyAdminAuth(this.app));
   }
 
   async getUser(uid: string): Promise<UserAccount | null> {
@@ -510,7 +525,7 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
 
   async setCustomClaims(uid: string, claims: Record<string, unknown>, revokeTokens = false): Promise<boolean> {
     try {
-      const auth = await getLazyAdminAuth(this.app);
+      const auth = await this.getAuthFn();
       await auth.setCustomUserClaims(uid, claims);
       if (revokeTokens) {
         await auth.revokeRefreshTokens(uid);
@@ -566,21 +581,65 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
   }
 
   async deleteAccountData(uid: string, auditLogCreate: AdminAuditLog): Promise<boolean> {
-    const batch = this.db.batch();
-    batch.delete(this.db.collection('users').doc(uid));
-    batch.delete(this.db.collection('teacherProfiles').doc(uid));
-    batch.delete(this.db.collection('studentProfiles').doc(uid));
-    batch.set(
-      this.db.collection('auditLogs').doc(auditLogCreate.id),
-      stripUndefined(auditLogCreate as unknown as Record<string, unknown>)
-    );
-    await batch.commit();
+    let auth: Pick<Auth, 'deleteUser'>;
     try {
-      const auth = await getLazyAdminAuth(this.app);
+      auth = await this.getAuthFn();
+    } catch {
+      console.warn('[firebaseAdmin] Admin Auth initialization failed before account deletion.');
+      throw new RoleStoreHttpError(
+        503,
+        'Account deletion is unavailable because server-side Firebase Admin Auth is not available. No account data was deleted.'
+      );
+    }
+
+    let authAlreadyAbsent = false;
+    try {
       await auth.deleteUser(uid);
     } catch (err) {
-      console.warn('Auth user delete notice (user may already be removed):', err);
+      const errorCode =
+        err && typeof err === 'object' && 'code' in err ? (err as { code?: unknown }).code : undefined;
+      if (errorCode === 'auth/user-not-found') {
+        authAlreadyAbsent = true;
+      } else if (isPermissionOrAuthProbeFailure(err)) {
+        console.warn('[firebaseAdmin] Admin Auth deleteUser denied; no Firestore profile data was deleted.');
+        throw new RoleStoreHttpError(
+          503,
+          'Account deletion is unavailable because server-side Firebase Admin Auth lacks permission to delete users. No account data was deleted.'
+        );
+      } else {
+        console.warn(
+          '[firebaseAdmin] Admin Auth deleteUser failed; no Firestore profile data was deleted.',
+          typeof errorCode === 'string' ? errorCode : 'unknown'
+        );
+        throw new RoleStoreHttpError(
+          502,
+          'Firebase Authentication account deletion failed. No Firestore profile data was deleted.'
+        );
+      }
     }
+
+    try {
+      const batch = this.db.batch();
+      batch.delete(this.db.collection('users').doc(uid));
+      batch.delete(this.db.collection('teacherProfiles').doc(uid));
+      batch.delete(this.db.collection('studentProfiles').doc(uid));
+      batch.set(
+        this.db.collection('auditLogs').doc(auditLogCreate.id),
+        stripUndefined(auditLogCreate as unknown as Record<string, unknown>)
+      );
+      await batch.commit();
+    } catch {
+      console.warn(
+        '[firebaseAdmin] Partial account deletion failure: Auth user deleted or absent, but Firestore cleanup failed.'
+      );
+      throw new RoleStoreHttpError(
+        500,
+        authAlreadyAbsent
+          ? 'Partial account deletion failure: Firebase Authentication user was already absent, but Firestore profile data cleanup failed. Verify the account state before retrying.'
+          : 'Partial account deletion failure: Firebase Authentication account was deleted, but Firestore profile data cleanup failed. Verify the account state before retrying.'
+      );
+    }
+
     return true;
   }
 
@@ -588,7 +647,7 @@ class AdminSdkRoleStore implements RoleStoreAdapter {
     const metadataMap: Record<string, { lastSignInTime?: string; creationTime?: string }> = {};
     let pageToken: string | undefined;
     try {
-      const auth = await getLazyAdminAuth(this.app);
+      const auth = await this.getAuthFn();
       do {
         const result = await auth.listUsers(1000, pageToken);
         for (const u of result.users) {
@@ -678,7 +737,7 @@ function decodeFirestoreDoc(docJson: { name: string; fields?: Record<string, Rec
   return { id, data };
 }
 
-class VerifiedTokenFirestoreRestStore implements RoleStoreAdapter {
+export class VerifiedTokenFirestoreRestStore implements RoleStoreAdapter {
   readonly mode = 'verified_token_rest' as const;
   readonly customClaimsSupported = false;
   private callerIdToken: string;
@@ -842,32 +901,6 @@ class VerifiedTokenFirestoreRestStore implements RoleStoreAdapter {
       method: 'POST',
       body: JSON.stringify({ writes })
     });
-  }
-
-  async deleteAccountData(uid: string, auditLogCreate: AdminAuditLog): Promise<boolean> {
-    const writes: Array<Record<string, unknown>> = [
-      { delete: `${this.baseDocPath}/users/${uid}` },
-      { delete: `${this.baseDocPath}/teacherProfiles/${uid}` },
-      { delete: `${this.baseDocPath}/studentProfiles/${uid}` }
-    ];
-    const cleaned = stripUndefined(auditLogCreate as unknown as Record<string, unknown>);
-    const fields: Record<string, FirestoreValue> = {};
-    Object.keys(cleaned).forEach(k => {
-      fields[k] = toFirestoreValue(cleaned[k]);
-    });
-    writes.push({
-      currentDocument: { exists: false },
-      update: {
-        name: `${this.baseDocPath}/auditLogs/${auditLogCreate.id}`,
-        fields
-      }
-    });
-
-    await this.restFetch(`${this.restBaseUrl}:commit`, {
-      method: 'POST',
-      body: JSON.stringify({ writes })
-    });
-    return true;
   }
 }
 
