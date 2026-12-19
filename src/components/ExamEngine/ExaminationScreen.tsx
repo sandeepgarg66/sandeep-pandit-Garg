@@ -23,6 +23,10 @@ import { DEFAULT_QUESTION_MARKS, resolveQuestionMarks } from '../../lib/question
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 import { computeExamSubmitTally } from '../../lib/submitTally';
+import {
+  buildExamAttemptKey,
+  createExamIdleTimeoutController
+} from '../../lib/examIdleTimeout';
 
 export const ExaminationScreen: React.FC = () => {
   const {
@@ -40,70 +44,45 @@ export const ExaminationScreen: React.FC = () => {
     submitTest,
     cancelExam,
     isSubmittingExam,
-    examSubmitError
+    examSubmitError,
+    firebaseUser
   } = useQuiz();
 
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [isMobilePaletteOpen, setIsMobilePaletteOpen] = useState(false);
 
-  const lastActiveMsRef = useRef<number>(Date.now());
-  const hiddenSinceMsRef = useRef<number | null>(null);
-  const timeoutTriggeredRef = useRef<boolean>(false);
+  const submitTestRef = useRef(submitTest);
+  submitTestRef.current = submitTest;
+  const isSubmittingRef = useRef(isSubmittingExam);
+  isSubmittingRef.current = isSubmittingExam;
+  const sessionTimeoutMinutesRef = useRef(platformSettings.sessionTimeoutMinutes);
+  sessionTimeoutMinutesRef.current = platformSettings.sessionTimeoutMinutes;
+
+  const attemptKey = buildExamAttemptKey({
+    status: activeExam.status,
+    testId: activeExam.test?.id,
+    startedAt: activeExam.startedAt,
+    serverDeadlineMs: activeExam.serverDeadlineMs,
+    uid: firebaseUser?.uid
+  });
 
   useEffect(() => {
-    if (activeExam.status !== 'in_progress') {
-      timeoutTriggeredRef.current = false;
-      hiddenSinceMsRef.current = null;
+    if (!attemptKey) {
       return;
     }
 
-    const configuredMinutes = Number(platformSettings.sessionTimeoutMinutes);
-    const timeoutMinutes = Number.isFinite(configuredMinutes)
-      ? Math.min(180, Math.max(10, configuredMinutes))
-      : 60;
-    const timeoutMs = timeoutMinutes * 60 * 1000;
-    lastActiveMsRef.current = Date.now();
-
-    const recordActivity = () => {
-      lastActiveMsRef.current = Date.now();
-    };
-
-    const checkTimeout = () => {
-      if (timeoutTriggeredRef.current) return;
-      const now = Date.now();
-      const hiddenExceeded =
-        hiddenSinceMsRef.current !== null && now - hiddenSinceMsRef.current >= timeoutMs;
-      const idleExceeded = now - lastActiveMsRef.current >= timeoutMs;
-      if (hiddenExceeded || idleExceeded) {
-        timeoutTriggeredRef.current = true;
-        submitTest();
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        if (hiddenSinceMsRef.current === null) {
-          hiddenSinceMsRef.current = Date.now();
-        }
-      } else {
-        checkTimeout();
-        hiddenSinceMsRef.current = null;
-        lastActiveMsRef.current = Date.now();
-      }
-    };
-
-    window.addEventListener('pointerdown', recordActivity);
-    window.addEventListener('keydown', recordActivity);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    const interval = setInterval(checkTimeout, 15000);
+    const controller = createExamIdleTimeoutController({
+      windowTarget: window,
+      documentTarget: document,
+      getTimeoutMinutes: () => sessionTimeoutMinutesRef.current,
+      getIsSubmitting: () => isSubmittingRef.current,
+      onTimeout: () => submitTestRef.current()
+    });
 
     return () => {
-      window.removeEventListener('pointerdown', recordActivity);
-      window.removeEventListener('keydown', recordActivity);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      clearInterval(interval);
+      controller.dispose();
     };
-  }, [activeExam.status, platformSettings.sessionTimeoutMinutes, submitTest]);
+  }, [attemptKey]);
 
   if (!activeExam.test) return null;
   const test = activeExam.test;

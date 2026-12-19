@@ -1,11 +1,12 @@
 import React, { useEffect } from 'react';
-import { Search, X, Play, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Search, X, Play, AlertTriangle, RefreshCw, Eye } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { calculateTestTotalMarks } from '../lib/questionMarks';
 import {
   getSafeTestDisplayMeta,
   PUBLIC_ASSESSMENTS_PERMISSION_MESSAGE,
   PUBLIC_ASSESSMENTS_UNAVAILABLE_MESSAGE,
+  resolveOfficialExamStartState,
   sanitizeStudentFacingError,
   sortPublishedTestsReadyFirst
 } from '../lib/studentMetrics';
@@ -25,7 +26,11 @@ export const SearchModal: React.FC = () => {
     dataLoading,
     dataError,
     dataErrorType,
-    retryLoadData
+    retryLoadData,
+    officialExamServerStatus,
+    retryExamServerCheck,
+    hasAttempted,
+    setActiveSection
   } = useQuiz();
 
   useEffect(() => {
@@ -100,6 +105,31 @@ export const SearchModal: React.FC = () => {
           </button>
         </div>
 
+        {officialExamServerStatus === 'unavailable' && !isDemoMode && (
+          <div
+            role="status"
+            aria-label="Official Exam Service Status"
+            className="mx-4 mt-3 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                आधिकारिक परीक्षा सर्वर ऑफ़लाइन है • अभ्यास केंद्र सक्रिय है (Official exam server offline • Practice Hub active)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await retryExamServerCheck();
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer shrink-0 self-start sm:self-center"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Retry / पुनः प्रयास</span>
+            </button>
+          </div>
+        )}
+
         {/* Results List */}
         <div className="p-4 max-h-[60vh] overflow-y-auto space-y-2">
           {searchQuery.trim() === '' ? (
@@ -160,8 +190,17 @@ export const SearchModal: React.FC = () => {
           ) : (
             results.map((test) => {
               const isDemo = isDemoTestRecord(test);
+              const attempted = !isDemo && hasAttempted(test.id);
               const meta = getSafeTestDisplayMeta(test);
               const { questionCount, hasQuestions } = meta;
+              const startState = resolveOfficialExamStartState({
+                isDemo,
+                attempted,
+                hasQuestions,
+                serverStatus: officialExamServerStatus,
+                hasPrivateAnswerKeys: test.hasPrivateAnswerKeys
+              });
+
               return (
                 <div
                   key={test.id}
@@ -175,6 +214,11 @@ export const SearchModal: React.FC = () => {
                       {isDemo && (
                         <span className="font-extrabold uppercase text-slate-950 bg-amber-400 px-1.5 py-0.5 rounded">
                           DEMO
+                        </span>
+                      )}
+                      {attempted && (
+                        <span className="font-extrabold uppercase text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 rounded">
+                          ATTEMPTED
                         </span>
                       )}
                       <span className="text-slate-400">{meta.subject}</span>
@@ -196,15 +240,57 @@ export const SearchModal: React.FC = () => {
                         {hasQuestions ? calculateTestTotalMarks(test.questions, test.maxMarks) : 0} Marks
                       </span>
                     </div>
-                    {!hasQuestions && (
+                    {!attempted && !hasQuestions && (
                       <p className="text-[11px] text-amber-300/90">
                         Unavailable until questions are added.
                       </p>
                     )}
+                    {!attempted && hasQuestions && !isDemo && test.hasPrivateAnswerKeys === false && (
+                      <p className="text-[11px] text-amber-300/90">
+                        Awaiting key migration.
+                      </p>
+                    )}
+                    {!attempted && hasQuestions && !isDemo && test.hasPrivateAnswerKeys !== false && officialExamServerStatus === 'unavailable' && (
+                      <p className="text-[11px] text-amber-300/90">
+                        Official exam server offline • Practice Hub remains active.
+                      </p>
+                    )}
                   </div>
 
-                  {hasQuestions ? (
+                  {attempted ? (
                     <button
+                      type="button"
+                      onClick={() => {
+                        setIsSearchOpen(false);
+                        setActiveSection('student-performance');
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs shrink-0 flex items-center gap-1 transition cursor-pointer"
+                      title="Review Attempt Result"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
+                      <span>Scorecard</span>
+                    </button>
+                  ) : !startState.canStart ? (
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      title={
+                        startState.reason === 'no_questions'
+                          ? 'This assessment is unavailable until questions are added.'
+                          : startState.reason === 'missing_keys'
+                          ? 'This assessment is awaiting key migration.'
+                          : startState.reason === 'server_checking'
+                          ? 'Checking official examination server availability…'
+                          : 'Official examination service is temporarily offline. Practice Hub remains available.'
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 border border-white/10 text-slate-400 font-semibold text-xs shrink-0 cursor-not-allowed"
+                    >
+                      {startState.buttonLabel}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
                       onClick={() => {
                         setIsSearchOpen(false);
                         startTestInstructions(test);
@@ -212,16 +298,7 @@ export const SearchModal: React.FC = () => {
                       className="px-3 py-1.5 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shrink-0 flex items-center gap-1 transition cursor-pointer"
                     >
                       <Play className="w-3 h-3 fill-slate-950" />
-                      <span>Start</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled
-                      aria-disabled="true"
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 border border-white/10 text-slate-400 font-semibold text-xs shrink-0 cursor-not-allowed"
-                    >
-                      Unavailable
+                      <span>{startState.buttonLabel}</span>
                     </button>
                   )}
                 </div>

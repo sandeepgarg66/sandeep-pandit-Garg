@@ -469,6 +469,7 @@ export type OfficialExamStartBlockReason =
   | 'ready'
   | 'attempted'
   | 'no_questions'
+  | 'missing_keys'
   | 'server_checking'
   | 'server_unavailable';
 
@@ -477,6 +478,7 @@ export function resolveOfficialExamStartState(params: {
   attempted: boolean;
   hasQuestions: boolean;
   serverStatus: 'checking' | 'ready' | 'unavailable';
+  hasPrivateAnswerKeys?: boolean;
 }): {
   canStart: boolean;
   reason: OfficialExamStartBlockReason;
@@ -487,6 +489,9 @@ export function resolveOfficialExamStartState(params: {
   }
   if (!params.hasQuestions) {
     return { canStart: false, reason: 'no_questions', buttonLabel: 'Unavailable' };
+  }
+  if (!params.isDemo && params.hasPrivateAnswerKeys === false) {
+    return { canStart: false, reason: 'missing_keys', buttonLabel: 'Awaiting Key Migration' };
   }
   if (params.isDemo) {
     return { canStart: true, reason: 'ready', buttonLabel: 'Start Demo' };

@@ -18,6 +18,7 @@ import {
   OwnerScopedReviewCache,
   pruneReviewCacheForOwner,
   reconcileActivePracticeSelection,
+  resolveOfficialReviewFetchPlan,
   resolveOwnerCompletedAttempts,
   resolveSafeExplanationDisplay,
   resolveVisibleBookmarks,
@@ -42,7 +43,9 @@ export const StudentPractice: React.FC = () => {
     firebaseUser,
     verifiedRole,
     accountStatus,
-    teacherStatus
+    teacherStatus,
+    officialExamServerStatus,
+    retryExamServerCheck
   } = useQuiz();
 
   const [selectedPracticeMode, setSelectedPracticeMode] = useState<string>('Subject-wise Practice');
@@ -101,7 +104,7 @@ export const StudentPractice: React.FC = () => {
   );
 
   // Prune stale cache entries whenever owner/role/suspension/attempt list shrinks,
-  // and fetch only missing reviews for the verified current owner.
+  // and fetch only missing reviews for the verified current owner when server is ready.
   useEffect(() => {
     reviewFetchEpochRef.current += 1;
     const requestEpoch = reviewFetchEpochRef.current;
@@ -111,21 +114,30 @@ export const StudentPractice: React.FC = () => {
 
     setReviewCache(prev => pruneReviewCacheForOwner(prev, requestOwnerKey, allowedSet));
 
-    if (!requestOwnerKey || attemptIds.length === 0) {
+    const currentCachedIds = new Set(
+      reviewCache.ownerKey === requestOwnerKey ? Object.keys(reviewCache.testsById) : []
+    );
+    const fetchPlan = resolveOfficialReviewFetchPlan({
+      ownerKey: requestOwnerKey,
+      serverStatus: officialExamServerStatus,
+      allowedAttemptTestIds,
+      cachedReviewedTestIds: currentCachedIds
+    });
+
+    if (!fetchPlan.shouldFetch || fetchPlan.missingTestIds.length === 0) {
       return;
     }
 
-    const currentVisible =
-      reviewCache.ownerKey === requestOwnerKey ? reviewCache.testsById : {};
-    const missingIds = attemptIds.filter(id => !currentVisible[id]);
-    if (missingIds.length === 0) return;
-
     let active = true;
-    Promise.allSettled(missingIds.map(id => fetchOfficialExamReviewViaApi(id))).then(results => {
+    Promise.allSettled(
+      fetchPlan.missingTestIds.map(id =>
+        fetchOfficialExamReviewViaApi(id, { expectedUid: requestOwnerKey ?? undefined })
+      )
+    ).then(results => {
       if (!active) return;
       const updates: Record<string, Test> = {};
       results.forEach((res, idx) => {
-        const testId = missingIds[idx];
+        const testId = fetchPlan.missingTestIds[idx];
         if (
           res.status === 'fulfilled' &&
           res.value?.test &&
@@ -156,7 +168,7 @@ export const StudentPractice: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [privateScope.ownerKey, allowedAttemptTestIds]);
+  }, [privateScope.ownerKey, allowedAttemptTestIds, officialExamServerStatus]);
 
   const publishedTests = useMemo(
     () => filterEligibleCandidatePublishedTests(tests),
@@ -418,6 +430,36 @@ export const StudentPractice: React.FC = () => {
         </div>
       </div>
 
+      {officialExamServerStatus === 'unavailable' && (
+        <div
+          role="status"
+          aria-label="Official Examination Review Status"
+          className="p-4 rounded-2xl border border-amber-500/30 bg-amber-950/20 text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 font-bold text-amber-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                आधिकारिक परीक्षा समीक्षा सर्वर ऑफ़लाइन है • अभ्यास प्रश्न व बुकमार्क उपलब्ध हैं
+              </span>
+            </div>
+            <p className="text-[11px] text-amber-200/80 leading-relaxed">
+              Official exam review service is temporarily offline. Practice questions, topic drills, and bookmarks remain fully available.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await retryExamServerCheck();
+            }}
+            className="px-3.5 py-1.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-center"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry / पुनः प्रयास</span>
+          </button>
+        </div>
+      )}
+
       {/* Modes Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {practiceModes.map((mode) => {
@@ -567,6 +609,30 @@ export const StudentPractice: React.FC = () => {
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Retry / पुनः प्रयास करें</span>
+            </button>
+          </div>
+        ) : selectedPracticeMode === 'Wrong Questions Revision' && allowedAttemptTestIds.size > 0 && officialExamServerStatus !== 'ready' && displayedPracticeQuestions.length === 0 ? (
+          <div className="p-8 rounded-2xl glass-card border border-amber-500/30 bg-amber-950/10 text-center space-y-3 text-xs">
+            <div className="flex items-center justify-center gap-2 font-bold text-amber-300 text-sm">
+              <AlertTriangle className="w-4 h-4" />
+              <span>
+                {officialExamServerStatus === 'checking'
+                  ? 'परीक्षा समीक्षा स्थिति जांची जा रही है… / Checking Exam Review Service…'
+                  : 'आधिकारिक परीक्षा समीक्षा सर्वर ऑफ़लाइन है / Official Exam Review Service Offline'}
+              </span>
+            </div>
+            <p className="text-amber-200/80 max-w-md mx-auto">
+              गलत प्रश्नों का विश्लेषण आधिकारिक समीक्षा सर्वर से प्राप्त होता है। तब तक आप विषय-वार अभ्यास या बुकमार्क का उपयोग कर सकते हैं। (Wrong questions analysis requires official review service. Subject drills and bookmarks remain fully available.)
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                await retryExamServerCheck();
+              }}
+              className="px-4 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Review Sync / पुनः प्रयास</span>
             </button>
           </div>
         ) : displayedPracticeQuestions.length === 0 ? (

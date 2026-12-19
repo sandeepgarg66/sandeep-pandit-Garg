@@ -164,6 +164,48 @@ export function commitReviewCacheUpdates(params: {
   };
 }
 
+export interface OfficialReviewFetchPlan {
+  shouldFetch: boolean;
+  missingTestIds: string[];
+  reason: 'ready' | 'server_offline' | 'server_checking' | 'no_owner' | 'no_attempts' | 'all_cached';
+}
+
+/**
+ * Determines whether official exam review network requests should be dispatched for missing attempts.
+ * Prevents unnecessary network calls when the official exam server is checking or unavailable,
+ * avoids duplicate requests for already cached tests, and enables clean recovery when the server becomes ready.
+ */
+export function resolveOfficialReviewFetchPlan(params: {
+  ownerKey: string | null;
+  serverStatus: 'checking' | 'ready' | 'unavailable';
+  allowedAttemptTestIds: ReadonlySet<string>;
+  cachedReviewedTestIds: ReadonlySet<string>;
+}): OfficialReviewFetchPlan {
+  if (!params.ownerKey) {
+    return { shouldFetch: false, missingTestIds: [], reason: 'no_owner' };
+  }
+  if (params.allowedAttemptTestIds.size === 0) {
+    return { shouldFetch: false, missingTestIds: [], reason: 'no_attempts' };
+  }
+  if (params.serverStatus === 'checking') {
+    return { shouldFetch: false, missingTestIds: [], reason: 'server_checking' };
+  }
+  if (params.serverStatus === 'unavailable') {
+    return { shouldFetch: false, missingTestIds: [], reason: 'server_offline' };
+  }
+  const missingTestIds = Array.from(params.allowedAttemptTestIds).filter(
+    id => !params.cachedReviewedTestIds.has(id)
+  );
+  if (missingTestIds.length === 0) {
+    return { shouldFetch: false, missingTestIds: [], reason: 'all_cached' };
+  }
+  return {
+    shouldFetch: true,
+    missingTestIds,
+    reason: 'ready'
+  };
+}
+
 /**
  * Filters completed attempts synchronously to the active verified non-suspended owner.
  */

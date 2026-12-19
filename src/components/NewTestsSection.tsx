@@ -680,7 +680,8 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                         isDemo,
                         attempted,
                         hasQuestions,
-                        serverStatus: officialExamServerStatus
+                        serverStatus: officialExamServerStatus,
+                        hasPrivateAnswerKeys: test.hasPrivateAnswerKeys
                       });
 
                       if (attempted) {
@@ -714,6 +715,8 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                             title={
                               startState.reason === 'no_questions'
                                 ? 'This assessment is unavailable until questions are added.'
+                                : startState.reason === 'missing_keys'
+                                ? 'This assessment is awaiting key migration.'
                                 : startState.reason === 'server_checking'
                                 ? 'Checking official examination server availability…'
                                 : 'Official examination service is temporarily offline. Practice Hub remains available.'
