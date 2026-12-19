@@ -711,11 +711,12 @@ service cloud.firestore {
       allow delete: if isValidId(bookmarkId) && isSignedIn() && isCallerActive() && existing().userId == request.auth.uid;
     }
 
-    // 8. Notifications Collection
+    // 8. Notifications Collection (Admin-only management & history; legacy decision notices may contain private applicant data)
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isSignedIn();
-      allow list: if isSignedIn();
-      allow write: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
+      allow get: if isValidId(notificationId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
+      allow delete: if isValidId(notificationId) && isAdmin();
     }
 
     // 9. Subjects Collection (Public curriculum catalog, Admin-managed writes)

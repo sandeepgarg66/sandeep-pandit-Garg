@@ -555,6 +555,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setAllUsers([]);
     setAllStudents([]);
     setAuthMetadataMap({});
+    setNotifications([]);
   }, []);
 
   const getAdminDirectoryRuntimeState = useCallback((): AdminDirectoryRuntimeState => {
@@ -579,6 +580,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   // Load role-scoped data from Firestore whenever verifiedRole / user / reloadCounter changes
   useEffect(() => {
     let isMounted = true;
+    const loadAuthEpoch = authEpochRef.current;
+    const loadUid = firebaseUser?.uid || null;
     async function loadRoleScopedData() {
       const educatorAccessAllowed = canAccessPrivateEducatorState({
         verifiedRole,
@@ -590,6 +593,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const isAdminAccessAllowed = Boolean(
         firebaseUser?.uid && verifiedRole === 'admin' && accountStatus !== 'Suspended'
       );
+      const isAdminLoadStillValid = () =>
+        isMounted &&
+        isAdminAccessAllowed &&
+        authEpochRef.current === loadAuthEpoch &&
+        lastAuthUidRef.current === loadUid &&
+        verifiedRoleRef.current === 'admin' &&
+        accountStatusRef.current !== 'Suspended';
 
       // Fail closed immediately on losing admin access (including demotion to approved teacher)
       if (!isAdminAccessAllowed) {
@@ -689,12 +699,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           );
         }
 
-        if (firebaseUser?.uid) {
-          const realNotifs = await fetchRealNotifications().catch(() => [] as NotificationAnnouncement[]);
-          if (isMounted) {
-            setNotifications(realNotifs || []);
-          }
-        } else {
+        if (!isAdminAccessAllowed) {
           setNotifications([]);
         }
 
@@ -713,8 +718,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           });
         };
 
-        if (verifiedRole === 'admin' && accountStatus !== 'Suspended') {
-          const [realTests, allAnswerKeys, realQuestions, realTeachers, realLogs, realUsers, allAttempts, authMeta] =
+        if (isAdminAccessAllowed) {
+          const [realTests, allAnswerKeys, realQuestions, realTeachers, realLogs, realUsers, realNotifs, allAttempts, authMeta] =
             await Promise.all([
               fetchRealTests(),
               fetchAllTestAnswerKeys().catch(err => {
@@ -725,18 +730,19 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               fetchRealTeachers(),
               fetchRealAuditLogs(),
               fetchRealUsers(),
+              fetchRealNotifications().catch(() => [] as NotificationAnnouncement[]),
               fetchAllTestAttempts(),
               import('../lib/adminRoleApi')
                 .then(({ apiFetchAuthMetadata }) => apiFetchAuthMetadata())
                 .catch(() => ({ adminSdkConfigured: false, metadata: {} }))
             ]);
-          if (!isMounted) return;
+          if (!isAdminLoadStillValid()) return;
           const realStudents = await fetchRealStudents({
             attempts: allAttempts || [],
             rankByStudentId: computedBoards.rankByStudentId,
             leaderboardDocs: lbDocs || []
           });
-          if (!isMounted) return;
+          if (!isAdminLoadStillValid()) return;
           const usingFallback = !(realTests && realTests.length > 0);
           const baseTests = usingFallback ? publishedTests || [] : realTests;
           if (!usingFallback) {
@@ -749,6 +755,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAllStudents(realStudents || []);
           setAllUsers(realUsers || []);
           setAuditLogs(realLogs || []);
+          setNotifications(realNotifs || []);
           setAdminSdkConfigured(authMeta.adminSdkConfigured);
           setAuthMetadataMap(authMeta.metadata || {});
           setAdminAllAttempts(allAttempts || []);
@@ -788,6 +795,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAllUsers([]);
           setAllStudents([]);
           setAuthMetadataMap({});
+          setNotifications([]);
         } else {
           setIsCatalogFromCache(resolvedFromCache && (publishedTests || []).length > 0);
           setTests(publishedTests || []);
@@ -798,6 +806,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAllUsers([]);
           setAllStudents([]);
           setAuthMetadataMap({});
+          setNotifications([]);
         }
       } catch (err) {
         if (isMounted) {
@@ -3487,13 +3496,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const addNotification = (notif: Omit<NotificationAnnouncement, 'id' | 'createdAt'>) => {
+    if (
+      !auth.currentUser ||
+      verifiedRoleRef.current !== 'admin' ||
+      accountStatusRef.current === 'Suspended'
+    ) {
+      return;
+    }
+    const startAuthEpoch = authEpochRef.current;
     const newNotif: NotificationAnnouncement = {
       ...notif,
       id: `notif-${Date.now()}`,
       createdAt: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
     };
     setNotifications(prev => [newNotif, ...prev]);
-    const logSuccess = () =>
+    const isAdminOpStillValid = () =>
+      authEpochRef.current === startAuthEpoch &&
+      verifiedRoleRef.current === 'admin' &&
+      accountStatusRef.current !== 'Suspended';
+    const logSuccess = () => {
+      if (!isAdminOpStillValid()) return;
       addAuditLog({
         actor: getActorName('Admin'),
         actorRole: 'Admin',
@@ -3501,57 +3523,77 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         target: notif.title,
         status: 'Success'
       });
+    };
 
-    if (auth.currentUser) {
-      setDoc(doc(db, 'notifications', newNotif.id), newNotif)
-        .then(logSuccess)
-        .catch(err => {
-          console.error('Add notification error:', err);
-          setNotifications(prev => prev.filter(n => n.id !== newNotif.id));
-          showActionBanner('error', 'सूचना सहेजने में त्रुटि हुई। (Failed to persist notification.)');
-        });
-    } else {
-      logSuccess();
-    }
+    setDoc(doc(db, 'notifications', newNotif.id), newNotif)
+      .then(logSuccess)
+      .catch(err => {
+        console.error('Add notification error:', err);
+        if (!isAdminOpStillValid()) return;
+        setNotifications(prev => prev.filter(n => n.id !== newNotif.id));
+        showActionBanner('error', 'सूचना सहेजने में त्रुटि हुई। (Failed to persist notification.)');
+      });
   };
 
   const toggleNotificationStatus = (id: string) => {
+    if (
+      !auth.currentUser ||
+      verifiedRoleRef.current !== 'admin' ||
+      accountStatusRef.current === 'Suspended'
+    ) {
+      return;
+    }
     const target = notifications.find(n => n.id === id);
     if (!target) return;
+    const startAuthEpoch = authEpochRef.current;
     const prevActive = target.isActive;
     const nextActive = !target.isActive;
+    const isAdminOpStillValid = () =>
+      authEpochRef.current === startAuthEpoch &&
+      verifiedRoleRef.current === 'admin' &&
+      accountStatusRef.current !== 'Suspended';
     setNotifications(prev =>
       prev.map(n => (n.id === id ? { ...n, isActive: nextActive } : n))
     );
-    if (auth.currentUser) {
-      updateDoc(doc(db, 'notifications', id), { isActive: nextActive }).catch(err => {
-        console.error('Toggle notification error:', err);
-        setNotifications(prev =>
-          prev.map(n => (n.id === id ? { ...n, isActive: prevActive } : n))
-        );
-        showActionBanner('error', 'सूचना स्थिति अपडेट करने में त्रुटि हुई।');
-      });
-    }
+    updateDoc(doc(db, 'notifications', id), { isActive: nextActive }).catch(err => {
+      console.error('Toggle notification error:', err);
+      if (!isAdminOpStillValid()) return;
+      setNotifications(prev =>
+        prev.map(n => (n.id === id ? { ...n, isActive: prevActive } : n))
+      );
+      showActionBanner('error', 'सूचना स्थिति अपडेट करने में त्रुटि हुई।');
+    });
   };
 
   const deleteNotification = (id: string) => {
+    if (
+      !auth.currentUser ||
+      verifiedRoleRef.current !== 'admin' ||
+      accountStatusRef.current === 'Suspended'
+    ) {
+      return;
+    }
+    const startAuthEpoch = authEpochRef.current;
     const previousIndex = notifications.findIndex(n => n.id === id);
     const previousNotif = previousIndex >= 0 ? notifications[previousIndex] : null;
+    const isAdminOpStillValid = () =>
+      authEpochRef.current === startAuthEpoch &&
+      verifiedRoleRef.current === 'admin' &&
+      accountStatusRef.current !== 'Suspended';
     setNotifications(prev => prev.filter(n => n.id !== id));
-    if (auth.currentUser) {
-      deleteDoc(doc(db, 'notifications', id)).catch(err => {
-        console.error('Delete notification error:', err);
-        if (previousNotif) {
-          setNotifications(prev => {
-            if (prev.some(n => n.id === previousNotif.id)) return prev;
-            const copy = [...prev];
-            copy.splice(Math.min(previousIndex, copy.length), 0, previousNotif);
-            return copy;
-          });
-        }
-        showActionBanner('error', 'सूचना हटाने में त्रुटि हुई।');
-      });
-    }
+    deleteDoc(doc(db, 'notifications', id)).catch(err => {
+      console.error('Delete notification error:', err);
+      if (!isAdminOpStillValid()) return;
+      if (previousNotif) {
+        setNotifications(prev => {
+          if (prev.some(n => n.id === previousNotif.id)) return prev;
+          const copy = [...prev];
+          copy.splice(Math.min(previousIndex, copy.length), 0, previousNotif);
+          return copy;
+        });
+      }
+      showActionBanner('error', 'सूचना हटाने में त्रुटि हुई।');
+    });
   };
 
   const addPYQ = (pyq: Omit<PYQSet, 'id'>) => {

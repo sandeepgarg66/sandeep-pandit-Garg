@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { AdminAuditLog, NotificationAnnouncement, UserAccount, UserRole } from '../src/types/quiz.ts';
 import {
   ROLE_ACTIONS,
@@ -490,9 +491,9 @@ export async function executeReviewTeacherRequest(params: {
     teacherProfileStatus = 'Approved';
     actionPerformed = 'Approved Teacher Request';
     notif = {
-      id: `notif-tch-${Date.now()}`,
-      title: `Teacher Access Approved (${target.name})`,
-      message: `Educator privileges have been approved for ${target.name} (${target.email}). You can now switch to Teacher Panel.`,
+      id: `notif-tch-${randomUUID()}`,
+      title: 'Teacher Access Request Reviewed',
+      message: 'A teacher access request has been approved. Review details in the protected Admin Panel or Audit Log.',
       targetAudience: 'Teachers',
       type: 'celebration',
       createdAt: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
@@ -508,9 +509,9 @@ export async function executeReviewTeacherRequest(params: {
     teacherProfileStatus = 'Rejected';
     actionPerformed = 'Rejected Teacher Request';
     notif = {
-      id: `notif-tch-rej-${Date.now()}`,
-      title: `Teacher Request Update (${target.name})`,
-      message: `Teacher Access Request for ${target.email} was declined. Reason: ${cleanReason}. Student Panel access remains active.`,
+      id: `notif-tch-${randomUUID()}`,
+      title: 'Teacher Access Request Reviewed',
+      message: 'A teacher access request has been declined. Private details and rationale are stored only in the applicant profile and protected Admin Audit Log.',
       targetAudience: 'All',
       type: 'warning',
       createdAt: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
