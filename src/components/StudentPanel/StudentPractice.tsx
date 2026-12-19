@@ -25,6 +25,10 @@ import {
   resolveVisibleReviewedTests,
   shouldCommitAsyncReviewResult
 } from '../../lib/privatePracticeState';
+import {
+  isPublicPracticeQuestion,
+  mergeAuthorizedAndPublicPracticeQuestions
+} from '../../lib/publicPractice';
 
 export const StudentPractice: React.FC = () => {
   const {
@@ -180,9 +184,9 @@ export const StudentPractice: React.FC = () => {
     [privateScope.canAccessEducatorBank, questions]
   );
 
-  // Practice pool NEVER exposes unattempted official answer keys:
+  // Authorized pool NEVER exposes unattempted official answer keys:
   // sources are authorized educator question bank, verified owner completed-attempt reviews, or preview Demo tests.
-  const practicePool = useMemo(() => {
+  const authorizedPracticePool = useMemo(() => {
     const map = new Map<string, Question>();
     visibleEducatorQuestions.forEach(q => {
       if (hasPracticeAuthoritativeAnswerKey(q)) map.set(q.id, q);
@@ -206,6 +210,12 @@ export const StudentPractice: React.FC = () => {
     }
     return Array.from(map.values()).filter(q => isStudentFacingQuestionTextUsable(q.statement));
   }, [visibleEducatorQuestions, visibleReviewedTestsById, publishedTests, isDemoMode, demoTests]);
+
+  // Blend already-filtered authorized questions with independent public self-practice curriculum.
+  const practicePool = useMemo(
+    () => mergeAuthorizedAndPublicPracticeQuestions(authorizedPracticePool),
+    [authorizedPracticePool]
+  );
 
   const pyqQuestions = useMemo(() => {
     const map = new Map<string, Question>();
@@ -233,8 +243,9 @@ export const StudentPractice: React.FC = () => {
         }
       });
     });
-    return practicePool.filter(q => wrongIds.has(q.id));
-  }, [privateScope.canAccessPrivateRecords, myCompletedAttempts, visibleReviewedTestsById, publishedTests, practicePool]);
+    // Strictly draw wrong-answer revision from authorized exam/bank records, never public self-practice items.
+    return authorizedPracticePool.filter(q => wrongIds.has(q.id));
+  }, [privateScope.canAccessPrivateRecords, myCompletedAttempts, visibleReviewedTestsById, publishedTests, authorizedPracticePool]);
 
   const { practiceableBookmarks, withheldKeyBookmarksCount } = useMemo(
     () =>
@@ -267,19 +278,19 @@ export const StudentPractice: React.FC = () => {
   const practiceModes = [
     {
       title: 'Subject-wise Practice',
-      desc: 'Filter practice questions by subject from the published question pool.',
+      desc: 'Filter self-practice and authorized practice questions by subject.',
       icon: BookOpen,
       count: `${practicePool.length} Questions`
     },
     {
       title: 'Topic-wise Practice',
-      desc: 'Target specific topics from live published curriculum modules.',
+      desc: 'Target specific topics across public self-practice and authorized question modules.',
       icon: Layers,
       count: `${topicCount} Topics`
     },
     {
       title: 'Random Questions Drill',
-      desc: 'Shuffle available practice questions across categories for mixed revision.',
+      desc: 'Shuffle available self-practice and authorized questions for mixed revision.',
       icon: Zap,
       count: `${practicePool.length} Available`
     },
@@ -426,7 +437,7 @@ export const StudentPractice: React.FC = () => {
         </h2>
         <div className="p-3.5 rounded-xl bg-slate-900 border border-white/10 text-xs text-slate-300 mt-2 flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-[#FF8C32] shrink-0" />
-          <span><strong>Official Examination Rule:</strong> Private practice drills allow unlimited instant re-attempts and reveal explanations immediately. Practice scores do NOT contribute to Global Leaderboard standings.</span>
+          <span><strong>स्व-अभ्यास नियम (Self-Practice Only):</strong> ‘स्व-अभ्यास’ प्रश्न स्वतंत्र सार्वजनिक अभ्यास सामग्री हैं—ये आधिकारिक सर्वर परीक्षा रिकॉर्ड नहीं हैं। अभ्यास के उत्तर तुरंत दिखते हैं और इनका किसी भी परीक्षा रैंक या ग्लोबल लीडरबोर्ड में योगदान नहीं होता।</span>
         </div>
       </div>
 
@@ -440,11 +451,11 @@ export const StudentPractice: React.FC = () => {
             <div className="flex items-center gap-2 font-bold text-amber-300">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>
-                आधिकारिक परीक्षा समीक्षा सर्वर ऑफ़लाइन है • अभ्यास प्रश्न व बुकमार्क उपलब्ध हैं
+                आधिकारिक परीक्षा समीक्षा सर्वर ऑफ़लाइन है • सार्वजनिक स्व-अभ्यास प्रश्न उपलब्ध हैं
               </span>
             </div>
             <p className="text-[11px] text-amber-200/80 leading-relaxed">
-              Official exam review service is temporarily offline. Practice questions, topic drills, and bookmarks remain fully available.
+              Official exam review service is temporarily offline. Independent public self-practice questions remain available; official review-dependent modes will resume when the service returns.
             </p>
           </div>
           <button
@@ -575,6 +586,37 @@ export const StudentPractice: React.FC = () => {
           </div>
         )}
 
+        {dataError && displayedPracticeQuestions.length > 0 && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-950/15 text-rose-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+          >
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 font-bold text-rose-300">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {dataErrorType === 'permission_or_auth'
+                    ? 'कुछ निजी डेटा के लिए साइन-इन आवश्यक है / Sign-in required for remote records'
+                    : 'सर्वर डेटा अभी लोड नहीं हो सका / Remote practice data unavailable'}
+                </span>
+              </div>
+              <p className="text-[11px] text-rose-200/80">
+                {dataErrorType === 'permission_or_auth'
+                  ? 'कृपया सर्वर रिकॉर्ड्स के लिए पुनः साइन इन करें। (Please sign in again to refresh remote records.)'
+                  : sanitizeStudentFacingError(dataError, PUBLIC_PRACTICE_UNAVAILABLE_MESSAGE)}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={retryLoadData}
+              className="px-3 py-1.5 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-center"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Retry / पुनः प्रयास</span>
+            </button>
+          </div>
+        )}
+
         {dataLoading && displayedPracticeQuestions.length === 0 ? (
           <div className="space-y-3">
             {[1, 2, 3].map(idx => (
@@ -622,7 +664,7 @@ export const StudentPractice: React.FC = () => {
               </span>
             </div>
             <p className="text-amber-200/80 max-w-md mx-auto">
-              गलत प्रश्नों का विश्लेषण आधिकारिक समीक्षा सर्वर से प्राप्त होता है। तब तक आप विषय-वार अभ्यास या बुकमार्क का उपयोग कर सकते हैं। (Wrong questions analysis requires official review service. Subject drills and bookmarks remain fully available.)
+              गलत प्रश्नों का विश्लेषण आधिकारिक समीक्षा सर्वर से प्राप्त होता है। तब तक आप विषय-वार या रैंडम स्व-अभ्यास प्रश्नों का उपयोग कर सकते हैं। (Wrong questions analysis requires official review service. Public self-practice drills remain available.)
             </p>
             <button
               type="button"
@@ -658,6 +700,11 @@ export const StudentPractice: React.FC = () => {
                       <span className="font-bold text-[#FF8C32] uppercase bg-[#FF8C32]/10 px-2 py-0.5 rounded">
                         {q.subject}
                       </span>
+                      {isPublicPracticeQuestion(q) && (
+                        <span className="font-bold text-sky-300 bg-sky-500/15 px-2 py-0.5 rounded">
+                          स्व-अभ्यास
+                        </span>
+                      )}
                       <span className="text-slate-400">{q.topic}</span>
                       <span className="text-slate-500">•</span>
                       <span className="text-emerald-400 font-mono font-semibold">{q.difficulty}</span>
@@ -720,6 +767,14 @@ export const StudentPractice: React.FC = () => {
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="font-bold text-[#FF8C32]">{visibleActivePracticeQuestion.subject}</span>
+                {isPublicPracticeQuestion(visibleActivePracticeQuestion) && (
+                  <>
+                    <span className="text-slate-500">•</span>
+                    <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 font-bold text-[10px]">
+                      स्व-अभ्यास
+                    </span>
+                  </>
+                )}
                 <span className="text-slate-500">•</span>
                 <span className="text-slate-400">{visibleActivePracticeQuestion.topic}</span>
                 <span className="text-slate-500">•</span>
