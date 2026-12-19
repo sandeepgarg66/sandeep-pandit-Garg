@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   PUBLIC_PRACTICE_ID_PREFIX,
   PUBLIC_PRACTICE_QUESTIONS,
+  evaluatePracticeDrillVerdict,
   filterPublicPracticeQuestions,
   getPublicPracticeQuestions,
   getPublicPracticeSubjects,
@@ -81,6 +82,12 @@ test('Specific Phase 34b content corrections are accurate and hint-free', () => 
   assert.ok(r4.statement.includes('गुलाब') && r4.statement.includes('फूल') && r4.statement.includes('पौधे'));
   assert.equal(r4.statement.includes('यदि या तो'), false, 'pub-reasoning-4 must not contain answer hints');
   assert.equal(r4.options[r4.correctAnswer], 'केवल निष्कर्ष I अनुसरण करता है');
+  assert.equal(r4.topic, 'तार्किक निष्कर्ष (Syllogism)');
+  assert.equal(
+    PUBLIC_PRACTICE_QUESTIONS.some(q => q.topic.includes('न्याय निगम')),
+    false,
+    'Erroneous topic न्याय निगम must not appear in public questions'
+  );
 
   const h5 = byId.get('pub-hindi-5');
   assert.ok(h5);
@@ -190,4 +197,82 @@ test('mergeAuthorizedAndPublicPracticeQuestions handles empty input, duplicates,
     1,
     'Duplicate public inputs must also be deduplicated'
   );
+});
+
+test('evaluatePracticeDrillVerdict covers correct, incorrect, reset/no answer, withheld key, and invalid inputs', () => {
+  // Correct selection after checking
+  const correctVerdict = evaluatePracticeDrillVerdict({
+    selectedAnswer: 'C',
+    correctAnswer: 'C',
+    isChecked: true
+  });
+  assert.equal(correctVerdict.status, 'correct');
+  assert.equal(correctVerdict.isChecked, true);
+  assert.equal(correctVerdict.selectedOption, 'C');
+  assert.equal(correctVerdict.correctOption, 'C');
+  assert.equal(correctVerdict.fullLabel, 'आपका उत्तर सही है / Correct');
+  assert.ok(correctVerdict.detailText.includes('C'));
+
+  // Incorrect selection after checking reveals both selected and correct option letters
+  const incorrectVerdict = evaluatePracticeDrillVerdict({
+    selectedAnswer: 'A',
+    correctAnswer: 'D',
+    isChecked: true
+  });
+  assert.equal(incorrectVerdict.status, 'incorrect');
+  assert.equal(incorrectVerdict.isChecked, true);
+  assert.equal(incorrectVerdict.selectedOption, 'A');
+  assert.equal(incorrectVerdict.correctOption, 'D');
+  assert.equal(incorrectVerdict.fullLabel, 'आपका उत्तर गलत है / Incorrect');
+  assert.ok(incorrectVerdict.detailText.includes('A') && incorrectVerdict.detailText.includes('D'));
+
+  // Before checking, correct option letter must NOT be revealed even when selection exists
+  const uncheckedVerdict = evaluatePracticeDrillVerdict({
+    selectedAnswer: 'B',
+    correctAnswer: 'B',
+    isChecked: false
+  });
+  assert.equal(uncheckedVerdict.status, 'idle');
+  assert.equal(uncheckedVerdict.isChecked, false);
+  assert.equal(uncheckedVerdict.correctOption, null);
+  assert.equal(uncheckedVerdict.fullLabel, '');
+  assert.equal(uncheckedVerdict.detailText, '');
+
+  // Reset / no answer selected
+  const noAnswerVerdict = evaluatePracticeDrillVerdict({
+    selectedAnswer: null,
+    correctAnswer: 'B',
+    isChecked: true
+  });
+  assert.equal(noAnswerVerdict.status, 'idle');
+  assert.equal(noAnswerVerdict.isChecked, false);
+  assert.equal(noAnswerVerdict.correctOption, null);
+  assert.equal(noAnswerVerdict.detailText, '');
+
+  // Missing or withheld answer key produces unavailable status with NO correct/wrong mark
+  for (const missingKey of [null, undefined, '', 'E', 'Z']) {
+    const withheldVerdict = evaluatePracticeDrillVerdict({
+      selectedAnswer: 'A',
+      correctAnswer: missingKey,
+      isChecked: true
+    });
+    assert.equal(withheldVerdict.status, 'unavailable');
+    assert.equal(withheldVerdict.isChecked, true);
+    assert.equal(withheldVerdict.selectedOption, 'A');
+    assert.equal(withheldVerdict.correctOption, null);
+    assert.equal(withheldVerdict.detailText.includes('सही उत्तर'), false);
+  }
+
+  // Invalid selected answer values stay idle without revealing key
+  for (const invalidSelection of [undefined, '', 'E', 'X', 'a', ' A ', 1]) {
+    const invalidVerdict = evaluatePracticeDrillVerdict({
+      selectedAnswer: invalidSelection,
+      correctAnswer: 'B',
+      isChecked: true
+    });
+    assert.equal(invalidVerdict.status, 'idle');
+    assert.equal(invalidVerdict.isChecked, false);
+    assert.equal(invalidVerdict.selectedOption, null);
+    assert.equal(invalidVerdict.correctOption, null);
+  }
 });

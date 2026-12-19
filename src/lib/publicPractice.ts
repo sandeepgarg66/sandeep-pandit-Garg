@@ -1,4 +1,4 @@
-import { Question } from '../types/quiz';
+import { Question, QuestionOptionKey } from '../types/quiz';
 
 export const PUBLIC_PRACTICE_ID_PREFIX = 'pub-';
 
@@ -170,7 +170,7 @@ export const PUBLIC_PRACTICE_QUESTIONS: readonly Question[] = [
     correctAnswer: 'C',
     explanation: 'चूँकि सभी गुलाब फूलों के समूह में आते हैं और सभी फूल पौधों के समूह में आते हैं, इसलिए सभी गुलाब निश्चित रूप से पौधे हैं (निष्कर्ष I सही है)। इसके विपरीत सभी पौधों का गुलाब होना आवश्यक नहीं है (निष्कर्ष II अनुसरण नहीं करता)।',
     subject: 'तर्कशक्ति',
-    topic: 'न्याय निगम (Syllogism)',
+    topic: 'तार्किक निष्कर्ष (Syllogism)',
     difficulty: 'Medium',
     marks: 1
   },
@@ -612,3 +612,89 @@ export function filterPublicPracticeQuestions(subject?: string, topic?: string):
     return matchSubject && matchTopic;
   });
 }
+
+export type PracticeDrillVerdictStatus = 'idle' | 'correct' | 'incorrect' | 'unavailable';
+
+export interface PracticeDrillVerdict {
+  status: PracticeDrillVerdictStatus;
+  isChecked: boolean;
+  selectedOption: QuestionOptionKey | null;
+  correctOption: QuestionOptionKey | null;
+  labelHindi: string;
+  labelEnglish: string;
+  fullLabel: string;
+  detailText: string;
+}
+
+function normalizeValidOptionKey(value: unknown): QuestionOptionKey | null {
+  if (value === 'A' || value === 'B' || value === 'C' || value === 'D') {
+    return value;
+  }
+  return null;
+}
+
+/**
+ * Pure helper computing a visible, accessible bilingual verdict for a single
+ * practice drill modal. Reveals selected and correct option letters only after
+ * checking with a valid selection. Returns 'unavailable' (with no correct/wrong
+ * mark) when the answer key is missing or withheld.
+ */
+export function evaluatePracticeDrillVerdict(params: {
+  selectedAnswer: unknown;
+  correctAnswer: unknown;
+  isChecked: boolean;
+}): PracticeDrillVerdict {
+  const selectedOption = normalizeValidOptionKey(params.selectedAnswer);
+  const correctOption = normalizeValidOptionKey(params.correctAnswer);
+
+  if (!params.isChecked || !selectedOption) {
+    return {
+      status: 'idle',
+      isChecked: false,
+      selectedOption,
+      correctOption: null,
+      labelHindi: '',
+      labelEnglish: '',
+      fullLabel: '',
+      detailText: ''
+    };
+  }
+
+  if (!correctOption) {
+    return {
+      status: 'unavailable',
+      isChecked: true,
+      selectedOption,
+      correctOption: null,
+      labelHindi: 'उत्तर कुंजी उपलब्ध नहीं है',
+      labelEnglish: 'Answer key unavailable',
+      fullLabel: 'उत्तर कुंजी उपलब्ध नहीं है / Answer key unavailable',
+      detailText: `आपका चयन: विकल्प ${selectedOption} • Selected: Option ${selectedOption}`
+    };
+  }
+
+  if (selectedOption === correctOption) {
+    return {
+      status: 'correct',
+      isChecked: true,
+      selectedOption,
+      correctOption,
+      labelHindi: 'आपका उत्तर सही है',
+      labelEnglish: 'Correct',
+      fullLabel: 'आपका उत्तर सही है / Correct',
+      detailText: `आपका चयन: विकल्प ${selectedOption} • सही उत्तर: विकल्प ${correctOption}`
+    };
+  }
+
+  return {
+    status: 'incorrect',
+    isChecked: true,
+    selectedOption,
+    correctOption,
+    labelHindi: 'आपका उत्तर गलत है',
+    labelEnglish: 'Incorrect',
+    fullLabel: 'आपका उत्तर गलत है / Incorrect',
+    detailText: `आपका चयन: विकल्प ${selectedOption} • सही उत्तर: विकल्प ${correctOption}`
+  };
+}
+

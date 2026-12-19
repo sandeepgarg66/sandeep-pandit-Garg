@@ -26,6 +26,7 @@ import {
   shouldCommitAsyncReviewResult
 } from '../../lib/privatePracticeState';
 import {
+  evaluatePracticeDrillVerdict,
   isPublicPracticeQuestion,
   mergeAuthorizedAndPublicPracticeQuestions
 } from '../../lib/publicPractice';
@@ -419,8 +420,23 @@ export const StudentPractice: React.FC = () => {
     [visibleActivePracticeQuestion]
   );
 
+  const practiceVerdict = useMemo(
+    () =>
+      evaluatePracticeDrillVerdict({
+        selectedAnswer: selectedPracticeAnswer,
+        correctAnswer: activeExplanationDisplay.correctOption,
+        isChecked: showExplanation
+      }),
+    [selectedPracticeAnswer, activeExplanationDisplay.correctOption, showExplanation]
+  );
+
   const handleStartDrill = (q: Question) => {
     setActivePracticeQuestion(q);
+    setSelectedPracticeAnswer(null);
+    setShowExplanation(false);
+  };
+
+  const handleRetryDrill = () => {
     setSelectedPracticeAnswer(null);
     setShowExplanation(false);
   };
@@ -811,81 +827,138 @@ export const StudentPractice: React.FC = () => {
               {(['A', 'B', 'C', 'D'] as const).map((optKey) => {
                 const optText = visibleActivePracticeQuestion.options[optKey];
                 const isSelected = selectedPracticeAnswer === optKey;
-                const isCorrect = optKey === visibleActivePracticeQuestion.correctAnswer;
-                const showValidation = showExplanation;
+                const showValidation = practiceVerdict.isChecked;
+                const hasKey = practiceVerdict.status === 'correct' || practiceVerdict.status === 'incorrect';
+                const isCorrect = hasKey && optKey === practiceVerdict.correctOption;
 
-                let optClass = 'border-white/10 bg-white/5 hover:border-white/20 text-slate-200';
+                let optClass = 'border-white/10 bg-white/5 hover:border-white/20 text-slate-200 cursor-pointer';
                 if (showValidation) {
                   if (isCorrect) {
-                    optClass = 'border-emerald-500 bg-emerald-500/10 text-emerald-200 font-bold';
+                    optClass = 'border-emerald-500 bg-emerald-500/10 text-emerald-200 font-bold cursor-default';
+                  } else if (hasKey && isSelected) {
+                    optClass = 'border-rose-500 bg-rose-500/10 text-rose-200 cursor-default';
                   } else if (isSelected) {
-                    optClass = 'border-rose-500 bg-rose-500/10 text-rose-200';
+                    optClass = 'border-amber-500/60 bg-amber-500/10 text-amber-100 cursor-default';
+                  } else {
+                    optClass = 'border-white/10 bg-white/5 text-slate-400 opacity-75 cursor-default';
                   }
                 } else if (isSelected) {
-                  optClass = 'border-[#FF8C32] bg-[#FF8C32]/10 text-white font-semibold';
+                  optClass = 'border-[#FF8C32] bg-[#FF8C32]/10 text-white font-semibold cursor-pointer';
                 }
 
                 return (
                   <button
                     key={optKey}
                     type="button"
+                    aria-pressed={isSelected}
+                    disabled={showValidation}
                     onClick={() => {
-                      if (!showExplanation) {
+                      if (!showValidation) {
                         setSelectedPracticeAnswer(optKey);
                       }
                     }}
-                    className={`w-full p-3.5 rounded-xl border text-left text-xs sm:text-sm flex items-center justify-between transition cursor-pointer ${optClass}`}
+                    className={`w-full p-3.5 rounded-xl border text-left text-xs sm:text-sm flex items-center justify-between gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${optClass}`}
                   >
-                    <div className="flex items-center gap-3">
-                      <span className="w-6 h-6 rounded-full border border-white/20 font-mono text-xs font-bold flex items-center justify-center">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-6 h-6 shrink-0 rounded-full border border-white/20 font-mono text-xs font-bold flex items-center justify-center">
                         {optKey}
                       </span>
-                      <span>{optText}</span>
+                      <span className="break-words">{optText}</span>
                     </div>
-                    {showValidation && isCorrect && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
-                    {showValidation && isSelected && !isCorrect && <XCircle className="w-4 h-4 text-rose-400" />}
+                    {showValidation && isCorrect && (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" aria-hidden="true" />
+                    )}
+                    {showValidation && hasKey && isSelected && !isCorrect && (
+                      <XCircle className="w-4 h-4 shrink-0 text-rose-400" aria-hidden="true" />
+                    )}
                   </button>
                 );
               })}
             </div>
 
             {/* Action Bar */}
-            <div className="pt-2 flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => setShowExplanation(true)}
-                disabled={!selectedPracticeAnswer}
-                className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition cursor-pointer"
-              >
-                Check Answer & Explanation
-              </button>
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+              {practiceVerdict.isChecked ? (
+                <button
+                  type="button"
+                  onClick={handleRetryDrill}
+                  className="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-bold text-xs inline-flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>दोबारा प्रयास / Try again</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedPracticeAnswer) {
+                      setShowExplanation(true);
+                    }
+                  }}
+                  disabled={!selectedPracticeAnswer}
+                  className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold text-xs transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                >
+                  Check Answer & Explanation
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={() => toggleBookmark(visibleActivePracticeQuestion)}
-                className="text-xs text-slate-400 hover:text-[#FF8C32] flex items-center gap-1 font-semibold cursor-pointer"
+                className="text-xs text-slate-400 hover:text-[#FF8C32] flex items-center gap-1 font-semibold cursor-pointer rounded px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
               >
-                <Bookmark className="w-4 h-4" />
+                <Bookmark className="w-4 h-4" aria-hidden="true" />
                 <span>{isBookmarked(visibleActivePracticeQuestion.id) ? 'Saved' : 'Bookmark'}</span>
               </button>
             </div>
 
-            {/* In-depth Explanation Drawer */}
-            {showExplanation && (
-              <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 text-xs space-y-1.5 animate-in fade-in duration-200">
-                <div className="flex items-center gap-1 text-emerald-400 font-bold uppercase tracking-wider text-[11px]">
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>
-                    Answer Explanation
-                    {activeExplanationDisplay.correctOption
-                      ? ` (Correct: Option ${activeExplanationDisplay.correctOption})`
-                      : ''}
-                    :
-                  </span>
+            {/* Accessible Verdict & Explanation Drawer */}
+            {practiceVerdict.isChecked && (
+              <div
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                className={`p-4 rounded-xl bg-slate-950 border text-xs space-y-2 animate-in fade-in duration-200 ${
+                  practiceVerdict.status === 'correct'
+                    ? 'border-emerald-500/40'
+                    : practiceVerdict.status === 'incorrect'
+                      ? 'border-rose-500/40'
+                      : 'border-amber-500/40'
+                }`}
+              >
+                <div
+                  className={`flex flex-wrap items-center gap-1.5 font-bold text-xs ${
+                    practiceVerdict.status === 'correct'
+                      ? 'text-emerald-400'
+                      : practiceVerdict.status === 'incorrect'
+                        ? 'text-rose-400'
+                        : 'text-amber-300'
+                  }`}
+                >
+                  {practiceVerdict.status === 'correct' && (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
+                  {practiceVerdict.status === 'incorrect' && (
+                    <XCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
+                  {practiceVerdict.status === 'unavailable' && (
+                    <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{practiceVerdict.fullLabel}</span>
                 </div>
-                <p className="text-slate-300 leading-relaxed">
-                  {activeExplanationDisplay.explanationText}
-                </p>
+                {practiceVerdict.detailText && (
+                  <p className="text-[11px] font-mono text-slate-300">
+                    {practiceVerdict.detailText}
+                  </p>
+                )}
+                <div className="pt-1 border-t border-white/10 space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    व्याख्या / Explanation
+                  </div>
+                  <p className="text-slate-200 leading-relaxed">
+                    {activeExplanationDisplay.explanationText}
+                  </p>
+                </div>
               </div>
             )}
           </div>
