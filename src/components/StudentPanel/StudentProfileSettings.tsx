@@ -116,6 +116,145 @@ export function isPreferenceOperationStale(params: {
   return false;
 }
 
+export interface CoordinateSaveInput {
+  targetUid: string;
+  trimmedName: string;
+  examTarget: string;
+  notifications: boolean;
+  email: string;
+  canManagePassword: boolean;
+  newPassword?: string;
+  currentPassword?: string;
+  authEmail?: string | null;
+  authDisplayName?: string | null;
+  isOnline?: () => boolean;
+  reauthenticate: () => Promise<void>;
+  getUserDoc: () => Promise<Record<string, unknown> | null>;
+  setupsUserDoc: (payload: Record<string, unknown>) => Promise<void>;
+  updateAuthProfile: (displayName: string) => Promise<void>;
+  updateAuthPassword: (newPass: string) => Promise<void>;
+  checkStale: () => boolean;
+  nowIso?: string;
+}
+
+export interface CoordinateSaveResult {
+  success: boolean;
+  partialAuthSyncError?: boolean;
+  errorMessage?: string;
+}
+
+export async function coordinateStudentProfileSave(
+  input: CoordinateSaveInput
+): Promise<CoordinateSaveResult> {
+  const isOnlineFn = input.isOnline || (() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  if (!isOnlineFn()) {
+    return {
+      success: false,
+      errorMessage: 'इंटरनेट कनेक्शन उपलब्ध नहीं है। कृपया ऑनलाइन होने पर पुनः प्रयास करें। (Offline: Internet connection required to save profile.)'
+    };
+  }
+  if (input.checkStale()) {
+    return { success: false, errorMessage: 'Session is stale.' };
+  }
+
+  const nowIso = input.nowIso || new Date().toISOString();
+
+  // If password change is requested, require authEmail and currentPassword
+  if (input.canManagePassword && input.newPassword) {
+    const resolvedEmail = (input.authEmail || input.email || '').trim();
+    if (!resolvedEmail) {
+      return {
+        success: false,
+        errorMessage: 'खाते में ईमेल उपलब्ध नहीं है। पासवर्ड बदलने के लिए ईमेल आवश्यक है। (Account email is required to update password.)'
+      };
+    }
+    if (!input.currentPassword) {
+      return {
+        success: false,
+        errorMessage: 'पासवर्ड बदलने के लिए कृपया वर्तमान पासवर्ड (Current Password) दर्ज करें। (Current password is required to change password.)'
+      };
+    }
+    await input.reauthenticate();
+    if (input.checkStale()) {
+      return { success: false, errorMessage: 'Session changed during reauthentication.' };
+    }
+    if (!isOnlineFn()) {
+      return {
+        success: false,
+        errorMessage: 'इंटरनेट कनेक्शन उपलब्ध नहीं है। कृपया ऑनलाइन होने पर पुनः प्रयास करें। (Offline: Internet connection required to save profile.)'
+      };
+    }
+  }
+
+  // 2. Fetch existing user document and verify non-suspended status
+  const existingData = (await input.getUserDoc()) || {};
+  if (existingData.accountStatus === 'Suspended') {
+    return {
+      success: false,
+      errorMessage: 'खाता निलंबित है; परिवर्तन अस्वीकृत। (Account is suspended; updates denied.)'
+    };
+  }
+  if (input.checkStale()) {
+    return { success: false, errorMessage: 'Session changed while reading user profile.' };
+  }
+
+  if (!isOnlineFn()) {
+    return {
+      success: false,
+      errorMessage: 'इंटरनेट कनेक्शन उपलब्ध नहीं है। कृपया ऑनलाइन होने पर पुनः प्रयास करें। (Offline: Internet connection required to save profile.)'
+    };
+  }
+
+  // 3. Commit preferences to Firestore FIRST
+  const payload = buildStudentPreferencesPayload({
+    uid: input.targetUid,
+    existingData,
+    authEmail: input.authEmail,
+    fallbackEmail: input.email,
+    name: input.trimmedName,
+    examTarget: input.examTarget,
+    notificationsEnabled: input.notifications,
+    nowIso
+  });
+
+  try {
+    await input.setupsUserDoc(payload);
+  } catch (err: any) {
+    return {
+      success: false,
+      errorMessage: err?.message || 'प्रोफ़ाइल अपडेट करने में त्रुटि हुई। (Error updating profile.)'
+    };
+  }
+  if (input.checkStale()) {
+    return { success: false, errorMessage: 'Session changed while committing preferences.' };
+  }
+
+  // 4. Sync Auth displayName and password afterward
+  let authSyncFailed = false;
+  try {
+    if (input.trimmedName !== (input.authDisplayName || '')) {
+      await input.updateAuthProfile(input.trimmedName);
+      if (input.checkStale()) {
+        return { success: false, errorMessage: 'Session changed during Auth profile sync.' };
+      }
+    }
+
+    if (input.canManagePassword && input.newPassword) {
+      await input.updateAuthPassword(input.newPassword);
+      if (input.checkStale()) {
+        return { success: false, errorMessage: 'Session changed during Auth password update.' };
+      }
+    }
+  } catch (err) {
+    authSyncFailed = true;
+  }
+
+  return {
+    success: true,
+    partialAuthSyncError: authSyncFailed
+  };
+}
+
 export const StudentProfileSettings: React.FC = () => {
   const { studentProfile, setStudentProfile, firebaseUser, showActionBanner } = useQuiz();
 
@@ -136,6 +275,7 @@ export const StudentProfileSettings: React.FC = () => {
   const sessionEpochRef = useRef(0);
   const hasEditedNameRef = useRef(false);
   const saveSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isSavingRef = useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -244,6 +384,8 @@ export const StudentProfileSettings: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingRef.current) return;
+
     setSaveError(null);
     setSaveSuccess(false);
 
@@ -264,12 +406,13 @@ export const StudentProfileSettings: React.FC = () => {
       return;
     }
 
-    const user = auth.currentUser || firebaseUser;
-    if (!user || !activeUid || user.uid !== activeUid) {
+    const currentUser = auth.currentUser;
+    if (!currentUser || !activeUid || currentUser.uid !== activeUid) {
       setSaveError('प्रोफ़ाइल सहेजने के लिए लॉगिन आवश्यक है। (Please sign in first.)');
       return;
     }
 
+    const user = currentUser;
     const targetUid = user.uid;
     const startEpoch = sessionEpochRef.current;
     const startedWithAuthUser = Boolean(auth.currentUser);
@@ -284,66 +427,49 @@ export const StudentProfileSettings: React.FC = () => {
         currentAuthUid: auth.currentUser?.uid || null
       });
 
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       const nowIso = new Date().toISOString();
 
-      if (trimmedName !== (user.displayName || '')) {
-        await updateProfile(user, { displayName: trimmedName });
-        if (checkStale()) return;
-      }
-
-      if (canManagePassword && newPassword) {
-        if (user.email) {
-          if (!currentPassword) {
-            throw new Error(
-              'पासवर्ड बदलने के लिए कृपया वर्तमान पासवर्ड (Current Password) दर्ज करें।'
-            );
-          }
+      const result = await coordinateStudentProfileSave({
+        targetUid,
+        trimmedName,
+        examTarget,
+        notifications,
+        email,
+        canManagePassword,
+        newPassword: newPassword || undefined,
+        currentPassword: currentPassword || undefined,
+        authEmail: user.email,
+        authDisplayName: user.displayName,
+        reauthenticate: async () => {
+          if (!user.email) return;
           const credential = EmailAuthProvider.credential(user.email, currentPassword);
           await reauthenticateWithCredential(user, credential);
-          if (checkStale()) return;
-        }
-        await updatePassword(user, newPassword);
-        if (checkStale()) return;
-        setCurrentPassword('');
-        setNewPassword('');
-      }
-
-      const existingSnap = await getDoc(doc(db, 'users', targetUid));
-      if (checkStale()) return;
-
-      const existingData = existingSnap.exists()
-        ? (existingSnap.data() as Record<string, unknown>)
-        : {};
-      const payload = buildStudentPreferencesPayload({
-        uid: targetUid,
-        existingData,
-        authEmail: user.email,
-        fallbackEmail: email,
-        name: trimmedName,
-        examTarget,
-        notificationsEnabled: notifications,
+        },
+        getUserDoc: async () => {
+          const snap = await getDoc(doc(db, 'users', targetUid));
+          return snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+        },
+        setupsUserDoc: async payload => {
+          await setDoc(doc(db, 'users', targetUid), payload, { merge: true });
+        },
+        updateAuthProfile: async displayName => {
+          await updateProfile(user, { displayName });
+        },
+        updateAuthPassword: async newPass => {
+          await updatePassword(user, newPass);
+        },
+        checkStale,
         nowIso
       });
 
-      await setDoc(doc(db, 'users', targetUid), payload, { merge: true });
       if (checkStale()) return;
 
-      // Keep public leaderboard entry name in sync if entry already exists and name changed
-      try {
-        const lbRef = doc(db, 'leaderboardEntries', targetUid);
-        const lbSnap = await getDoc(lbRef);
-        if (checkStale()) return;
-        if (lbSnap.exists() && lbSnap.data()?.name !== trimmedName) {
-          await updateDoc(lbRef, {
-            name: trimmedName,
-            updatedAt: nowIso
-          });
-          if (checkStale()) return;
-        }
-      } catch (lbErr) {
-        console.warn('Leaderboard name sync skipped:', lbErr);
+      if (!result.success) {
+        setSaveError(result.errorMessage || 'प्रोफ़ाइल अपडेट करने में त्रुटि हुई।');
+        return;
       }
 
       hasEditedNameRef.current = false;
@@ -356,23 +482,34 @@ export const StudentProfileSettings: React.FC = () => {
           : prev
       );
 
-      setSaveSuccess(true);
-      showActionBanner('success', 'प्रोफ़ाइल और परीक्षा प्राथमिकताएँ सफलतापूर्वक सहेजी गईं।');
-      if (saveSuccessTimerRef.current) {
-        clearTimeout(saveSuccessTimerRef.current);
-      }
-      saveSuccessTimerRef.current = setTimeout(() => {
-        if (!checkStale()) {
-          setSaveSuccess(false);
+      if (result.partialAuthSyncError) {
+        setSaveError(
+          'प्राथमिकताएँ Firestore में सहेज ली गईं, लेकिन Auth विवरण सिंक करने में त्रुटि हुई। कृपया पुनः प्रयास करें। (Preferences saved to Firestore, but Auth profile sync failed. Please retry password/display update.)'
+        );
+        showActionBanner('warning', 'प्राथमिकताएँ सहेजी गईं, Auth सिंक विफल।');
+      } else {
+        if (canManagePassword && newPassword) {
+          setCurrentPassword('');
+          setNewPassword('');
         }
-      }, 3500);
+        setSaveSuccess(true);
+        showActionBanner('success', 'प्रोफ़ाइल और परीक्षा प्राथमिकताएँ सफलतापूर्वक सहेजी गईं।');
+        if (saveSuccessTimerRef.current) {
+          clearTimeout(saveSuccessTimerRef.current);
+        }
+        saveSuccessTimerRef.current = setTimeout(() => {
+          if (!checkStale()) {
+            setSaveSuccess(false);
+          }
+        }, 3500);
+      }
     } catch (err: any) {
       if (checkStale()) return;
       const code = err?.code || '';
       if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
         setSaveError('वर्तमान पासवर्ड गलत है। (Incorrect current password.)');
       } else if (code === 'auth/requires-recent-login') {
-        setSaveError('सुरक्षा कारणों से पासवर्ड बदलने के लिए कृपया दोबारा लॉगिन करें।');
+        setSaveError('सुरक्षा कारणों से पासवर्ड बदलने के लिए कृपया दोबारा लॉगिन करें। (Recent login required to update password.)');
       } else if (code === 'permission-denied') {
         setSaveError(
           'अनुमति अस्वीकृत: खाता निलंबित या अपर्याप्त अनुमतियाँ। (Permission denied while updating profile.)'
@@ -381,6 +518,7 @@ export const StudentProfileSettings: React.FC = () => {
         setSaveError(err?.message || 'प्रोफ़ाइल अपडेट करने में त्रुटि हुई।');
       }
     } finally {
+      isSavingRef.current = false;
       if (!checkStale()) {
         setIsSaving(false);
       }
