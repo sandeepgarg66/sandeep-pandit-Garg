@@ -12,6 +12,7 @@ import {
   SPARK_SUBJECT_TOKEN_TYPE,
   SPARK_TOKEN_URL,
   SPARK_UNIVERSE_DOMAIN,
+  SPARK_VERCEL_PROJECT_ID,
   SPARK_WIF_POOL_ID,
   SPARK_WIF_PROVIDER_ID,
   createSparkExamStoreController,
@@ -39,6 +40,7 @@ function makeSparkEnv(overrides: Record<string, string | undefined> = {}): Recor
     VERCEL: '1',
     VERCEL_ENV: 'preview',
     VERCEL_GIT_COMMIT_REF: SPARK_BRANCH_REF,
+    VERCEL_PROJECT_ID: SPARK_VERCEL_PROJECT_ID,
     SPARK_GCP_PROJECT_NUMBER: VALID_PROJECT_NUMBER,
     ...overrides
   };
@@ -142,6 +144,8 @@ test('resolveSparkPreviewMode fails closed on incomplete gates, mismatches, emul
     { name: 'production VERCEL_ENV', env: makeSparkEnv({ VERCEL_ENV: 'production' }) },
     { name: 'development VERCEL_ENV', env: makeSparkEnv({ VERCEL_ENV: 'development' }) },
     { name: 'wrong branch ref', env: makeSparkEnv({ VERCEL_GIT_COMMIT_REF: 'main' }) },
+    { name: 'missing VERCEL_PROJECT_ID', env: makeSparkEnv({ VERCEL_PROJECT_ID: undefined }) },
+    { name: 'mismatched VERCEL_PROJECT_ID', env: makeSparkEnv({ VERCEL_PROJECT_ID: 'prj_wrong_project' }) },
     { name: 'missing SPARK_GCP_PROJECT_NUMBER', env: makeSparkEnv({ SPARK_GCP_PROJECT_NUMBER: undefined }) },
     { name: 'non-numeric SPARK_GCP_PROJECT_NUMBER', env: makeSparkEnv({ SPARK_GCP_PROJECT_NUMBER: 'sanskar-x-narutoquiz' }) },
     { name: 'leading zero SPARK_GCP_PROJECT_NUMBER', env: makeSparkEnv({ SPARK_GCP_PROJECT_NUMBER: '0123456789' }) },

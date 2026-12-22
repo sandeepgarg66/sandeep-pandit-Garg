@@ -7,7 +7,17 @@ export const EXPECTED_PROJECT_ID = 'sanskar-x-narutoquiz';
 export const EXPECTED_AUTH_DOMAIN = 'sanskar-x-narutoquiz.firebaseapp.com';
 export const EXPECTED_DATABASE_ID = '(default)';
 export const EXPECTED_BRANCH_REF = 'codex/spark-exam-preview';
+export const EXPECTED_VERCEL_PROJECT_ID = 'prj_AH8u34GyKCYNPuaZk06cGWzosGx7';
 export const CONFIG_FILE_NAME = 'firebase-applet-config.json';
+
+const VERCEL_EPHEMERAL_ROOT_PATTERN = /^\/vercel\/path[0-9]+$/;
+const NUMERIC_PROJECT_NUMBER_PATTERN = /^[1-9][0-9]{5,19}$/;
+
+const SPARK_SIGNAL_ENV_VARS = Object.freeze([
+  'QUIZ_SPARK_PREVIEW',
+  'SPARK_WEB_CONFIG_JSON',
+  'SPARK_GCP_PROJECT_NUMBER'
+]);
 
 const KNOWN_BASELINE_PROJECT_ID = 'strange-world-2lkcn';
 const KNOWN_BASELINE_AUTH_DOMAIN = 'strange-world-2lkcn.firebaseapp.com';
@@ -70,6 +80,26 @@ const DATABASE_OVERRIDE_ENV_VARS = Object.freeze([
   'FIREBASE_DATABASE_ID',
   'VITE_FIRESTORE_DATABASE_ID',
   'VITE_FIREBASE_DATABASE_ID'
+]);
+
+const CREDENTIAL_OVERRIDE_ENV_VARS = Object.freeze([
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'FIREBASE_SERVICE_ACCOUNT_JSON',
+  'FIREBASE_PRIVATE_KEY',
+  'FIREBASE_CLIENT_EMAIL',
+  'GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES',
+  'GOOGLE_IMPERSONATE_SERVICE_ACCOUNT',
+  'FIREBASE_CONFIG'
+]);
+
+const ENDPOINT_OVERRIDE_ENV_VARS = Object.freeze([
+  'FIRESTORE_API_ENDPOINT',
+  'GOOGLE_API_ENDPOINT',
+  'CLOUDSDK_API_ENDPOINT_OVERRIDES_FIRESTORE',
+  'CLOUDSDK_AUTH_TOKEN_FILE_PATH',
+  'STS_ENDPOINT',
+  'GOOGLE_STS_URL',
+  'IAM_CREDENTIALS_ENDPOINT'
 ]);
 
 const ALLOWED_STORAGE_BUCKETS = new Set([
@@ -235,9 +265,24 @@ function hasNonEmptyEnvValue(env, key) {
 }
 
 /**
+ * Returns true when any Spark preview build signal env var is present and non-empty.
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function hasSparkPreviewSignal(env = process.env) {
+  if (!env || typeof env !== 'object') {
+    return false;
+  }
+  return SPARK_SIGNAL_ENV_VARS.some(key => {
+    const value = env[key];
+    return typeof value === 'string' && value.length > 0;
+  });
+}
+
+/**
  * Verifies that execution is explicitly opted in to the isolated
  * Vercel preview build for the Spark preview branch and free of
- * conflicting emulator, project, or database environment settings.
+ * conflicting emulator, credential, endpoint, project, or database settings.
+ * @param {Record<string, string | undefined>} [env]
  */
 export function assertSparkPreviewEnvironment(env = process.env) {
   if (!env || typeof env !== 'object') {
@@ -253,14 +298,42 @@ export function assertSparkPreviewEnvironment(env = process.env) {
   if (env.VERCEL_GIT_COMMIT_REF !== EXPECTED_BRANCH_REF) {
     throw new Error('Spark preview preparation requires the dedicated Spark preview branch.');
   }
+  if (env.VERCEL_PROJECT_ID !== EXPECTED_VERCEL_PROJECT_ID) {
+    throw new Error('Spark preview preparation requires the designated Vercel project ID.');
+  }
   if (env.QUIZ_SPARK_PREVIEW !== '1') {
     throw new Error('Spark preview preparation requires QUIZ_SPARK_PREVIEW=1.');
+  }
+
+  const projectNumber =
+    typeof env.SPARK_GCP_PROJECT_NUMBER === 'string' ? env.SPARK_GCP_PROJECT_NUMBER : '';
+  if (!NUMERIC_PROJECT_NUMBER_PATTERN.test(projectNumber)) {
+    throw new Error('Spark preview preparation requires a numeric SPARK_GCP_PROJECT_NUMBER.');
   }
 
   for (const key of EMULATOR_ENV_VARS) {
     if (hasNonEmptyEnvValue(env, key)) {
       throw new Error('Spark preview preparation refuses emulator environment settings.');
     }
+  }
+
+  for (const key of CREDENTIAL_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key)) {
+      throw new Error('Spark preview preparation refuses credential override environment settings.');
+    }
+  }
+
+  for (const key of ENDPOINT_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key)) {
+      throw new Error('Spark preview preparation refuses endpoint override environment settings.');
+    }
+  }
+
+  if (
+    hasNonEmptyEnvValue(env, 'GOOGLE_CLOUD_UNIVERSE_DOMAIN') &&
+    env.GOOGLE_CLOUD_UNIVERSE_DOMAIN !== 'googleapis.com'
+  ) {
+    throw new Error('Spark preview preparation refuses universe domain overrides.');
   }
 
   for (const key of PROJECT_OVERRIDE_ENV_VARS) {
@@ -283,12 +356,11 @@ export function assertSparkPreviewEnvironment(env = process.env) {
 /**
  * Validates SPARK_WEB_CONFIG_JSON and returns a sanitized Firebase applet
  * configuration targeting sanskar-x-narutoquiz and the (default) database.
- */
-/**
  * @param {unknown} rawConfigJson
+ * @param {{ expectedProjectNumber?: string }} [options]
  * @returns {{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }}
  */
-export function parseAndSanitizeSparkWebConfig(rawConfigJson) {
+export function parseAndSanitizeSparkWebConfig(rawConfigJson, options = {}) {
   const parsed = parseStrictFlatJsonObject(rawConfigJson, 'SPARK_WEB_CONFIG_JSON');
   const keys = getOwnStringKeys(parsed);
 
@@ -332,6 +404,14 @@ export function parseAndSanitizeSparkWebConfig(rawConfigJson) {
     throw new Error('SPARK_WEB_CONFIG_JSON appId does not match messagingSenderId.');
   }
 
+  if (
+    typeof options.expectedProjectNumber === 'string' &&
+    options.expectedProjectNumber.length > 0 &&
+    parsed.messagingSenderId !== options.expectedProjectNumber
+  ) {
+    throw new Error('SPARK_GCP_PROJECT_NUMBER must match SPARK_WEB_CONFIG_JSON messagingSenderId.');
+  }
+
   /** @type {{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }} */
   const sanitized = {
     projectId: EXPECTED_PROJECT_ID,
@@ -352,33 +432,83 @@ export function parseAndSanitizeSparkWebConfig(rawConfigJson) {
   return sanitized;
 }
 
-/** @param {string} dirPath */
-function assertNotInsideGitWorktree(dirPath) {
-  let current = dirPath;
+/**
+ * Validates that targetDir is not inside a git worktree, allowing ONLY an
+ * actual Vercel ephemeral Linux build root (/vercel/path<N>) with matching
+ * realpath, all Spark preview gates validated, a plain non-symlinked .git
+ * directory at root (never a linked worktree file), and no .git in any ancestor.
+ * @param {{
+ *   resolvedTarget: string;
+ *   realTargetDir: string;
+ *   env: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
+ *   lstatSync?: (filePath: string) => { isSymbolicLink: () => boolean; isDirectory: () => boolean };
+ * }} params
+ */
+export function assertNotInsideGitWorktree({
+  resolvedTarget,
+  realTargetDir,
+  env,
+  platform = process.platform,
+  lstatSync = fs.lstatSync
+}) {
+  const hasValidatedPreviewGates = (() => {
+    try {
+      assertSparkPreviewEnvironment(env);
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  const isVercelEphemeralBuildRoot =
+    platform === 'linux' &&
+    hasValidatedPreviewGates &&
+    VERCEL_EPHEMERAL_ROOT_PATTERN.test(resolvedTarget) &&
+    realTargetDir === resolvedTarget;
+
+  const pathOps = platform === 'win32' ? path.win32 : path.posix;
+  let current = realTargetDir;
+  let isRoot = true;
+
   while (true) {
-    const gitEntryPath = path.join(current, '.git');
+    const gitEntryPath = pathOps.join(current, '.git');
     let gitStat = null;
     try {
-      gitStat = fs.lstatSync(gitEntryPath);
+      gitStat = lstatSync(gitEntryPath);
     } catch (err) {
       const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         throw new Error('Unable to verify target directory is outside a git worktree.');
       }
     }
+
     if (gitStat !== null) {
-      throw new Error('Refusing to run Spark preview preparation inside a git worktree.');
+      const allowedPlainRootGitDir =
+        isRoot &&
+        isVercelEphemeralBuildRoot &&
+        !gitStat.isSymbolicLink() &&
+        gitStat.isDirectory();
+
+      if (!allowedPlainRootGitDir) {
+        throw new Error('Refusing to run Spark preview preparation inside a git worktree.');
+      }
     }
-    const parent = path.dirname(current);
+
+    const parent = pathOps.dirname(current);
     if (parent === current) {
       break;
     }
     current = parent;
+    isRoot = false;
   }
 }
 
-/** @param {unknown} targetDir */
-function resolveSafeTargetDirectory(targetDir) {
+/**
+ * @param {unknown} targetDir
+ * @param {Record<string, string | undefined>} env
+ */
+function resolveSafeTargetDirectory(targetDir, env) {
   if (typeof targetDir !== 'string' || targetDir.trim().length === 0) {
     throw new Error('Target directory is required.');
   }
@@ -399,7 +529,7 @@ function resolveSafeTargetDirectory(targetDir) {
   }
 
   const realTargetDir = fs.realpathSync(resolvedTarget);
-  assertNotInsideGitWorktree(realTargetDir);
+  assertNotInsideGitWorktree({ resolvedTarget, realTargetDir, env });
   return realTargetDir;
 }
 
@@ -527,14 +657,16 @@ function writeSanitizedConfigAtomically(realTargetDir, configPath, sanitized) {
 
 /**
  * Prepares an isolated Spark preview firebase-applet-config.json inside an
- * ephemeral non-git checkout directory after strict environment and config
- * validation. Leaves any pre-existing file untouched on failure.
+ * ephemeral checkout directory after strict environment and config validation.
+ * Leaves any pre-existing file untouched on failure.
  * @param {{ targetDir?: string; env?: Record<string, string | undefined> }} [options]
  */
 export function prepareSparkPreview({ targetDir, env = process.env } = {}) {
   assertSparkPreviewEnvironment(env);
-  const sanitized = parseAndSanitizeSparkWebConfig(env.SPARK_WEB_CONFIG_JSON);
-  const realTargetDir = resolveSafeTargetDirectory(targetDir);
+  const sanitized = parseAndSanitizeSparkWebConfig(env.SPARK_WEB_CONFIG_JSON, {
+    expectedProjectNumber: env.SPARK_GCP_PROJECT_NUMBER
+  });
+  const realTargetDir = resolveSafeTargetDirectory(targetDir, env);
 
   const configPath = path.resolve(realTargetDir, CONFIG_FILE_NAME);
   if (!configPath.startsWith(realTargetDir + path.sep)) {
@@ -551,20 +683,44 @@ export function prepareSparkPreview({ targetDir, env = process.env } = {}) {
   };
 }
 
+/**
+ * Build-only opt-in entry point: returns { mode: 'noop' } without touching disk
+ * when no Spark signal env var is present, and otherwise enforces the full
+ * Spark preview preparation contract.
+ * @param {{ targetDir?: string; env?: Record<string, string | undefined> }} [options]
+ */
+export function prepareSparkPreviewIfRequested({ targetDir, env = process.env } = {}) {
+  if (!hasSparkPreviewSignal(env)) {
+    return { mode: /** @type {const} */ ('noop') };
+  }
+  const prepared = prepareSparkPreview({ targetDir, env });
+  return { mode: /** @type {const} */ ('prepared'), ...prepared };
+}
+
 const isDirectExecution =
   typeof process.argv[1] === 'string' &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectExecution) {
   try {
-    if (process.argv.length > 2) {
-      throw new Error('prepareSparkPreview accepts no command-line arguments.');
-    }
+    const args = process.argv.slice(2);
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const result = prepareSparkPreview({ targetDir: repoRoot, env: process.env });
-    process.stdout.write(
-      `Prepared isolated Spark preview config for project ${result.projectId} using database ${result.firestoreDatabaseId}.\n`
-    );
+
+    if (args.length === 1 && args[0] === '--build') {
+      const outcome = prepareSparkPreviewIfRequested({ targetDir: repoRoot, env: process.env });
+      if (outcome.mode === 'prepared') {
+        process.stdout.write(
+          `Prepared isolated Spark preview config for project ${outcome.projectId} using database ${outcome.firestoreDatabaseId}.\n`
+        );
+      }
+    } else if (args.length === 0) {
+      const result = prepareSparkPreview({ targetDir: repoRoot, env: process.env });
+      process.stdout.write(
+        `Prepared isolated Spark preview config for project ${result.projectId} using database ${result.firestoreDatabaseId}.\n`
+      );
+    } else {
+      throw new Error('prepareSparkPreview accepts only no arguments or --build.');
+    }
   } catch (err) {
     const safeMessage =
       err instanceof Error && err.message

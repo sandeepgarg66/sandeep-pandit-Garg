@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "tsc && vite build && node scripts/buildServer.mjs",
+    "build": "node scripts/prepareSparkPreview.mjs --build && tsc && vite build && node scripts/buildServer.mjs",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
     "preview": "vite preview --port 3000"

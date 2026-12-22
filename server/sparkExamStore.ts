@@ -10,6 +10,7 @@ import type { ExamStoreAdapter } from './examEngineService.ts';
 export const SPARK_PROJECT_ID = 'sanskar-x-narutoquiz';
 export const SPARK_DATABASE_ID = '(default)';
 export const SPARK_BRANCH_REF = 'codex/spark-exam-preview';
+export const SPARK_VERCEL_PROJECT_ID = 'prj_AH8u34GyKCYNPuaZk06cGWzosGx7';
 export const SPARK_WIF_POOL_ID = 'quiz-vercel';
 export const SPARK_WIF_PROVIDER_ID = 'vercel';
 export const SPARK_SERVICE_ACCOUNT_EMAIL =
@@ -174,6 +175,9 @@ export function resolveSparkPreviewMode(options?: {
   }
   if (env.VERCEL_GIT_COMMIT_REF !== SPARK_BRANCH_REF) {
     return { mode: 'blocked', reason: 'branch_mismatch' };
+  }
+  if (env.VERCEL_PROJECT_ID !== SPARK_VERCEL_PROJECT_ID) {
+    return { mode: 'blocked', reason: 'vercel_project_mismatch' };
   }
   if (config.projectId !== SPARK_PROJECT_ID) {
     return { mode: 'blocked', reason: 'project_mismatch' };

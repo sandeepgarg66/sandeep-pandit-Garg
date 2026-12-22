@@ -11,7 +11,10 @@ import {
   EXPECTED_BRANCH_REF,
   EXPECTED_DATABASE_ID,
   EXPECTED_PROJECT_ID,
-  prepareSparkPreview
+  EXPECTED_VERCEL_PROJECT_ID,
+  assertNotInsideGitWorktree,
+  prepareSparkPreview,
+  prepareSparkPreviewIfRequested
 } from './prepareSparkPreview.mjs';
 
 const SCRIPT_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'prepareSparkPreview.mjs');
@@ -41,7 +44,9 @@ function makeValidEnv(
     VERCEL: '1',
     VERCEL_ENV: 'preview',
     VERCEL_GIT_COMMIT_REF: EXPECTED_BRANCH_REF,
+    VERCEL_PROJECT_ID: EXPECTED_VERCEL_PROJECT_ID,
     QUIZ_SPARK_PREVIEW: '1',
+    SPARK_GCP_PROJECT_NUMBER: SYNTHETIC_SENDER_ID,
     SPARK_WEB_CONFIG_JSON: typeof config === 'string' ? config : JSON.stringify(config),
     ...envOverrides
   };
@@ -153,13 +158,29 @@ test('rejects missing or non-preview environment gates and leaves original untou
     { VERCEL_GIT_COMMIT_REF: undefined },
     { VERCEL_GIT_COMMIT_REF: 'main' },
     { VERCEL_GIT_COMMIT_REF: 'codex/spark-exam-preview-2' },
+    { VERCEL_PROJECT_ID: undefined },
+    { VERCEL_PROJECT_ID: 'prj_wrong_project_id' },
+    { VERCEL_PROJECT_ID: ` ${EXPECTED_VERCEL_PROJECT_ID}` },
     { QUIZ_SPARK_PREVIEW: undefined },
     { QUIZ_SPARK_PREVIEW: '0' },
     { QUIZ_SPARK_PREVIEW: 'true' },
+    { SPARK_GCP_PROJECT_NUMBER: undefined },
+    { SPARK_GCP_PROJECT_NUMBER: '999999999999' },
+    { SPARK_GCP_PROJECT_NUMBER: 'non-numeric' },
+    { SPARK_GCP_PROJECT_NUMBER: `0${SYNTHETIC_SENDER_ID}` },
     { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' },
     { FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099' },
     { FIREBASE_EMULATOR_HUB: '127.0.0.1:4400' },
     { FIREBASE_STORAGE_EMULATOR_HOST: '127.0.0.1:9199' },
+    { GOOGLE_APPLICATION_CREDENTIALS: '/tmp/key.json' },
+    { FIREBASE_SERVICE_ACCOUNT_JSON: '{}' },
+    { FIREBASE_PRIVATE_KEY: SENTINEL_SECRET },
+    { GOOGLE_IMPERSONATE_SERVICE_ACCOUNT: 'other@example.com' },
+    { FIREBASE_CONFIG: '{}' },
+    { FIRESTORE_API_ENDPOINT: 'https://evil.example' },
+    { STS_ENDPOINT: 'https://evil.example' },
+    { IAM_CREDENTIALS_ENDPOINT: 'https://evil.example' },
+    { GOOGLE_CLOUD_UNIVERSE_DOMAIN: 'example.com' },
     { GCLOUD_PROJECT: 'strange-world-2lkcn' },
     { GOOGLE_CLOUD_PROJECT: 'sanskar-x-narutoquiz-c7c13' },
     { FIREBASE_PROJECT_ID: 'wrong-project' },
@@ -170,7 +191,14 @@ test('rejects missing or non-preview environment gates and leaves original untou
   ];
 
   for (const override of cases) {
-    assert.throws(() => prepareSparkPreview({ targetDir: dir, env: makeValidEnv(makeValidWebConfig(), override) }));
+    assert.throws(
+      () => prepareSparkPreview({ targetDir: dir, env: makeValidEnv(makeValidWebConfig(), override) }),
+      err => {
+        const message = err instanceof Error ? err.message : String(err);
+        assert.equal(message.includes(SENTINEL_SECRET), false);
+        return true;
+      }
+    );
     assert.equal(fs.readFileSync(configPath, 'utf8'), baseline);
     assertNoTempFiles(dir);
   }
@@ -401,21 +429,65 @@ test('blocks symlinked target dir, symlinked config, hard-linked config, and dir
   );
 });
 
-test('CLI fails closed without leaking env values when invoked without preview opt-in or with args', () => {
-  const runNoOptIn = spawnSync(process.execPath, [SCRIPT_PATH], {
+test('CLI --build is a strict no-op without Spark signals, fails closed on partial signals, and no-args CLI stays fail-closed', t => {
+  // Normal build with zero Spark signals: programmatic helper and CLI --build succeed without writing
+  const dir = createTempDir(t);
+  const configPath = path.join(dir, CONFIG_FILE_NAME);
+  const baseline = makeBaselineFixtureConfig();
+  fs.writeFileSync(configPath, baseline, 'utf8');
+
+  const noopResult = prepareSparkPreviewIfRequested({
+    targetDir: dir,
+    env: { VERCEL: '1', VERCEL_ENV: 'production', VERCEL_GIT_COMMIT_REF: 'main' }
+  });
+  assert.deepEqual(noopResult, { mode: 'noop' });
+  assert.equal(fs.readFileSync(configPath, 'utf8'), baseline);
+
+  const cliBuildNoop = spawnSync(process.execPath, [SCRIPT_PATH, '--build'], {
     encoding: 'utf8',
     env: {
       PATH: process.env.PATH,
       VERCEL: '1',
       VERCEL_ENV: 'production',
-      VERCEL_GIT_COMMIT_REF: 'main',
-      QUIZ_SPARK_PREVIEW: '0',
-      SPARK_WEB_CONFIG_JSON: SENTINEL_SECRET
+      VERCEL_GIT_COMMIT_REF: 'main'
     }
   });
-  assert.notEqual(runNoOptIn.status, 0);
-  assert.equal((runNoOptIn.stdout + runNoOptIn.stderr).includes(SENTINEL_SECRET), false);
+  assert.equal(cliBuildNoop.status, 0);
+  assert.equal(cliBuildNoop.stdout, '');
 
+  // Any single non-empty Spark signal requires full validated opt-in
+  const partialSignalEnvs: Array<Record<string, string | undefined>> = [
+    { QUIZ_SPARK_PREVIEW: '1' },
+    { QUIZ_SPARK_PREVIEW: '0' },
+    { QUIZ_SPARK_PREVIEW: ' ' },
+    { SPARK_WEB_CONFIG_JSON: SENTINEL_SECRET },
+    { SPARK_GCP_PROJECT_NUMBER: SYNTHETIC_SENDER_ID }
+  ];
+  for (const partialEnv of partialSignalEnvs) {
+    assert.throws(() =>
+      prepareSparkPreviewIfRequested({
+        targetDir: dir,
+        env: { VERCEL: '1', VERCEL_ENV: 'preview', ...partialEnv }
+      })
+    );
+    assert.equal(fs.readFileSync(configPath, 'utf8'), baseline);
+
+    const cliBuildPartial = spawnSync(process.execPath, [SCRIPT_PATH, '--build'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, ...partialEnv }
+    });
+    assert.notEqual(cliBuildPartial.status, 0);
+    assert.equal((cliBuildPartial.stdout + cliBuildPartial.stderr).includes(SENTINEL_SECRET), false);
+  }
+
+  // No-args CLI never acts as a no-op even when zero Spark signals are set
+  const runNoArgsEmpty = spawnSync(process.execPath, [SCRIPT_PATH], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH }
+  });
+  assert.notEqual(runNoArgsEmpty.status, 0);
+
+  // Unknown flags / path arguments are always rejected without leaking secrets
   const runWithArg = spawnSync(process.execPath, [SCRIPT_PATH, '/tmp/should-be-rejected'], {
     encoding: 'utf8',
     env: {
@@ -425,4 +497,141 @@ test('CLI fails closed without leaking env values when invoked without preview o
   });
   assert.notEqual(runWithArg.status, 0);
   assert.equal((runWithArg.stdout + runWithArg.stderr).includes(SENTINEL_SECRET), false);
+});
+
+test('dry-run git worktree guard allows ONLY validated Linux /vercel/pathN root with plain .git dir and no repo ancestors', () => {
+  const validEnv = makeValidEnv();
+  const makeFakeLstat = (entries: Record<string, { dir?: boolean; symlink?: boolean }>) => {
+    return (filePath: string) => {
+      const entry = entries[filePath];
+      if (!entry) {
+        const err = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        throw err;
+      }
+      return {
+        isDirectory: () => Boolean(entry.dir),
+        isSymbolicLink: () => Boolean(entry.symlink)
+      };
+    };
+  };
+
+  // Allowed: exact /vercel/path0 on Linux with matching realpath, valid gates, plain .git dir at root, no ancestors
+  assert.doesNotThrow(() =>
+    assertNotInsideGitWorktree({
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: validEnv,
+      platform: 'linux',
+      lstatSync: makeFakeLstat({ '/vercel/path0/.git': { dir: true } })
+    })
+  );
+
+  // Allowed: numeric suffix /vercel/path12 with no .git at all
+  assert.doesNotThrow(() =>
+    assertNotInsideGitWorktree({
+      resolvedTarget: '/vercel/path12',
+      realTargetDir: '/vercel/path12',
+      env: validEnv,
+      platform: 'linux',
+      lstatSync: makeFakeLstat({ '/vercel/path12/.git': { dir: true } })
+    })
+  );
+
+  // Rejected cases
+  const rejectedCases: Array<{
+    name: string;
+    resolvedTarget: string;
+    realTargetDir: string;
+    env: Record<string, string | undefined>;
+    platform: NodeJS.Platform;
+    entries: Record<string, { dir?: boolean; symlink?: boolean }>;
+  }> = [
+    {
+      name: 'non-linux platform',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: validEnv,
+      platform: 'darwin',
+      entries: { '/vercel/path0/.git': { dir: true } }
+    },
+    {
+      name: 'mismatched realpath',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/tmp/real-path0',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/tmp/real-path0/.git': { dir: true } }
+    },
+    {
+      name: 'subdirectory inside /vercel/path0',
+      resolvedTarget: '/vercel/path0/sub',
+      realTargetDir: '/vercel/path0/sub',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/vercel/path0/sub/.git': { dir: true } }
+    },
+    {
+      name: 'non-numeric /vercel/path name',
+      resolvedTarget: '/vercel/path0-copy',
+      realTargetDir: '/vercel/path0-copy',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/vercel/path0-copy/.git': { dir: true } }
+    },
+    {
+      name: '.git file (linked worktree) at /vercel/path0',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/vercel/path0/.git': { dir: false } }
+    },
+    {
+      name: 'symlinked .git at /vercel/path0',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/vercel/path0/.git': { dir: true, symlink: true } }
+    },
+    {
+      name: 'ancestor /vercel/.git exists',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/vercel/path0/.git': { dir: true }, '/vercel/.git': { dir: true } }
+    },
+    {
+      name: 'ancestor /.git exists',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: validEnv,
+      platform: 'linux',
+      entries: { '/.git': { dir: true } }
+    },
+    {
+      name: 'missing VERCEL_PROJECT_ID gate',
+      resolvedTarget: '/vercel/path0',
+      realTargetDir: '/vercel/path0',
+      env: makeValidEnv(makeValidWebConfig(), { VERCEL_PROJECT_ID: undefined }),
+      platform: 'linux',
+      entries: { '/vercel/path0/.git': { dir: true } }
+    }
+  ];
+
+  for (const tc of rejectedCases) {
+    assert.throws(
+      () =>
+        assertNotInsideGitWorktree({
+          resolvedTarget: tc.resolvedTarget,
+          realTargetDir: tc.realTargetDir,
+          env: tc.env,
+          platform: tc.platform,
+          lstatSync: makeFakeLstat(tc.entries)
+        }),
+      /git worktree/i,
+      `Expected git worktree rejection for: ${tc.name}`
+    );
+  }
 });
