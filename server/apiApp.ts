@@ -26,12 +26,39 @@ import {
   executeSubmitOfficialExam,
   type ExamStoreAdapter
 } from './examEngineService.ts';
+import {
+  createVerifiedSparkExamStore,
+  resolveSparkPreviewMode,
+  verifySparkExamStoreReadiness
+} from './sparkExamStore.ts';
 
 export interface ApiAppDependencies {
   verifyIdToken?: (idToken: string) => Promise<VerifiedCallerToken>;
   createRoleStore?: (callerIdToken: string) => RoleStoreAdapter | Promise<RoleStoreAdapter>;
   createExamStore?: () => ExamStoreAdapter | null | Promise<ExamStoreAdapter | null>;
   isAdminSdkConfigured?: () => boolean | Promise<boolean>;
+}
+
+function defaultCreateExamStore(): Promise<ExamStoreAdapter | null> {
+  const sparkMode = resolveSparkPreviewMode();
+  if (sparkMode.mode === 'active') {
+    return createVerifiedSparkExamStore();
+  }
+  if (sparkMode.mode === 'blocked') {
+    return Promise.resolve(null);
+  }
+  return createVerifiedAdminExamStore();
+}
+
+function defaultIsAdminSdkConfigured(): Promise<boolean> {
+  const sparkMode = resolveSparkPreviewMode();
+  if (sparkMode.mode === 'active') {
+    return verifySparkExamStoreReadiness();
+  }
+  if (sparkMode.mode === 'blocked') {
+    return Promise.resolve(false);
+  }
+  return verifyAdminSdkReadiness();
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -82,8 +109,8 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
   const app = express();
   const verifyIdTokenFn = deps?.verifyIdToken ?? verifyCallerFirebaseIdToken;
   const createRoleStoreFn = deps?.createRoleStore ?? createVerifiedRoleStoreForCaller;
-  const createExamStoreFn = deps?.createExamStore ?? createVerifiedAdminExamStore;
-  const isAdminSdkConfiguredFn = deps?.isAdminSdkConfigured ?? (() => verifyAdminSdkReadiness());
+  const createExamStoreFn = deps?.createExamStore ?? defaultCreateExamStore;
+  const isAdminSdkConfiguredFn = deps?.isAdminSdkConfigured ?? defaultIsAdminSdkConfigured;
 
   app.use('/api/questions/parse-file', express.json({ limit: '12mb' }));
   app.use(express.json({ limit: '1mb' }));
