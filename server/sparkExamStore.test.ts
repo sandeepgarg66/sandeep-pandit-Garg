@@ -59,17 +59,13 @@ function makeFakeExamStore(tag = 'spark-store'): ExamStoreAdapter & { tag: strin
 function makeFakeRoleStore(): RoleStoreAdapter {
   return {
     mode: 'verified_token_rest',
+    customClaimsSupported: false,
     getUser: async () => null,
-    getUsersByIds: async () => new Map(),
+    listAllUsers: async () => [],
     getTeacherProfile: async () => null,
-    getPlatformSettings: async () => null,
-    listAdmins: async () => [],
-    updateUserFields: async () => {},
-    upsertTeacherProfile: async () => {},
-    writeAuditLog: async () => {},
-    appendNotification: async () => {},
-    deleteAccountData: async () => false,
     setCustomClaims: async () => false,
+    commitChanges: async () => {},
+    deleteAccountData: async () => false,
     listAuthMetadata: async () => ({})
   };
 }
