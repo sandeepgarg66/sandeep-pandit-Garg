@@ -1,0 +1,576 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+export const EXPECTED_PROJECT_ID = 'sanskar-x-narutoquiz';
+export const EXPECTED_AUTH_DOMAIN = 'sanskar-x-narutoquiz.firebaseapp.com';
+export const EXPECTED_DATABASE_ID = '(default)';
+export const EXPECTED_BRANCH_REF = 'codex/spark-exam-preview';
+export const CONFIG_FILE_NAME = 'firebase-applet-config.json';
+
+const KNOWN_BASELINE_PROJECT_ID = 'strange-world-2lkcn';
+const KNOWN_BASELINE_AUTH_DOMAIN = 'strange-world-2lkcn.firebaseapp.com';
+const KNOWN_BASELINE_DATABASE_ID = 'ai-studio-sandeeppanditgar-abad322c-f12b-43dc-8a17-314a7962941a';
+
+const MAX_ENV_JSON_BYTES = 16 * 1024;
+const MAX_EXISTING_CONFIG_BYTES = 64 * 1024;
+
+const REQUIRED_INPUT_KEYS = Object.freeze([
+  'projectId',
+  'apiKey',
+  'authDomain',
+  'messagingSenderId',
+  'appId'
+]);
+
+const ALLOWED_INPUT_KEYS = new Set([
+  ...REQUIRED_INPUT_KEYS,
+  'storageBucket'
+]);
+
+const ALLOWED_SPARK_EXISTING_KEYS = new Set([
+  ...ALLOWED_INPUT_KEYS,
+  'firestoreDatabaseId'
+]);
+
+const KNOWN_BASELINE_EXISTING_KEYS = new Set([
+  'projectId',
+  'appId',
+  'apiKey',
+  'authDomain',
+  'firestoreDatabaseId',
+  'storageBucket',
+  'messagingSenderId',
+  'measurementId',
+  'oAuthClientId',
+  'recaptchaSiteKey'
+]);
+
+const FORBIDDEN_KEY_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+
+const EMULATOR_ENV_VARS = Object.freeze([
+  'FIRESTORE_EMULATOR_HOST',
+  'FIREBASE_AUTH_EMULATOR_HOST',
+  'FIREBASE_EMULATOR_HUB',
+  'FIREBASE_STORAGE_EMULATOR_HOST',
+  'FIREBASE_DATABASE_EMULATOR_HOST',
+  'PUBSUB_EMULATOR_HOST'
+]);
+
+const PROJECT_OVERRIDE_ENV_VARS = Object.freeze([
+  'GCLOUD_PROJECT',
+  'GOOGLE_CLOUD_PROJECT',
+  'FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_PROJECT_ID'
+]);
+
+const DATABASE_OVERRIDE_ENV_VARS = Object.freeze([
+  'FIRESTORE_DATABASE_ID',
+  'FIREBASE_DATABASE_ID',
+  'VITE_FIRESTORE_DATABASE_ID',
+  'VITE_FIREBASE_DATABASE_ID'
+]);
+
+const ALLOWED_STORAGE_BUCKETS = new Set([
+  `${EXPECTED_PROJECT_ID}.firebasestorage.app`,
+  `${EXPECTED_PROJECT_ID}.appspot.com`
+]);
+
+const API_KEY_PATTERN = /^AIza[0-9A-Za-z_-]{35}$/;
+const SENDER_ID_PATTERN = /^[0-9]{6,20}$/;
+const APP_ID_PATTERN = /^1:([0-9]{6,20}):web:[0-9a-f]{16,32}$/;
+
+const O_NOFOLLOW = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+
+/**
+ * Strictly parses a flat JSON object whose values are all strings.
+ * Rejects duplicate keys (including unicode-escaped duplicates), prototype
+ * pollution keys, nested objects/arrays, non-string values, trailing tokens,
+ * and NUL bytes without echoing untrusted content in error messages.
+ */
+/**
+ * @param {unknown} raw
+ * @param {string} errorLabel
+ * @returns {Record<string, string>}
+ */
+function parseStrictFlatJsonObject(raw, errorLabel) {
+  if (typeof raw !== 'string') {
+    throw new Error(`${errorLabel} must be a JSON string.`);
+  }
+  if (Buffer.byteLength(raw, 'utf8') > MAX_ENV_JSON_BYTES) {
+    throw new Error(`${errorLabel} exceeds the maximum allowed size.`);
+  }
+  if (raw.includes('\u0000')) {
+    throw new Error(`${errorLabel} contains invalid control characters.`);
+  }
+
+  const text = raw;
+  let index = 0;
+  const len = text.length;
+
+  function skipWhitespace() {
+    while (index < len) {
+      const ch = text.charCodeAt(index);
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+        index += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function readJsonString() {
+    if (text.charCodeAt(index) !== 0x22) {
+      throw new Error(`${errorLabel} must contain only string keys and string values.`);
+    }
+    const start = index;
+    index += 1;
+    while (index < len) {
+      const ch = text.charCodeAt(index);
+      if (ch < 0x20) {
+        throw new Error(`${errorLabel} contains invalid control characters.`);
+      }
+      if (ch === 0x5c) {
+        index += 2;
+        continue;
+      }
+      if (ch === 0x22) {
+        index += 1;
+        const token = text.slice(start, index);
+        try {
+          const parsed = JSON.parse(token);
+          if (typeof parsed !== 'string') {
+            throw new Error(`${errorLabel} must contain only string keys and string values.`);
+          }
+          return parsed;
+        } catch {
+          throw new Error(`${errorLabel} contains invalid JSON.`);
+        }
+      }
+      index += 1;
+    }
+    throw new Error(`${errorLabel} contains invalid JSON.`);
+  }
+
+  const result = Object.create(null);
+
+  skipWhitespace();
+  if (index >= len || text.charCodeAt(index) !== 0x7b) {
+    throw new Error(`${errorLabel} must be a JSON object.`);
+  }
+  index += 1;
+  skipWhitespace();
+
+  if (index < len && text.charCodeAt(index) === 0x7d) {
+    index += 1;
+    skipWhitespace();
+    if (index !== len) {
+      throw new Error(`${errorLabel} contains invalid JSON.`);
+    }
+    return result;
+  }
+
+  while (true) {
+    skipWhitespace();
+    const key = readJsonString();
+    if (FORBIDDEN_KEY_NAMES.has(key)) {
+      throw new Error(`${errorLabel} contains forbidden fields.`);
+    }
+    if (Object.prototype.hasOwnProperty.call(result, key)) {
+      throw new Error(`${errorLabel} contains duplicate fields.`);
+    }
+
+    skipWhitespace();
+    if (index >= len || text.charCodeAt(index) !== 0x3a) {
+      throw new Error(`${errorLabel} contains invalid JSON.`);
+    }
+    index += 1;
+    skipWhitespace();
+
+    const value = readJsonString();
+    Object.defineProperty(result, key, {
+      value,
+      enumerable: true,
+      writable: false,
+      configurable: false
+    });
+
+    skipWhitespace();
+    if (index >= len) {
+      throw new Error(`${errorLabel} contains invalid JSON.`);
+    }
+    const separator = text.charCodeAt(index);
+    if (separator === 0x2c) {
+      index += 1;
+      continue;
+    }
+    if (separator === 0x7d) {
+      index += 1;
+      break;
+    }
+    throw new Error(`${errorLabel} contains invalid JSON.`);
+  }
+
+  skipWhitespace();
+  if (index !== len) {
+    throw new Error(`${errorLabel} contains invalid JSON.`);
+  }
+
+  return result;
+}
+
+/** @param {Record<string, string>} obj */
+function getOwnStringKeys(obj) {
+  return Object.getOwnPropertyNames(obj);
+}
+
+/**
+ * @param {Record<string, string | undefined>} env
+ * @param {string} key
+ */
+function hasNonEmptyEnvValue(env, key) {
+  const value = env?.[key];
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Verifies that execution is explicitly opted in to the isolated
+ * Vercel preview build for the Spark preview branch and free of
+ * conflicting emulator, project, or database environment settings.
+ */
+export function assertSparkPreviewEnvironment(env = process.env) {
+  if (!env || typeof env !== 'object') {
+    throw new Error('Preview environment configuration is missing.');
+  }
+
+  if (env.VERCEL !== '1') {
+    throw new Error('Spark preview preparation requires VERCEL=1.');
+  }
+  if (env.VERCEL_ENV !== 'preview') {
+    throw new Error('Spark preview preparation requires VERCEL_ENV=preview.');
+  }
+  if (env.VERCEL_GIT_COMMIT_REF !== EXPECTED_BRANCH_REF) {
+    throw new Error('Spark preview preparation requires the dedicated Spark preview branch.');
+  }
+  if (env.QUIZ_SPARK_PREVIEW !== '1') {
+    throw new Error('Spark preview preparation requires QUIZ_SPARK_PREVIEW=1.');
+  }
+
+  for (const key of EMULATOR_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key)) {
+      throw new Error('Spark preview preparation refuses emulator environment settings.');
+    }
+  }
+
+  for (const key of PROJECT_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key) && env[key] !== EXPECTED_PROJECT_ID) {
+      throw new Error('Spark preview preparation detected a mismatched project environment variable.');
+    }
+  }
+
+  for (const key of DATABASE_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key) && env[key] !== EXPECTED_DATABASE_ID) {
+      throw new Error('Spark preview preparation refuses named database environment overrides.');
+    }
+  }
+
+  if (typeof env.SPARK_WEB_CONFIG_JSON !== 'string' || env.SPARK_WEB_CONFIG_JSON.trim().length === 0) {
+    throw new Error('Spark preview preparation requires SPARK_WEB_CONFIG_JSON.');
+  }
+}
+
+/**
+ * Validates SPARK_WEB_CONFIG_JSON and returns a sanitized Firebase applet
+ * configuration targeting sanskar-x-narutoquiz and the (default) database.
+ */
+/**
+ * @param {unknown} rawConfigJson
+ * @returns {{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }}
+ */
+export function parseAndSanitizeSparkWebConfig(rawConfigJson) {
+  const parsed = parseStrictFlatJsonObject(rawConfigJson, 'SPARK_WEB_CONFIG_JSON');
+  const keys = getOwnStringKeys(parsed);
+
+  for (const key of keys) {
+    if (!ALLOWED_INPUT_KEYS.has(key)) {
+      throw new Error('SPARK_WEB_CONFIG_JSON contains unexpected fields.');
+    }
+  }
+
+  for (const key of REQUIRED_INPUT_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, key)) {
+      throw new Error('SPARK_WEB_CONFIG_JSON is missing required Firebase Web config fields.');
+    }
+    const val = parsed[key];
+    if (typeof val !== 'string' || val.length === 0 || val.trim() !== val) {
+      throw new Error('SPARK_WEB_CONFIG_JSON contains empty or whitespace-padded required fields.');
+    }
+  }
+
+  if (parsed.projectId !== EXPECTED_PROJECT_ID) {
+    throw new Error('SPARK_WEB_CONFIG_JSON projectId must match the isolated Spark project.');
+  }
+
+  if (parsed.authDomain !== EXPECTED_AUTH_DOMAIN) {
+    throw new Error('SPARK_WEB_CONFIG_JSON authDomain must match the isolated Spark project.');
+  }
+
+  if (!API_KEY_PATTERN.test(parsed.apiKey)) {
+    throw new Error('SPARK_WEB_CONFIG_JSON apiKey format is invalid.');
+  }
+
+  if (!SENDER_ID_PATTERN.test(parsed.messagingSenderId)) {
+    throw new Error('SPARK_WEB_CONFIG_JSON messagingSenderId format is invalid.');
+  }
+
+  const appIdMatch = APP_ID_PATTERN.exec(parsed.appId);
+  if (!appIdMatch) {
+    throw new Error('SPARK_WEB_CONFIG_JSON appId format is invalid.');
+  }
+  if (appIdMatch[1] !== parsed.messagingSenderId) {
+    throw new Error('SPARK_WEB_CONFIG_JSON appId does not match messagingSenderId.');
+  }
+
+  /** @type {{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }} */
+  const sanitized = {
+    projectId: EXPECTED_PROJECT_ID,
+    appId: parsed.appId,
+    apiKey: parsed.apiKey,
+    authDomain: EXPECTED_AUTH_DOMAIN,
+    firestoreDatabaseId: EXPECTED_DATABASE_ID,
+    messagingSenderId: parsed.messagingSenderId
+  };
+
+  if (Object.prototype.hasOwnProperty.call(parsed, 'storageBucket')) {
+    if (!ALLOWED_STORAGE_BUCKETS.has(parsed.storageBucket)) {
+      throw new Error('SPARK_WEB_CONFIG_JSON storageBucket does not match the isolated Spark project.');
+    }
+    sanitized.storageBucket = parsed.storageBucket;
+  }
+
+  return sanitized;
+}
+
+/** @param {string} dirPath */
+function assertNotInsideGitWorktree(dirPath) {
+  let current = dirPath;
+  while (true) {
+    const gitEntryPath = path.join(current, '.git');
+    let gitStat = null;
+    try {
+      gitStat = fs.lstatSync(gitEntryPath);
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new Error('Unable to verify target directory is outside a git worktree.');
+      }
+    }
+    if (gitStat !== null) {
+      throw new Error('Refusing to run Spark preview preparation inside a git worktree.');
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+}
+
+/** @param {unknown} targetDir */
+function resolveSafeTargetDirectory(targetDir) {
+  if (typeof targetDir !== 'string' || targetDir.trim().length === 0) {
+    throw new Error('Target directory is required.');
+  }
+
+  const resolvedTarget = path.resolve(targetDir);
+  let targetStat;
+  try {
+    targetStat = fs.lstatSync(resolvedTarget);
+  } catch {
+    throw new Error('Target directory does not exist or cannot be inspected.');
+  }
+
+  if (targetStat.isSymbolicLink()) {
+    throw new Error('Refusing to write to a symlinked target directory.');
+  }
+  if (!targetStat.isDirectory()) {
+    throw new Error('Target path must be a directory.');
+  }
+
+  const realTargetDir = fs.realpathSync(resolvedTarget);
+  assertNotInsideGitWorktree(realTargetDir);
+  return realTargetDir;
+}
+
+/** @param {string} configPath */
+function assertRecognizedExistingConfig(configPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(configPath);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+    if (code === 'ENOENT') {
+      return;
+    }
+    throw new Error('Unable to inspect existing firebase-applet-config.json.');
+  }
+
+  if (stat.isSymbolicLink()) {
+    throw new Error('Refusing to overwrite symlinked firebase-applet-config.json.');
+  }
+  if (!stat.isFile()) {
+    throw new Error('Refusing to overwrite non-file firebase-applet-config.json.');
+  }
+  if (stat.nlink > 1) {
+    throw new Error('Refusing to overwrite hard-linked firebase-applet-config.json.');
+  }
+  if (stat.size > MAX_EXISTING_CONFIG_BYTES) {
+    throw new Error('Refusing to overwrite unrecognized existing firebase-applet-config.json.');
+  }
+
+  let fd;
+  let existingRaw;
+  try {
+    fd = fs.openSync(configPath, fs.constants.O_RDONLY | O_NOFOLLOW);
+    const fdStat = fs.fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.nlink > 1 || fdStat.size > MAX_EXISTING_CONFIG_BYTES) {
+      throw new Error('Refusing to overwrite unsafe existing firebase-applet-config.json.');
+    }
+    existingRaw = fs.readFileSync(fd, 'utf8');
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Refusing to overwrite')) {
+      throw err;
+    }
+    throw new Error('Refusing to overwrite unreadable or symlinked firebase-applet-config.json.');
+  } finally {
+    if (typeof fd === 'number') {
+      fs.closeSync(fd);
+    }
+  }
+
+  let existing;
+  try {
+    existing = parseStrictFlatJsonObject(existingRaw, 'Existing firebase-applet-config.json');
+  } catch {
+    throw new Error('Refusing to overwrite unrecognized existing firebase-applet-config.json.');
+  }
+
+  const keys = getOwnStringKeys(existing);
+
+  const isKnownBaseline =
+    existing.projectId === KNOWN_BASELINE_PROJECT_ID &&
+    existing.firestoreDatabaseId === KNOWN_BASELINE_DATABASE_ID &&
+    existing.authDomain === KNOWN_BASELINE_AUTH_DOMAIN &&
+    keys.every(key => KNOWN_BASELINE_EXISTING_KEYS.has(key));
+
+  const isPreparedSpark =
+    existing.projectId === EXPECTED_PROJECT_ID &&
+    existing.firestoreDatabaseId === EXPECTED_DATABASE_ID &&
+    existing.authDomain === EXPECTED_AUTH_DOMAIN &&
+    keys.every(key => ALLOWED_SPARK_EXISTING_KEYS.has(key));
+
+  if (!isKnownBaseline && !isPreparedSpark) {
+    throw new Error('Refusing to overwrite unrecognized existing firebase-applet-config.json.');
+  }
+}
+
+/**
+ * @param {string} realTargetDir
+ * @param {string} configPath
+ * @param {{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }} sanitized
+ */
+function writeSanitizedConfigAtomically(realTargetDir, configPath, sanitized) {
+  const payload = `${JSON.stringify(sanitized, null, 2)}\n`;
+  const tempFileName = `.firebase-applet-config.spark.${crypto.randomBytes(12).toString('hex')}.tmp`;
+  const tempPath = path.resolve(realTargetDir, tempFileName);
+
+  if (!tempPath.startsWith(realTargetDir + path.sep)) {
+    throw new Error('Temporary config path escaped target directory.');
+  }
+
+  let fd;
+  let tempCreated = false;
+  try {
+    fd = fs.openSync(
+      tempPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW,
+      0o644
+    );
+    tempCreated = true;
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    // Re-check destination immediately before atomic replacement.
+    assertRecognizedExistingConfig(configPath);
+    fs.renameSync(tempPath, configPath);
+    tempCreated = false;
+  } finally {
+    if (typeof fd === 'number') {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (tempCreated) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // Ignore cleanup errors if temp file was already removed.
+      }
+    }
+  }
+}
+
+/**
+ * Prepares an isolated Spark preview firebase-applet-config.json inside an
+ * ephemeral non-git checkout directory after strict environment and config
+ * validation. Leaves any pre-existing file untouched on failure.
+ * @param {{ targetDir?: string; env?: Record<string, string | undefined> }} [options]
+ */
+export function prepareSparkPreview({ targetDir, env = process.env } = {}) {
+  assertSparkPreviewEnvironment(env);
+  const sanitized = parseAndSanitizeSparkWebConfig(env.SPARK_WEB_CONFIG_JSON);
+  const realTargetDir = resolveSafeTargetDirectory(targetDir);
+
+  const configPath = path.resolve(realTargetDir, CONFIG_FILE_NAME);
+  if (!configPath.startsWith(realTargetDir + path.sep)) {
+    throw new Error('Target config path escaped target directory.');
+  }
+
+  assertRecognizedExistingConfig(configPath);
+  writeSanitizedConfigAtomically(realTargetDir, configPath, sanitized);
+
+  return {
+    configPath,
+    projectId: sanitized.projectId,
+    firestoreDatabaseId: sanitized.firestoreDatabaseId
+  };
+}
+
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  try {
+    if (process.argv.length > 2) {
+      throw new Error('prepareSparkPreview accepts no command-line arguments.');
+    }
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const result = prepareSparkPreview({ targetDir: repoRoot, env: process.env });
+    process.stdout.write(
+      `Prepared isolated Spark preview config for project ${result.projectId} using database ${result.firestoreDatabaseId}.\n`
+    );
+  } catch (err) {
+    const safeMessage =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Spark preview preparation failed.';
+    process.stderr.write(`Spark preview preparation failed: ${safeMessage}\n`);
+    process.exitCode = 1;
+  }
+}
