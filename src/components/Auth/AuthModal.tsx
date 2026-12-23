@@ -28,7 +28,11 @@ import {
 } from '../../lib/firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { isVerifiedRootOwner } from '../../lib/roleManagementRules';
-import { buildOnboardingPayloads, isEmailPasswordAuthEnabled } from '../../lib/authConfig';
+import {
+  buildOnboardingPayloads,
+  extractSignInProviderFromClaims,
+  isEmailPasswordAuthEnabled
+} from '../../lib/authConfig';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -143,13 +147,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const user = await loginWithEmailPassword(trimmedEmail, password);
 
-      if (isVerifiedRootOwner(user)) {
+      const tokenResult = await user.getIdTokenResult().catch(() => null);
+      const signInProvider = tokenResult
+        ? typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+          ? tokenResult.signInProvider.trim()
+          : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>)
+        : null;
+
+      if (
+        isVerifiedRootOwner({
+          email: user.email,
+          emailVerified: user.emailVerified,
+          signInProvider
+        })
+      ) {
         routeAfterVerifiedAuth('admin');
         onClose();
         return;
       }
 
-      const tokenResult = await user.getIdTokenResult().catch(() => null);
       if (tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin') {
         routeAfterVerifiedAuth('admin');
         onClose();
@@ -183,13 +199,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const user = await signInWithGoogle();
       if (!user) return;
 
-      if (isVerifiedRootOwner(user)) {
+      const tokenResult = await user.getIdTokenResult().catch(() => null);
+      const signInProvider = tokenResult
+        ? typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+          ? tokenResult.signInProvider.trim()
+          : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>)
+        : null;
+
+      if (
+        isVerifiedRootOwner({
+          email: user.email,
+          emailVerified: user.emailVerified,
+          signInProvider
+        })
+      ) {
         routeAfterVerifiedAuth('admin');
         onClose();
         return;
       }
 
-      const tokenResult = await user.getIdTokenResult().catch(() => null);
       if (tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin') {
         routeAfterVerifiedAuth('admin');
         onClose();
@@ -280,6 +308,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setIsLoading(true);
     try {
       const user = await registerWithEmailPassword(trimmedEmail, password, trimmedName);
+      const tokenResult = await user.getIdTokenResult().catch(() => null);
+      const signInProvider = tokenResult
+        ? typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+          ? tokenResult.signInProvider.trim()
+          : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>)
+        : null;
       const { isTeacherRequest, userDoc, studentProfileDoc, teacherProfileDoc } =
         buildOnboardingPayloads({
           uid: user.uid,
@@ -287,7 +321,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           email: trimmedEmail,
           photoURL: user.photoURL || '',
           requestedTrack: accountType,
-          isRootOwner: isVerifiedRootOwner(user),
+          isRootOwner: isVerifiedRootOwner({
+            email: user.email,
+            emailVerified: user.emailVerified,
+            signInProvider
+          }),
           qualification: qualification.trim() || undefined,
           specialization: specialization.trim() || undefined
         });

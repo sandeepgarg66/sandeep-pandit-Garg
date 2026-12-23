@@ -1,5 +1,10 @@
 import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz.ts';
-import { ROOT_OWNER_EMAIL, isRootOwnerEmail, isVerifiedRootOwner } from './authConfig.ts';
+import {
+  ROOT_OWNER_EMAIL,
+  isRootOwnerEmail,
+  isVerifiedRootOwner,
+  type BootstrapOwnerProjectScope
+} from './authConfig.ts';
 
 export { ROOT_OWNER_EMAIL, isRootOwnerEmail, isVerifiedRootOwner };
 
@@ -216,15 +221,30 @@ export interface RoleValidationResult {
 }
 
 export function validateRoleChangeRequest(params: {
-  caller: { uid: string; email?: string | null; role?: string | null; accountStatus?: string | null; emailVerified?: boolean };
+  caller: {
+    uid: string;
+    email?: string | null;
+    role?: string | null;
+    accountStatus?: string | null;
+    emailVerified?: boolean;
+    signInProvider?: string | null;
+  };
   target: UserAccount;
   newRole: UserRole;
   allUsers: UserAccount[];
   confirmAdminPrivilegeChange?: boolean;
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): RoleValidationResult {
-  const { caller, target, newRole, allUsers, confirmAdminPrivilegeChange } = params;
+  const { caller, target, newRole, allUsers, confirmAdminPrivilegeChange, projectScope } = params;
 
-  const callerIsOwner = isRootOwnerEmail(caller.email) && caller.emailVerified !== false;
+  const callerIsOwner = isVerifiedRootOwner(
+    {
+      email: caller.email,
+      emailVerified: caller.emailVerified,
+      signInProvider: caller.signInProvider
+    },
+    projectScope
+  );
   const callerIsActiveAdmin =
     callerIsOwner || (caller.role === 'admin' && (caller.accountStatus || 'Active') !== 'Suspended');
 
@@ -254,7 +274,7 @@ export function validateRoleChangeRequest(params: {
   }
 
   // Owner-level recovery protection: non-owners cannot alter the root owner's admin role
-  if (isRootOwnerEmail(target.email) && newRole !== 'admin' && !callerIsOwner) {
+  if (isRootOwnerEmail(target.email, projectScope) && newRole !== 'admin' && !callerIsOwner) {
     return {
       allowed: false,
       httpStatus: 403,
@@ -280,14 +300,29 @@ export function validateRoleChangeRequest(params: {
 }
 
 export function validateStatusChangeRequest(params: {
-  caller: { uid: string; email?: string | null; role?: string | null; accountStatus?: string | null; emailVerified?: boolean };
+  caller: {
+    uid: string;
+    email?: string | null;
+    role?: string | null;
+    accountStatus?: string | null;
+    emailVerified?: boolean;
+    signInProvider?: string | null;
+  };
   target: UserAccount;
   newStatus: 'Active' | 'Suspended';
   allUsers: UserAccount[];
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): RoleValidationResult {
-  const { caller, target, newStatus, allUsers } = params;
+  const { caller, target, newStatus, allUsers, projectScope } = params;
 
-  const callerIsOwner = isRootOwnerEmail(caller.email) && caller.emailVerified !== false;
+  const callerIsOwner = isVerifiedRootOwner(
+    {
+      email: caller.email,
+      emailVerified: caller.emailVerified,
+      signInProvider: caller.signInProvider
+    },
+    projectScope
+  );
   const callerIsActiveAdmin =
     callerIsOwner || (caller.role === 'admin' && (caller.accountStatus || 'Active') !== 'Suspended');
 
@@ -316,7 +351,7 @@ export function validateStatusChangeRequest(params: {
       };
     }
 
-    if (isRootOwnerEmail(target.email)) {
+    if (isRootOwnerEmail(target.email, projectScope)) {
       return {
         allowed: false,
         httpStatus: 403,

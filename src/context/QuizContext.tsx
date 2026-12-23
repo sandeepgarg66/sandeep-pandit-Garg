@@ -51,6 +51,8 @@ import {
 import type { RoleActionId } from '../lib/roleManagementRules';
 import {
   buildOnboardingPayloads,
+  extractSignInProviderFromClaims,
+  isSparkBootstrapScope,
   isVerifiedRootOwner,
   PROFILE_SYNC_RETRY_MESSAGE,
   stripUndefinedDeep
@@ -191,6 +193,7 @@ interface QuizContextType {
   // Navigation & Role
   currentRole: UserRole;
   verifiedRole: UserRole | null;
+  isVerifiedPlatformOwner: boolean;
   authLoading: boolean;
   dataLoading: boolean;
   dataError: string | null;
@@ -528,6 +531,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const clearExamSubmitError = useCallback(() => setExamSubmitError(null), []);
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authSignInProvider, setAuthSignInProvider] = useState<string | null>(null);
+  const authSignInProviderRef = useRef<string | null>(null);
+  const isVerifiedPlatformOwner = isVerifiedRootOwner(
+    firebaseUser
+      ? {
+          email: firebaseUser.email,
+          emailVerified: firebaseUser.emailVerified,
+          signInProvider: authSignInProvider
+        }
+      : null
+  );
+  const isCurrentUserVerifiedRootOwner = () => {
+    const current = auth.currentUser;
+    if (!current) return false;
+    return isVerifiedRootOwner({
+      email: current.email,
+      emailVerified: current.emailVerified,
+      signInProvider: authSignInProviderRef.current
+    });
+  };
   const [accountStatus, setAccountStatus] = useState<'Active' | 'Suspended' | null>(null);
   const [teacherStatus, setTeacherStatus] = useState<'Approved' | 'Pending' | 'Rejected' | 'Suspended' | null>(null);
   const [teacherRejectionReason, setTeacherRejectionReason] = useState<string | null>(null);
@@ -869,6 +892,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (lastAuthUidRef.current !== nextUid) {
         lastAuthUidRef.current = nextUid;
         lastAuthTokenKeyRef.current = null;
+        authSignInProviderRef.current = null;
+        setAuthSignInProvider(null);
         verifiedRoleRef.current = null;
         accountStatusRef.current = null;
         latestLeaderboardDocsRef.current = [];
@@ -907,20 +932,32 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       if (user) {
         try {
-          const isOwnerEmail = isVerifiedRootOwner(user);
           const nowIso = new Date().toISOString();
           const snapshotState: LiveAccessSnapshotState = createAccessSnapshotState();
           // Reset token-change baseline for this auth epoch so initial listener convergence does not force an extra refresh.
           lastAuthTokenKeyRef.current = null;
 
           let hasAdminClaim = false;
+          let signInProvider: string | null = null;
           try {
             const tokenResult = await user.getIdTokenResult();
             hasAdminClaim = tokenResult.claims?.admin === true || tokenResult.claims?.role === 'admin';
+            signInProvider =
+              typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+                ? tokenResult.signInProvider.trim()
+                : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>);
           } catch {
             hasAdminClaim = false;
+            signInProvider = null;
           }
           if (!isCurrentSessionValid()) return;
+          authSignInProviderRef.current = signInProvider;
+          setAuthSignInProvider(signInProvider);
+          const isOwnerEmail = isVerifiedRootOwner({
+            email: user.email,
+            emailVerified: user.emailVerified,
+            signInProvider
+          });
 
           const applyResolvedAccess = () => {
             if (!isCurrentSessionValid()) return;
@@ -987,13 +1024,16 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             try {
               const existingOwnerSnap = await getDoc(doc(db, 'users', user.uid));
               if (!isCurrentSessionValid()) return;
+              const defaultOwnerName = isSparkBootstrapScope()
+                ? 'Platform Owner'
+                : 'Sandeep Garg (Owner)';
               await setDoc(
                 doc(db, 'users', user.uid),
                 stripUndefinedDeep({
                   uid: user.uid,
                   id: user.uid,
-                  name: user.displayName || existingOwnerSnap.data()?.name || 'Sandeep Garg (Owner)',
-                  displayName: user.displayName || existingOwnerSnap.data()?.displayName || 'Sandeep Garg (Owner)',
+                  name: user.displayName || existingOwnerSnap.data()?.name || defaultOwnerName,
+                  displayName: user.displayName || existingOwnerSnap.data()?.displayName || defaultOwnerName,
                   email: user.email || '',
                   photoURL: user.photoURL || existingOwnerSnap.data()?.photoURL || '',
                   role: 'admin',
@@ -1146,6 +1186,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } else {
         lastAuthUidRef.current = null;
         lastAuthTokenKeyRef.current = null;
+        authSignInProviderRef.current = null;
+        setAuthSignInProvider(null);
         verifiedRoleRef.current = null;
         accountStatusRef.current = null;
         latestLeaderboardDocsRef.current = [];
@@ -1200,15 +1242,27 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setProfileLoadError(null);
     setAuthLoading(true);
     try {
-      const isOwnerEmail = isVerifiedRootOwner(user);
       let hasAdminClaim = false;
+      let signInProvider: string | null = null;
       try {
         const tokenResult = await user.getIdTokenResult(true);
         hasAdminClaim = tokenResult.claims?.admin === true || tokenResult.claims?.role === 'admin';
+        signInProvider =
+          typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+            ? tokenResult.signInProvider.trim()
+            : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>);
       } catch {
         hasAdminClaim = false;
+        signInProvider = null;
       }
       if (!isStillCurrent()) return;
+      authSignInProviderRef.current = signInProvider;
+      setAuthSignInProvider(signInProvider);
+      const isOwnerEmail = isVerifiedRootOwner({
+        email: user.email,
+        emailVerified: user.emailVerified,
+        signInProvider
+      });
 
       const userSnap = await getDocFromServer(doc(db, 'users', user.uid)).catch(() =>
         getDoc(doc(db, 'users', user.uid))
@@ -1297,7 +1351,21 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const loginWithGoogle = async () => {
     const user = await signInWithGoogle();
-    if (isVerifiedRootOwner(user)) {
+    const tokenResult = await user.getIdTokenResult().catch(() => null);
+    const signInProvider = tokenResult
+      ? typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+        ? tokenResult.signInProvider.trim()
+        : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>)
+      : null;
+    if (
+      isVerifiedRootOwner({
+        email: user.email,
+        emailVerified: user.emailVerified,
+        signInProvider
+      })
+    ) {
+      authSignInProviderRef.current = signInProvider;
+      setAuthSignInProvider(signInProvider);
       setVerifiedRole('admin');
       setCurrentRoleState('admin');
       setActiveSection('admin-dashboard');
@@ -1316,6 +1384,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       await logOutUser();
       lastAuthUidRef.current = null;
       lastAuthTokenKeyRef.current = null;
+      authSignInProviderRef.current = null;
+      setAuthSignInProvider(null);
       verifiedRoleRef.current = null;
       accountStatusRef.current = null;
       latestLeaderboardDocsRef.current = [];
@@ -2224,7 +2294,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   // Teacher / Admin Actions
   const hasApprovedEducatorAccess = () => {
     if (accountStatus === 'Suspended') return false;
-    if (verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser)) return true;
+    if (verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner()) return true;
     return verifiedRole === 'teacher' && teacherStatus === 'Approved';
   };
 
@@ -2386,7 +2456,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const targetTest = tests.find(t => t.id === testId);
     const callerIsAdmin =
-      verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+      verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     const authorName =
       firebaseUser?.displayName ||
       firebaseUser?.email ||
@@ -2492,7 +2562,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const updateQuestion = async (id: string, updated: Partial<Question>): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     const actorRoleLabel = isSysAdmin ? 'Admin' : 'Teacher';
     const previousQuestion = questions.find(q => q.id === id);
     const currentUid = auth.currentUser?.uid;
@@ -2567,7 +2637,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const deleteQuestion = async (id: string): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     const actorRoleLabel = isSysAdmin ? 'Admin' : 'Teacher';
     const previousQuestion = questions.find(q => q.id === id) || null;
     const currentUid = auth.currentUser?.uid;
@@ -2664,7 +2734,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const creatorName = firebaseUser?.displayName || (verifiedRole === 'admin' ? 'Administrator' : 'Educator');
     const creatorUid = auth.currentUser?.uid || 'Faculty Educator';
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
 
     // Mandatory Rule: Teacher submissions MUST start in 'Pending Approval' (or preserved as 'Draft' if drafted).
     // Only an Admin creating a test directly in the Admin Panel can publish directly when requested.
@@ -2761,7 +2831,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const approveTest = async (testId: string): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     if (!isSysAdmin) {
       const msg = 'Access Denied: Only authenticated administrators can approve and publish assessments.';
       showActionBanner('error', msg);
@@ -2872,7 +2942,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const rejectTest = async (testId: string, reason?: string): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     if (!isSysAdmin) {
       const msg = 'Access Denied: Only authenticated administrators can moderate assessments.';
       showActionBanner('error', msg);
@@ -2931,7 +3001,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const unpublishTest = async (testId: string): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     if (!isSysAdmin) {
       const msg = 'Access Denied: Only authenticated administrators can unpublish assessments.';
       showActionBanner('error', msg);
@@ -2961,7 +3031,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const scheduleTest = async (testId: string, startDate: string, endDate: string): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     if (!isSysAdmin) {
       const msg = 'Access Denied: Only authenticated administrators can schedule assessments.';
       showActionBanner('error', msg);
@@ -3013,7 +3083,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const archiveTest = async (testId: string): Promise<void> => {
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
     if (!isSysAdmin) {
       const msg = 'Access Denied: Only authenticated administrators can archive assessments.';
       showActionBanner('error', msg);
@@ -3048,7 +3118,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const currentUserUid = auth.currentUser?.uid;
     const isOwner = currentUserUid && existingTest.createdBy === currentUserUid;
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
 
     if (!isOwner && !isSysAdmin) {
       throw new Error('Unauthorized: You can only edit tests you created.');
@@ -3233,7 +3303,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     const currentUserUid = auth.currentUser?.uid;
     const isOwner = currentUserUid && existingTest.createdBy === currentUserUid;
-    const isSysAdmin = verifiedRole === 'admin' || isVerifiedRootOwner(auth.currentUser);
+    const isSysAdmin = verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner();
 
     if (!isOwner && !isSysAdmin) {
       throw new Error('Unauthorized: You can only delete tests you created.');
@@ -3412,7 +3482,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw new Error('Only Student or Request Teacher Access may be selected during onboarding.');
     }
 
-    const isOwner = isVerifiedRootOwner(user);
+    const tokenResult = await user.getIdTokenResult().catch(() => null);
+    const signInProvider = tokenResult
+      ? typeof tokenResult.signInProvider === 'string' && tokenResult.signInProvider.trim()
+        ? tokenResult.signInProvider.trim()
+        : extractSignInProviderFromClaims(tokenResult.claims as Record<string, unknown>)
+      : null;
+    const isOwner = isVerifiedRootOwner({
+      email: user.email,
+      emailVerified: user.emailVerified,
+      signInProvider
+    });
 
     // Preserve any existing verified role & createdAt
     const existingSnap = await getDoc(doc(db, 'users', user.uid));
@@ -3761,6 +3841,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       value={{
         currentRole,
         verifiedRole,
+        isVerifiedPlatformOwner,
         authLoading,
         dataLoading,
         dataError,

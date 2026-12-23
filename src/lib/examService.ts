@@ -5,7 +5,7 @@ import {
   where,
   limit
 } from 'firebase/firestore';
-import { db, auth } from './firebase';
+import { db, auth, firebaseProjectScope } from './firebase';
 import {
   Test,
   Question,
@@ -49,6 +49,14 @@ export interface OfficialExamReadinessResult {
   checkedAtMs: number;
 }
 
+export const SPARK_PROJECT_ID = 'sanskar-x-narutoquiz';
+const SPARK_DEFAULT_DATABASE_ID = '(default)';
+
+export interface ExamSessionProjectScope {
+  projectId: string;
+  databaseId?: string;
+}
+
 export interface ActiveExamSession {
   testId: string;
   studentId: string;
@@ -59,6 +67,8 @@ export interface ActiveExamSession {
   currentQuestionIndex: number;
   isSubmitted?: boolean;
   lastSavedAt?: string;
+  projectId?: string;
+  databaseId?: string;
 }
 
 /**
@@ -260,31 +270,94 @@ function safeStorageRemove(key: string): void {
   }
 }
 
+function normalizeSessionDatabaseId(databaseId?: string): string {
+  const trimmed = typeof databaseId === 'string' ? databaseId.trim() : '';
+  return trimmed || SPARK_DEFAULT_DATABASE_ID;
+}
+
+export function isSparkProjectScope(scope?: ExamSessionProjectScope | null): boolean {
+  return Boolean(scope && scope.projectId === SPARK_PROJECT_ID);
+}
+
+/**
+ * Builds the localStorage key for an active exam session draft.
+ * - Legacy/non-Spark projects preserve the exact historical key: `active_session_${testId}_${studentId}`.
+ * - Spark (`sanskar-x-narutoquiz`) uses a disjoint, encoded, project+database-scoped key so drafts
+ *   never collide with, read, merge, or delete legacy keys on the same origin even for identical UIDs.
+ */
+export function buildExamSessionStorageKey(
+  testId: string,
+  studentId: string,
+  scope: ExamSessionProjectScope = firebaseProjectScope
+): string {
+  if (isSparkProjectScope(scope)) {
+    const dbId = normalizeSessionDatabaseId(scope.databaseId);
+    return `active_session:${encodeURIComponent(scope.projectId)}:${encodeURIComponent(dbId)}:${encodeURIComponent(testId)}:${encodeURIComponent(studentId)}`;
+  }
+  return `active_session_${testId}_${studentId}`;
+}
+
+function parseStoredExamSession(
+  raw: string | null,
+  studentId: string,
+  testId: string,
+  scope: ExamSessionProjectScope
+): ActiveExamSession | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const candidate = parsed as ActiveExamSession;
+    if (isSparkProjectScope(scope)) {
+      const expectedDbId = normalizeSessionDatabaseId(scope.databaseId);
+      if (candidate.projectId !== scope.projectId || candidate.databaseId !== expectedDbId) {
+        return null;
+      }
+      if (candidate.testId !== testId || candidate.studentId !== studentId) {
+        return null;
+      }
+      return candidate;
+    }
+    if (candidate.studentId && candidate.studentId !== studentId) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function stampSessionScope(
+  session: ActiveExamSession,
+  scope: ExamSessionProjectScope
+): ActiveExamSession {
+  if (!isSparkProjectScope(scope)) {
+    return session;
+  }
+  return {
+    ...session,
+    projectId: scope.projectId,
+    databaseId: normalizeSessionDatabaseId(scope.databaseId)
+  };
+}
+
 /**
  * Initializes a local Demo exam session.
  * Never writes questions, correctAnswer, or explanations to localStorage.
  */
 export function initializeExamSession(
   test: ActiveExamTest,
-  studentId: string
+  studentId: string,
+  scope: ExamSessionProjectScope = firebaseProjectScope
 ): ActiveExamSession {
-  const sessionKey = `active_session_${test.id}_${studentId}`;
+  const sessionKey = buildExamSessionStorageKey(test.id, studentId, scope);
   const now = Date.now();
-  const existing = safeStorageGet(sessionKey);
+  const parsed = parseStoredExamSession(safeStorageGet(sessionKey), studentId, test.id, scope);
 
-  if (existing) {
-    try {
-      const parsed: ActiveExamSession = JSON.parse(existing);
-      if (
-        !parsed.isSubmitted &&
-        parsed.serverDeadlineMs > now &&
-        (!parsed.studentId || parsed.studentId === studentId)
-      ) {
-        return parsed;
-      }
-    } catch {
-      // Create fresh session
-    }
+  if (parsed && !parsed.isSubmitted && parsed.serverDeadlineMs > now) {
+    return parsed;
   }
 
   const durationMs = test.durationMinutes * 60 * 1000;
@@ -295,16 +368,19 @@ export function initializeExamSession(
     initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
   });
 
-  const session: ActiveExamSession = {
-    testId: test.id,
-    studentId,
-    startedAt: new Date(now).toISOString(),
-    serverDeadlineMs: deadlineMs,
-    answers: {},
-    questionStates: initialStates,
-    currentQuestionIndex: 0,
-    isSubmitted: false
-  };
+  const session: ActiveExamSession = stampSessionScope(
+    {
+      testId: test.id,
+      studentId,
+      startedAt: new Date(now).toISOString(),
+      serverDeadlineMs: deadlineMs,
+      answers: {},
+      questionStates: initialStates,
+      currentQuestionIndex: 0,
+      isSubmitted: false
+    },
+    scope
+  );
 
   safeStorageSet(sessionKey, JSON.stringify(session));
   return session;
@@ -317,9 +393,10 @@ export function initializeExamSession(
 export function syncSessionWithServerMetadata(
   test: ActiveExamTest,
   studentId: string,
-  serverSession: ExamSessionMetadata
+  serverSession: ExamSessionMetadata,
+  scope: ExamSessionProjectScope = firebaseProjectScope
 ): ActiveExamSession {
-  const sessionKey = `active_session_${test.id}_${studentId}`;
+  const sessionKey = buildExamSessionStorageKey(test.id, studentId, scope);
   const initialStates: Record<string, QuestionState> = {};
   test.questions.forEach((q, idx) => {
     initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
@@ -329,38 +406,34 @@ export function syncSessionWithServerMetadata(
   let restoredStates: Record<string, QuestionState> = initialStates;
   let restoredIdx = 0;
 
-  const existing = safeStorageGet(sessionKey);
-  if (existing) {
-    try {
-      const parsed: ActiveExamSession = JSON.parse(existing);
-      if (
-        !parsed.isSubmitted &&
-        (!parsed.studentId || parsed.studentId === studentId) &&
-        parsed.startedAt === serverSession.startedAt &&
-        parsed.serverDeadlineMs === serverSession.serverDeadlineMs
-      ) {
-        restoredAnswers = parsed.answers || {};
-        restoredStates = { ...initialStates, ...(parsed.questionStates || {}) };
-        restoredIdx = Math.max(
-          0,
-          Math.min(test.questions.length - 1, Number(parsed.currentQuestionIndex) || 0)
-        );
-      }
-    } catch {
-      // Ignore malformed cached session
-    }
+  const parsed = parseStoredExamSession(safeStorageGet(sessionKey), studentId, test.id, scope);
+  if (
+    parsed &&
+    !parsed.isSubmitted &&
+    parsed.startedAt === serverSession.startedAt &&
+    parsed.serverDeadlineMs === serverSession.serverDeadlineMs
+  ) {
+    restoredAnswers = parsed.answers || {};
+    restoredStates = { ...initialStates, ...(parsed.questionStates || {}) };
+    restoredIdx = Math.max(
+      0,
+      Math.min(test.questions.length - 1, Number(parsed.currentQuestionIndex) || 0)
+    );
   }
 
-  const synced: ActiveExamSession = {
-    testId: test.id,
-    studentId,
-    startedAt: serverSession.startedAt,
-    serverDeadlineMs: serverSession.serverDeadlineMs,
-    answers: restoredAnswers,
-    questionStates: restoredStates,
-    currentQuestionIndex: restoredIdx,
-    isSubmitted: false
-  };
+  const synced: ActiveExamSession = stampSessionScope(
+    {
+      testId: test.id,
+      studentId,
+      startedAt: serverSession.startedAt,
+      serverDeadlineMs: serverSession.serverDeadlineMs,
+      answers: restoredAnswers,
+      questionStates: restoredStates,
+      currentQuestionIndex: restoredIdx,
+      isSubmitted: false
+    },
+    scope
+  );
 
   safeStorageSet(sessionKey, JSON.stringify(synced));
   return synced;
@@ -369,43 +442,54 @@ export function syncSessionWithServerMetadata(
 export function persistExamSession(
   sessionOrTestId: ActiveExamSession | string,
   studentId?: string,
-  data?: Partial<ActiveExamSession>
+  data?: Partial<ActiveExamSession>,
+  scope: ExamSessionProjectScope = firebaseProjectScope
 ): void {
   if (typeof sessionOrTestId === 'string') {
     const sId = studentId || 'anonymous';
-    const sessionKey = `active_session_${sessionOrTestId}_${sId}`;
-    let existingObj: Record<string, unknown> = {};
-    try {
-      const stored = safeStorageGet(sessionKey);
-      if (stored) existingObj = JSON.parse(stored);
-    } catch {
-      existingObj = {};
-    }
-    const merged: ActiveExamSession = {
-      testId: sessionOrTestId,
-      studentId: sId,
-      startedAt: String(data?.startedAt ?? existingObj.startedAt ?? ''),
-      serverDeadlineMs: Number(data?.serverDeadlineMs ?? existingObj.serverDeadlineMs ?? 0),
-      answers: (data?.answers ?? existingObj.answers ?? {}) as Record<string, StudentResponseKey>,
-      questionStates: (data?.questionStates ?? existingObj.questionStates ?? {}) as Record<string, QuestionState>,
-      currentQuestionIndex: Number(data?.currentQuestionIndex ?? existingObj.currentQuestionIndex ?? 0),
-      isSubmitted: Boolean(data?.isSubmitted ?? existingObj.isSubmitted ?? false),
-      lastSavedAt: data?.lastSavedAt
-    };
+    const sessionKey = buildExamSessionStorageKey(sessionOrTestId, sId, scope);
+    const parsedExisting = parseStoredExamSession(
+      safeStorageGet(sessionKey),
+      sId,
+      sessionOrTestId,
+      scope
+    );
+    const existingObj: Partial<ActiveExamSession> = parsedExisting ?? {};
+    const merged: ActiveExamSession = stampSessionScope(
+      {
+        testId: sessionOrTestId,
+        studentId: sId,
+        startedAt: String(data?.startedAt ?? existingObj.startedAt ?? ''),
+        serverDeadlineMs: Number(data?.serverDeadlineMs ?? existingObj.serverDeadlineMs ?? 0),
+        answers: (data?.answers ?? existingObj.answers ?? {}) as Record<string, StudentResponseKey>,
+        questionStates: (data?.questionStates ?? existingObj.questionStates ?? {}) as Record<string, QuestionState>,
+        currentQuestionIndex: Number(data?.currentQuestionIndex ?? existingObj.currentQuestionIndex ?? 0),
+        isSubmitted: Boolean(data?.isSubmitted ?? existingObj.isSubmitted ?? false),
+        lastSavedAt: data?.lastSavedAt
+      },
+      scope
+    );
     safeStorageSet(sessionKey, JSON.stringify(merged));
   } else {
-    const sessionKey = `active_session_${sessionOrTestId.testId}_${sessionOrTestId.studentId}`;
-    const sanitizedSession: ActiveExamSession = {
-      testId: sessionOrTestId.testId,
-      studentId: sessionOrTestId.studentId,
-      startedAt: sessionOrTestId.startedAt,
-      serverDeadlineMs: sessionOrTestId.serverDeadlineMs,
-      answers: sessionOrTestId.answers,
-      questionStates: sessionOrTestId.questionStates,
-      currentQuestionIndex: sessionOrTestId.currentQuestionIndex,
-      isSubmitted: sessionOrTestId.isSubmitted,
-      lastSavedAt: sessionOrTestId.lastSavedAt
-    };
+    const sessionKey = buildExamSessionStorageKey(
+      sessionOrTestId.testId,
+      sessionOrTestId.studentId,
+      scope
+    );
+    const sanitizedSession: ActiveExamSession = stampSessionScope(
+      {
+        testId: sessionOrTestId.testId,
+        studentId: sessionOrTestId.studentId,
+        startedAt: sessionOrTestId.startedAt,
+        serverDeadlineMs: sessionOrTestId.serverDeadlineMs,
+        answers: sessionOrTestId.answers,
+        questionStates: sessionOrTestId.questionStates,
+        currentQuestionIndex: sessionOrTestId.currentQuestionIndex,
+        isSubmitted: sessionOrTestId.isSubmitted,
+        lastSavedAt: sessionOrTestId.lastSavedAt
+      },
+      scope
+    );
     safeStorageSet(sessionKey, JSON.stringify(sanitizedSession));
   }
 }
@@ -413,8 +497,12 @@ export function persistExamSession(
 /**
  * Clears the active exam session upon confirmed finality or cancellation.
  */
-export function clearExamSession(testId: string, studentId: string): void {
-  const sessionKey = `active_session_${testId}_${studentId}`;
+export function clearExamSession(
+  testId: string,
+  studentId: string,
+  scope: ExamSessionProjectScope = firebaseProjectScope
+): void {
+  const sessionKey = buildExamSessionStorageKey(testId, studentId, scope);
   safeStorageRemove(sessionKey);
 }
 

@@ -18,6 +18,7 @@ import type {
   UserAccount
 } from '../src/types/quiz.ts';
 import { assembleQuestionsFromChunks } from '../src/lib/testAnswerKeys.ts';
+import { extractSignInProviderFromClaims } from '../src/lib/bootstrapOwner.ts';
 import type { ExamSessionDoc, ExamStoreAdapter, ExamTransactionContext } from './examEngineService.ts';
 
 export interface FirebaseAppletConfig {
@@ -55,6 +56,7 @@ export interface VerifiedCallerToken {
   emailVerified: boolean;
   name: string | null;
   claims: Record<string, unknown>;
+  signInProvider?: string | null;
 }
 
 export class RoleStoreHttpError extends Error {
@@ -92,6 +94,7 @@ export type AdminCredentialSource = 'none' | 'service_account' | 'adc';
 const MANAGED_ADMIN_APP_NAME = 'sanskar-managed-admin';
 const ADC_VERIFIED_TTL_MS = 60_000;
 const ADC_FAILED_TTL_MS = 15_000;
+const ADC_IAM_UNAVAILABLE_TTL_MS = 300_000;
 const ADC_PROBE_TIMEOUT_MS = 3_500;
 
 export function isVercelRuntime(env: Record<string, string | undefined> = process.env): boolean {
@@ -119,6 +122,7 @@ interface ReadinessCacheEntry {
   source: AdminCredentialSource;
   projectId: string;
   databaseId: string;
+  ttlMs?: number;
 }
 
 let adminApp: App | null = null;
@@ -132,6 +136,7 @@ let readinessCache: ReadinessCacheEntry | null = null;
 let readinessProbeInFlight: Promise<boolean> | null = null;
 let readinessProbeToken: object | null = null;
 let readinessGeneration = 0;
+let lastLoggedReadinessNoticeKey: string | null = null;
 
 export async function loadAdminAuthModule(): Promise<typeof import('firebase-admin/auth')> {
   return import('firebase-admin/auth');
@@ -161,6 +166,7 @@ export function _resetAdminSdkStateForTests(): void {
   readinessCache = null;
   readinessProbeInFlight = null;
   readinessProbeToken = null;
+  lastLoggedReadinessNoticeKey = null;
   adminAuth = null;
   adminAuthPromise = null;
   adminDb = null;
@@ -410,7 +416,7 @@ function isReadinessCacheFresh(
   ) {
     return false;
   }
-  const ttl = cache.verified ? ADC_VERIFIED_TTL_MS : ADC_FAILED_TTL_MS;
+  const ttl = cache.ttlMs ?? (cache.verified ? ADC_VERIFIED_TTL_MS : ADC_FAILED_TTL_MS);
   return Date.now() - cache.checkedAtMs < ttl;
 }
 
@@ -457,7 +463,9 @@ export async function verifyAdminSdkReadiness(options?: {
       }
 
       const ok = Boolean(await runBoundedProbe(db, probeFn));
-      if (!ok) {
+      if (ok) {
+        lastLoggedReadinessNoticeKey = null;
+      } else {
         console.warn('[firebaseAdmin] Readiness probe failed closed: probe_returned_false');
       }
       if (probeGeneration === readinessGeneration) {
@@ -472,14 +480,27 @@ export async function verifyAdminSdkReadiness(options?: {
       return ok;
     } catch (err) {
       const category = classifyReadinessProbeFailure(err);
-      console.warn(`[firebaseAdmin] Readiness probe failed closed: ${category}`);
+      const isExpectedAdcIamAbsence =
+        source === 'adc' && (category === 'permission_denied' || category === 'unauthenticated');
+      if (isExpectedAdcIamAbsence) {
+        const noticeKey = `${source}:${config.projectId}:${config.firestoreDatabaseId}:${category}`;
+        if (lastLoggedReadinessNoticeKey !== noticeKey) {
+          lastLoggedReadinessNoticeKey = noticeKey;
+          console.info(
+            '[firebaseAdmin] Managed runtime has no Admin SDK access to this project; operating in client-verified REST mode.'
+          );
+        }
+      } else {
+        console.warn(`[firebaseAdmin] Readiness probe failed closed: ${category}`);
+      }
       if (probeGeneration === readinessGeneration) {
         readinessCache = {
           verified: false,
           checkedAtMs: Date.now(),
           source,
           projectId: config.projectId,
-          databaseId: config.firestoreDatabaseId
+          databaseId: config.firestoreDatabaseId,
+          ttlMs: isExpectedAdcIamAbsence ? ADC_IAM_UNAVAILABLE_TTL_MS : ADC_FAILED_TTL_MS
         };
       }
       return false;
@@ -559,7 +580,8 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
       email: decoded.email || null,
       emailVerified: decoded.email_verified === true,
       name: (decoded.name as string) || null,
-      claims: decoded as unknown as Record<string, unknown>
+      claims: decoded as unknown as Record<string, unknown>,
+      signInProvider: extractSignInProviderFromClaims(decoded as unknown as Record<string, unknown>)
     };
   }
   if (app && source === 'adc' && isAdminSdkConfigured()) {
@@ -571,7 +593,8 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
         email: decoded.email || null,
         emailVerified: decoded.email_verified === true,
         name: (decoded.name as string) || null,
-        claims: decoded as unknown as Record<string, unknown>
+        claims: decoded as unknown as Record<string, unknown>,
+        signInProvider: extractSignInProviderFromClaims(decoded as unknown as Record<string, unknown>)
       };
     } catch (err) {
       // If ADC only has Firestore IAM (roles/datastore.user) without Identity Toolkit Auth Admin IAM,
@@ -647,7 +670,8 @@ export async function verifyCallerFirebaseIdToken(idToken: string): Promise<Veri
     email: typeof payload.email === 'string' ? payload.email : null,
     emailVerified: payload.email_verified === true,
     name: typeof payload.name === 'string' ? payload.name : null,
-    claims: payload
+    claims: payload,
+    signInProvider: extractSignInProviderFromClaims(payload)
   };
 }
 

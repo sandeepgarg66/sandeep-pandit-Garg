@@ -3,11 +3,21 @@ import type { AdminAuditLog, NotificationAnnouncement, UserAccount, UserRole } f
 import {
   ROLE_ACTIONS,
   isRootOwnerEmail,
+  isVerifiedRootOwner,
   validateRoleChangeRequest,
   validateStatusChangeRequest,
   type RoleActionId
 } from '../src/lib/roleManagementRules.ts';
-import { RoleStoreHttpError, type RoleStoreAdapter, type VerifiedCallerToken } from './firebaseAdmin.ts';
+import {
+  extractSignInProviderFromClaims,
+  type BootstrapOwnerProjectScope
+} from '../src/lib/bootstrapOwner.ts';
+import {
+  RoleStoreHttpError,
+  loadFirebaseConfig,
+  type RoleStoreAdapter,
+  type VerifiedCallerToken
+} from './firebaseAdmin.ts';
 
 export class RoleServiceHttpError extends Error {
   status: number;
@@ -17,18 +27,56 @@ export class RoleServiceHttpError extends Error {
   }
 }
 
+function resolveEffectiveProjectScope(
+  explicitScope?: BootstrapOwnerProjectScope | null
+): BootstrapOwnerProjectScope | null {
+  if (explicitScope !== undefined) {
+    return explicitScope;
+  }
+  try {
+    return loadFirebaseConfig();
+  } catch {
+    return null;
+  }
+}
+
+function resolveTokenSignInProvider(callerToken: VerifiedCallerToken): string | null {
+  if (typeof callerToken.signInProvider === 'string' && callerToken.signInProvider.trim()) {
+    return callerToken.signInProvider.trim();
+  }
+  return extractSignInProviderFromClaims(callerToken.claims);
+}
+
+function isCallerVerifiedBootstrapOwner(
+  callerToken: VerifiedCallerToken,
+  projectScope: BootstrapOwnerProjectScope | null
+): boolean {
+  return isVerifiedRootOwner(
+    {
+      email: callerToken.email,
+      emailVerified: callerToken.emailVerified,
+      signInProvider: resolveTokenSignInProvider(callerToken)
+    },
+    projectScope
+  );
+}
+
 async function resolveVerifiedCallerAdmin(
   callerToken: VerifiedCallerToken,
-  store: RoleStoreAdapter
+  store: RoleStoreAdapter,
+  projectScope?: BootstrapOwnerProjectScope | null
 ): Promise<{
   uid: string;
   email: string | null;
   name: string;
   role: string | null;
   accountStatus: string;
+  signInProvider: string | null;
 }> {
+  const effectiveScope = resolveEffectiveProjectScope(projectScope);
   const callerRecord = await store.getUser(callerToken.uid);
-  const callerIsOwner = isRootOwnerEmail(callerToken.email) && callerToken.emailVerified;
+  const signInProvider = resolveTokenSignInProvider(callerToken);
+  const callerIsOwner = isCallerVerifiedBootstrapOwner(callerToken, effectiveScope);
 
   // Never trust client-provided role fields or unsigned requests; check trusted server/DB state
   const authoritativeRole = callerIsOwner ? 'admin' : callerRecord?.role || null;
@@ -46,13 +94,15 @@ async function resolveVerifiedCallerAdmin(
     email: callerToken.email,
     name: callerRecord?.displayName || callerRecord?.name || callerToken.name || callerToken.email || 'Admin',
     role: authoritativeRole,
-    accountStatus: authoritativeStatus
+    accountStatus: authoritativeStatus,
+    signInProvider
   };
 }
 
 export async function resolveVerifiedEducator(
   callerToken: VerifiedCallerToken,
-  store: RoleStoreAdapter
+  store: RoleStoreAdapter,
+  projectScope?: BootstrapOwnerProjectScope | null
 ): Promise<{
   uid: string;
   email: string | null;
@@ -60,8 +110,9 @@ export async function resolveVerifiedEducator(
   role: 'admin' | 'teacher';
   accountStatus: string;
 }> {
+  const effectiveScope = resolveEffectiveProjectScope(projectScope);
   const callerRecord = await store.getUser(callerToken.uid);
-  const callerIsOwner = isRootOwnerEmail(callerToken.email) && callerToken.emailVerified;
+  const callerIsOwner = isCallerVerifiedBootstrapOwner(callerToken, effectiveScope);
 
   if (callerIsOwner) {
     return {
@@ -161,6 +212,7 @@ export async function executeChangeRole(params: {
     confirmAdminPrivilegeChange?: boolean;
   };
   ipAddress?: string;
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): Promise<{
   success: true;
   targetUid: string;
@@ -170,7 +222,8 @@ export async function executeChangeRole(params: {
   auditLog: AdminAuditLog;
 }> {
   const { callerToken, store, body, ipAddress } = params;
-  const caller = await resolveVerifiedCallerAdmin(callerToken, store);
+  const effectiveScope = resolveEffectiveProjectScope(params.projectScope);
+  const caller = await resolveVerifiedCallerAdmin(callerToken, store, effectiveScope);
 
   const targetUid = readRequiredTrimmedString(body?.targetUid, 'Target user UID is required.');
   const cleanReason = readOptionalTrimmedString(body?.reason, 'reason');
@@ -189,12 +242,14 @@ export async function executeChangeRole(params: {
       email: caller.email,
       role: caller.role,
       accountStatus: caller.accountStatus,
-      emailVerified: callerToken.emailVerified
+      emailVerified: callerToken.emailVerified,
+      signInProvider: caller.signInProvider
     },
     target,
     newRole: requestedRole,
     allUsers,
-    confirmAdminPrivilegeChange: body.confirmAdminPrivilegeChange
+    confirmAdminPrivilegeChange: body.confirmAdminPrivilegeChange,
+    projectScope: effectiveScope
   });
 
   if (!validation.allowed) {
@@ -329,6 +384,7 @@ export async function executeChangeStatus(params: {
     reason?: string;
   };
   ipAddress?: string;
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): Promise<{
   success: true;
   targetUid: string;
@@ -337,7 +393,8 @@ export async function executeChangeStatus(params: {
   auditLog: AdminAuditLog;
 }> {
   const { callerToken, store, body, ipAddress } = params;
-  const caller = await resolveVerifiedCallerAdmin(callerToken, store);
+  const effectiveScope = resolveEffectiveProjectScope(params.projectScope);
+  const caller = await resolveVerifiedCallerAdmin(callerToken, store, effectiveScope);
 
   const targetUid = readRequiredTrimmedString(
     body?.targetUid,
@@ -361,11 +418,13 @@ export async function executeChangeStatus(params: {
       email: caller.email,
       role: caller.role,
       accountStatus: caller.accountStatus,
-      emailVerified: callerToken.emailVerified
+      emailVerified: callerToken.emailVerified,
+      signInProvider: caller.signInProvider
     },
     target,
     newStatus,
-    allUsers
+    allUsers,
+    projectScope: effectiveScope
   });
 
   if (!validation.allowed) {
@@ -452,6 +511,7 @@ export async function executeReviewTeacherRequest(params: {
     confirmAdminPrivilegeChange?: boolean;
   };
   ipAddress?: string;
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): Promise<{
   success: true;
   targetUid: string;
@@ -461,7 +521,8 @@ export async function executeReviewTeacherRequest(params: {
   auditLog: AdminAuditLog;
 }> {
   const { callerToken, store, body, ipAddress } = params;
-  const caller = await resolveVerifiedCallerAdmin(callerToken, store);
+  const effectiveScope = resolveEffectiveProjectScope(params.projectScope);
+  const caller = await resolveVerifiedCallerAdmin(callerToken, store, effectiveScope);
 
   const targetUid = readRequiredTrimmedString(body?.targetUid, 'Target UID and decision are required.');
   const cleanReason = readOptionalTrimmedString(body?.reason, 'reason');
@@ -541,12 +602,14 @@ export async function executeReviewTeacherRequest(params: {
       email: caller.email,
       role: caller.role,
       accountStatus: caller.accountStatus,
-      emailVerified: callerToken.emailVerified
+      emailVerified: callerToken.emailVerified,
+      signInProvider: caller.signInProvider
     },
     target,
     newRole,
     allUsers,
-    confirmAdminPrivilegeChange: decision === 'assign_admin' ? body.confirmAdminPrivilegeChange : true
+    confirmAdminPrivilegeChange: decision === 'assign_admin' ? body.confirmAdminPrivilegeChange : true,
+    projectScope: effectiveScope
   });
 
   if (!validation.allowed) {
@@ -648,9 +711,11 @@ export async function executeDeleteUserAccount(params: {
     reason?: string;
   };
   ipAddress?: string;
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): Promise<{ success: true; targetUid: string; auditLog: AdminAuditLog }> {
   const { callerToken, store, body, ipAddress } = params;
-  const caller = await resolveVerifiedCallerAdmin(callerToken, store);
+  const effectiveScope = resolveEffectiveProjectScope(params.projectScope);
+  const caller = await resolveVerifiedCallerAdmin(callerToken, store, effectiveScope);
 
   if (body?.confirmDelete !== true) {
     throw new RoleServiceHttpError(400, 'Explicit destructive confirmation is required to delete a user account.');
@@ -669,7 +734,7 @@ export async function executeDeleteUserAccount(params: {
     throw new RoleServiceHttpError(404, 'Target user not found.');
   }
 
-  if (isRootOwnerEmail(target.email)) {
+  if (isRootOwnerEmail(target.email, effectiveScope)) {
     throw new RoleServiceHttpError(403, 'Protected Account: The platform owner recovery account cannot be deleted.');
   }
 
@@ -737,11 +802,13 @@ export async function executeDeleteUserAccount(params: {
 export async function executeGetAuthMetadata(params: {
   callerToken: VerifiedCallerToken;
   store: RoleStoreAdapter;
+  projectScope?: BootstrapOwnerProjectScope | null;
 }): Promise<{
   adminSdkConfigured: boolean;
   metadata: Record<string, { lastSignInTime?: string; creationTime?: string }>;
 }> {
-  await resolveVerifiedCallerAdmin(params.callerToken, params.store);
+  const effectiveScope = resolveEffectiveProjectScope(params.projectScope);
+  await resolveVerifiedCallerAdmin(params.callerToken, params.store, effectiveScope);
   if (!params.store.listAuthMetadata) {
     return { adminSdkConfigured: false, metadata: {} };
   }

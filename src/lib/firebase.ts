@@ -26,6 +26,11 @@ import { getFirestoreInitSettings } from './firestoreResilience';
 // Initialize Firebase App with provisioned credentials (do not replace project)
 const app = initializeApp(firebaseConfig);
 
+export const firebaseProjectScope = Object.freeze({
+  projectId: firebaseConfig.projectId,
+  databaseId: firebaseConfig.firestoreDatabaseId
+});
+
 // CRITICAL: Must pass firebaseConfig.firestoreDatabaseId to Firestore initialization
 function createFirestoreClient(): Firestore {
   try {

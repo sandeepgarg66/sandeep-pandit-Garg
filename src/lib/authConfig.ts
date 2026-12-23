@@ -1,15 +1,40 @@
 import type { TeacherProfile, UserAccount, UserRole } from '../types/quiz.ts';
+import {
+  extractSignInProviderFromClaims,
+  isBootstrapOwnerEmail,
+  isSparkBootstrapScope,
+  isVerifiedBootstrapOwner,
+  resolveBootstrapOwnerEmail,
+  resolveBootstrapOwnerPolicy,
+  type BootstrapOwnerCandidate,
+  type BootstrapOwnerPolicy,
+  type BootstrapOwnerProjectScope
+} from './bootstrapOwner.ts';
 
-export const ROOT_OWNER_EMAIL = 'sandeepgarg6375494692@gmail.com';
+export {
+  extractSignInProviderFromClaims,
+  isSparkBootstrapScope,
+  resolveBootstrapOwnerEmail,
+  resolveBootstrapOwnerPolicy,
+  type BootstrapOwnerCandidate,
+  type BootstrapOwnerPolicy,
+  type BootstrapOwnerProjectScope
+};
 
-export function isRootOwnerEmail(email?: string | null): boolean {
-  return (email || '').trim().toLowerCase() === ROOT_OWNER_EMAIL;
+export const ROOT_OWNER_EMAIL: string = resolveBootstrapOwnerEmail() ?? '';
+
+export function isRootOwnerEmail(
+  email?: string | null,
+  scope?: BootstrapOwnerProjectScope | null
+): boolean {
+  return isBootstrapOwnerEmail(email, scope);
 }
 
 export function isVerifiedRootOwner(
-  user?: { email?: string | null; emailVerified?: boolean | null } | null
+  user?: BootstrapOwnerCandidate | null,
+  scope?: BootstrapOwnerProjectScope | null
 ): boolean {
-  return Boolean(user && isRootOwnerEmail(user.email) && user.emailVerified === true);
+  return isVerifiedBootstrapOwner(user, scope);
 }
 
 /**

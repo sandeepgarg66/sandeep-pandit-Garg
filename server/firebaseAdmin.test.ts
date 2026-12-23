@@ -490,4 +490,53 @@ test('does not log raw credential contents or secret probe error strings', async
   assert.equal(combined.includes('SECRET_PROBE_CANARY_ABC'), false);
 });
 
+test('managed ADC IAM denial logs once at info level without error keywords and resets after recovery', async () => {
+  const infos: string[] = [];
+  const warns: string[] = [];
+  const origInfo = console.info;
+  const origWarn = console.warn;
+  console.info = (...args: unknown[]) => {
+    infos.push(args.map(a => String(a)).join(' '));
+  };
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map(a => String(a)).join(' '));
+  };
+  try {
+    await withTempEnv(
+      {
+        FIREBASE_SERVICE_ACCOUNT_JSON: undefined,
+        K_SERVICE: 'ais-dev-test-service',
+        VERCEL: undefined,
+        VERCEL_ENV: undefined,
+        VERCEL_URL: undefined
+      },
+      async () => {
+        const deny = async () => {
+          const err = new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.');
+          (err as Error & { code: number }).code = 7;
+          throw err;
+        };
+
+        assert.equal(await verifyAdminSdkReadiness({ forceRefresh: true, probeDb: deny }), false);
+        assert.equal(await verifyAdminSdkReadiness({ forceRefresh: true, probeDb: deny }), false);
+        assert.equal(isAdminSdkConfigured(), false);
+        assert.equal(infos.length, 1);
+        assert.equal(warns.length, 0);
+        assert.doesNotMatch(infos[0], /permission_denied|failed/i);
+
+        // Once access succeeds, notice state resets so a future denial logs again
+        assert.equal(
+          await verifyAdminSdkReadiness({ forceRefresh: true, probeDb: async () => true }),
+          true
+        );
+        assert.equal(await verifyAdminSdkReadiness({ forceRefresh: true, probeDb: deny }), false);
+        assert.equal(infos.length, 2);
+      }
+    );
+  } finally {
+    console.info = origInfo;
+    console.warn = origWarn;
+  }
+});
+
 

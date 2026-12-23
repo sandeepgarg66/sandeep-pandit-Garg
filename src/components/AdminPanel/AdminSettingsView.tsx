@@ -7,10 +7,10 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
-import { isVerifiedRootOwner } from '../../lib/roleManagementRules';
+import { isRootOwnerEmail, resolveBootstrapOwnerEmail } from '../../lib/authConfig';
 
 export const AdminSettingsView: React.FC = () => {
-  const { platformSettings, updatePlatformSettings, firebaseUser, allUsers, promoteUserToAdmin, revokeAdminRole } = useQuiz();
+  const { platformSettings, updatePlatformSettings, firebaseUser, isVerifiedPlatformOwner, allUsers, promoteUserToAdmin, revokeAdminRole } = useQuiz();
 
   const [oneAttempt, setOneAttempt] = useState(platformSettings.enforceOneAttempt);
   const [optionE, setOptionE] = useState(platformSettings.enforceOptionE);
@@ -36,7 +36,8 @@ export const AdminSettingsView: React.FC = () => {
     platformSettings.sessionTimeoutMinutes
   ]);
 
-  const isPlatformOwner = isVerifiedRootOwner(firebaseUser);
+  const isPlatformOwner = isVerifiedPlatformOwner;
+  const configuredOwnerEmail = resolveBootstrapOwnerEmail();
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,7 +102,7 @@ export const AdminSettingsView: React.FC = () => {
                   Owner-Only Administrator Management
                 </h3>
                 <span className="text-[10px] text-amber-300 font-mono">
-                  Restricted to Platform Owner: sandeepgarg6375494692@gmail.com
+                  Restricted to Platform Owner: {configuredOwnerEmail || 'Configured Admin Only'}
                 </span>
               </div>
             </div>
@@ -143,7 +144,7 @@ export const AdminSettingsView: React.FC = () => {
                   </tr>
                 ) : (
                   allUsers.map((u) => {
-                    const isOwnerSelf = u.email === 'sandeepgarg6375494692@gmail.com';
+                    const isOwnerSelf = isRootOwnerEmail(u.email);
                     return (
                       <tr key={u.uid} className="hover:bg-white/5 transition">
                         <td className="px-4 py-3 font-bold text-white">
