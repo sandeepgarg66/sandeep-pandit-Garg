@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Trophy, Flame, Award, ChevronUp, ChevronDown, Minus, Crown, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { LeaderboardEntry } from '../types/quiz';
@@ -17,6 +17,10 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
     dailyLeaderboard,
     weeklyLeaderboard,
     globalLeaderboard,
+    leaderboardPeriodStatus,
+    leaderboardPeriodError,
+    leaderboardPeriodComplete,
+    ensureLeaderboardPeriodLoaded,
     setActiveSection,
     studentProfile,
     dataLoading,
@@ -26,12 +30,20 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
   } = useQuiz();
   const [activeTab, setActiveTab] = useState<'daily' | 'weekly' | 'global'>('global');
 
+  useEffect(() => {
+    void ensureLeaderboardPeriodLoaded(activeTab);
+  }, [activeTab, ensureLeaderboardPeriodLoaded]);
+
   const currentList =
     activeTab === 'daily'
       ? dailyLeaderboard
       : activeTab === 'weekly'
       ? weeklyLeaderboard
       : globalLeaderboard;
+  const activePeriodStatus = leaderboardPeriodStatus[activeTab];
+  const activePeriodError = leaderboardPeriodError[activeTab];
+  const isPeriodLoading = activePeriodStatus === 'loading' || (activePeriodStatus === 'idle' && dataLoading);
+  const effectiveError = activePeriodError || (activeTab === 'global' ? dataError : null);
 
   const getRankBadgeStyle = (rank: number) => {
     switch (rank) {
@@ -78,7 +90,7 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
               Shinobi Leaderboard Arena
             </h2>
             <p className="text-xs text-slate-400 mt-1 break-words leading-relaxed">
-              Top 10 aspirants ranked by verified published test scores. Private practice scores are strictly excluded from Global standings.
+              Independent Top 10 rankings for Daily, Weekly, and Global Lifetime points (cached per period to conserve daily reads). For your exact rank on every test you attempted, open <strong className="text-slate-200">My Previous Ranks</strong>.
             </p>
           </div>
 
@@ -134,13 +146,13 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
         </div>
 
         {/* Loading, Error, Empty, or Loaded Leaderboard Display */}
-        {dataLoading && currentList.length === 0 ? (
+        {isPeriodLoading && currentList.length === 0 ? (
           <div className="glass-card p-10 rounded-3xl border border-white/10 space-y-4 animate-pulse">
             <div className="h-6 w-48 rounded bg-white/10" />
             <div className="h-24 w-full rounded-2xl bg-white/5" />
             <div className="h-24 w-full rounded-2xl bg-white/5" />
           </div>
-        ) : dataError && currentList.length === 0 ? (
+        ) : (activePeriodStatus === 'error' || effectiveError) && currentList.length === 0 ? (
           <div className="glass-card p-10 rounded-3xl border border-rose-500/30 bg-rose-950/10 text-center max-w-xl mx-auto my-6 space-y-4">
             <div className="w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mx-auto">
               <AlertTriangle className="w-7 h-7" />
@@ -154,12 +166,18 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
               <p className="text-xs text-rose-200/80 leading-relaxed max-w-md mx-auto">
                 {dataErrorType === 'permission_or_auth'
                   ? 'रैंकिंग देखने के लिए कृपया पुनः साइन इन करें। (Please sign in again to view rankings.)'
-                  : sanitizeStudentFacingError(dataError, PUBLIC_LEADERBOARD_UNAVAILABLE_MESSAGE)}
+                  : sanitizeStudentFacingError(effectiveError, PUBLIC_LEADERBOARD_UNAVAILABLE_MESSAGE)}
               </p>
             </div>
             <button
               type="button"
-              onClick={retryLoadData}
+              onClick={() => {
+                if (activeTab === 'global') {
+                  retryLoadData();
+                } else {
+                  void ensureLeaderboardPeriodLoaded(activeTab, { forceRefresh: true });
+                }
+              }}
               className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition inline-flex items-center gap-2 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -182,6 +200,17 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
           </div>
         ) : (
           <>
+            {!leaderboardPeriodComplete[activeTab] && (
+              <div
+                role="status"
+                className="mb-4 p-3 rounded-2xl border border-amber-500/30 bg-amber-950/20 text-xs text-amber-200 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                <span>
+                  बहुत अधिक सक्रिय प्रविष्टियों के कारण यह सूची आंशिक है / Partial snapshot shown because this active period exceeded the free-tier scan limit.
+                </span>
+              </div>
+            )}
             {/* Podium Top 3 Spotlight */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
               {currentList.slice(0, 3).map((student, idx) => {

@@ -140,11 +140,21 @@ import {
   fetchRealPYQs,
   fetchRealPlatformSettings,
   fetchLeaderboardEntries,
+  fetchLeaderboardPeriodEntries,
+  fetchPersonalGlobalRankForUser,
+  invalidatePublicLeaderboardCache,
   computeLeaderboardsFromDocs,
   computeRealLeaderboards,
   fetchRealUsers,
   normalizeTestRecord
 } from '../lib/productionDataService';
+import {
+  computeLeaderboardPeriodCutoffs,
+  normalizeLeaderboardDocForPeriod,
+  shouldLoadLeaderboardForSection,
+  type LeaderboardPeriod,
+  type PersonalGlobalRankStatus
+} from '../lib/leaderboardFetch';
 import {
   DEFAULT_QUESTION_MARKS,
   calculateTestTotalMarks,
@@ -236,6 +246,15 @@ interface QuizContextType {
   dailyLeaderboard: LeaderboardEntry[];
   weeklyLeaderboard: LeaderboardEntry[];
   globalLeaderboard: LeaderboardEntry[];
+  leaderboardPeriodStatus: Record<LeaderboardPeriod, 'idle' | 'loading' | 'ready' | 'error'>;
+  leaderboardPeriodError: Record<LeaderboardPeriod, string | null>;
+  leaderboardPeriodComplete: Record<LeaderboardPeriod, boolean>;
+  personalGlobalRankStatus: PersonalGlobalRankStatus;
+  isCurrentUserInGlobalTop10: boolean;
+  ensureLeaderboardPeriodLoaded: (
+    period: LeaderboardPeriod,
+    options?: { forceRefresh?: boolean; settingsOverride?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'> }
+  ) => Promise<void>;
   teachers: TeacherProfile[];
   auditLogs: AdminAuditLog[];
   notifications: NotificationAnnouncement[];
@@ -475,6 +494,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [dailyLeaderboardState, setDailyLeaderboardState] = useState<LeaderboardEntry[]>([]);
   const [weeklyLeaderboardState, setWeeklyLeaderboardState] = useState<LeaderboardEntry[]>([]);
   const [globalLeaderboardState, setGlobalLeaderboardState] = useState<LeaderboardEntry[]>([]);
+  const [leaderboardPeriodStatus, setLeaderboardPeriodStatus] = useState<
+    Record<LeaderboardPeriod, 'idle' | 'loading' | 'ready' | 'error'>
+  >({ daily: 'idle', weekly: 'idle', global: 'idle' });
+  const [leaderboardPeriodError, setLeaderboardPeriodError] = useState<
+    Record<LeaderboardPeriod, string | null>
+  >({ daily: null, weekly: null, global: null });
+  const [leaderboardPeriodComplete, setLeaderboardPeriodComplete] = useState<
+    Record<LeaderboardPeriod, boolean>
+  >({ daily: true, weekly: true, global: true });
+  const [personalGlobalRankStatus, setPersonalGlobalRankStatus] =
+    useState<PersonalGlobalRankStatus>('idle');
+  const [isCurrentUserInGlobalTop10, setIsCurrentUserInGlobalTop10] = useState<boolean>(false);
 
   const [dataLoading, setDataLoading] = useState<boolean>(true);
   const [dataError, setDataError] = useState<string | null>(null);
@@ -490,6 +521,15 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const autoSubmitAttemptedRef = useRef<boolean>(false);
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
+  const leaderboardLoadedKeyRef = useRef<string | null>(null);
+  const leaderboardPeriodStatusRef = useRef(leaderboardPeriodStatus);
+  leaderboardPeriodStatusRef.current = leaderboardPeriodStatus;
+  const globalRankFetchKeyRef = useRef<string | null>(null);
+  const personalRankEpochRef = useRef<number>(0);
+  const studentProfileRef = useRef<StudentProfile>(studentProfile);
+  studentProfileRef.current = studentProfile;
+  const activeSectionRef = useRef<string>(activeSection);
+  activeSectionRef.current = activeSection;
   const lastAuthUidRef = useRef<string | null>(null);
   const authEpochRef = useRef<number>(0);
   const lastAuthTokenKeyRef = useRef<string | null>(null);
@@ -526,6 +566,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, [retryExamServerCheck]);
 
   const retryLoadData = useCallback(() => {
+    invalidatePublicLeaderboardCache();
+    globalRankFetchKeyRef.current = null;
+    leaderboardLoadedKeyRef.current = null;
+    setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
+    setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
+    setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
+    setIsCurrentUserInGlobalTop10(false);
+    setPersonalGlobalRankStatus('idle');
     setReloadCounter(c => c + 1);
     void retryExamServerCheck();
   }, [retryExamServerCheck]);
@@ -664,16 +712,37 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       try {
         let publishedLoadError: unknown = null;
-        const [publishedResult, lbDocs, realSubjects, realPyqs, fetchedSettings] = await Promise.all([
+        const shouldFetchLbNow =
+          isAdminAccessAllowed || shouldLoadLeaderboardForSection(activeSectionRef.current);
+        const lbLoadKey = `${firebaseUser?.uid || 'anon'}|${reloadCounter}`;
+        let lbFetchedSuccessfully = false;
+        const [publishedResult, globalLbResult, realSubjects, realPyqs, fetchedSettings] = await Promise.all([
           fetchPublishedTestsWithMeta().catch(err => {
             publishedLoadError = err;
             return { tests: [] as Test[], fromCache: false };
           }),
-          fetchLeaderboardEntries().catch(() => [] as LeaderboardEntryDoc[]),
+          shouldFetchLbNow
+            ? fetchLeaderboardPeriodEntries('global', {
+                settings: platformSettingsRef.current
+              })
+                .then(res => {
+                  lbFetchedSuccessfully = true;
+                  return res;
+                })
+                .catch(err => {
+                  setLeaderboardPeriodStatus(prev => ({ ...prev, global: 'error' }));
+                  setLeaderboardPeriodError(prev => ({
+                    ...prev,
+                    global: sanitizeStudentFacingError(err, 'Unable to load leaderboard right now.')
+                  }));
+                  return null;
+                })
+            : Promise.resolve(null),
           fetchRealSubjects().catch(() => [] as SubjectItem[]),
           fetchRealPYQs().catch(() => [] as PYQSet[]),
           fetchRealPlatformSettings().catch(() => null)
         ]);
+        const lbDocs = globalLbResult ? globalLbResult.rawDocs : null;
         if (!isMounted) return;
         const publishedTests = publishedResult.tests;
         let resolvedFromCache = publishedResult.fromCache;
@@ -713,25 +782,48 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
         setPYQs(realPyqs || []);
 
-        latestLeaderboardDocsRef.current = lbDocs || [];
-        const computedBoards = computeLeaderboardsFromDocs(lbDocs || [], effectiveSettings);
-        latestRankMapRef.current = computedBoards.rankByStudentId;
-        setDailyLeaderboardState(computedBoards.daily);
-        setWeeklyLeaderboardState(computedBoards.weekly);
-        setGlobalLeaderboardState(computedBoards.global);
+        if (globalLbResult !== null && lbFetchedSuccessfully) {
+          leaderboardLoadedKeyRef.current = lbLoadKey;
+          latestLeaderboardDocsRef.current = globalLbResult.rawDocs;
+          const cutoffs = computeLeaderboardPeriodCutoffs(effectiveSettings);
+          const nextRankMap: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+          for (const raw of globalLbResult.rawDocs) {
+            const norm = normalizeLeaderboardDocForPeriod(raw, cutoffs);
+            const gRank = globalLbResult.rankByStudentId[norm.studentId];
+            if (gRank) {
+              nextRankMap[norm.studentId] = {
+                globalRank: gRank,
+                dailyPoints: norm.dailyPoints,
+                weeklyPoints: norm.weeklyPoints
+              };
+            }
+          }
+          latestRankMapRef.current = nextRankMap;
+          setGlobalLeaderboardState(globalLbResult.entries);
+          setLeaderboardPeriodComplete(prev => ({ ...prev, global: globalLbResult.complete }));
+          setLeaderboardPeriodStatus(prev => ({ ...prev, global: 'ready' }));
+          setLeaderboardPeriodError(prev => ({ ...prev, global: null }));
 
-        if (firebaseUser?.uid && computedBoards.rankByStudentId[firebaseUser.uid]) {
-          const standing = computedBoards.rankByStudentId[firebaseUser.uid];
-          setStudentProfile(prev =>
-            prev.uid === firebaseUser.uid
-              ? {
-                  ...prev,
-                  currentGlobalRank: standing.globalRank,
-                  currentDailyPoints: standing.dailyPoints,
-                  currentWeeklyPoints: standing.weeklyPoints
-                }
-              : prev
-          );
+          if (firebaseUser?.uid) {
+            const standing = nextRankMap[firebaseUser.uid];
+            if (standing) {
+              globalRankFetchKeyRef.current = `${firebaseUser.uid}|${reloadCounter}|top10`;
+              setIsCurrentUserInGlobalTop10(true);
+              setPersonalGlobalRankStatus('ready');
+              setStudentProfile(prev =>
+                prev.uid === firebaseUser.uid
+                  ? {
+                      ...prev,
+                      currentGlobalRank: standing.globalRank,
+                      currentDailyPoints: standing.dailyPoints,
+                      currentWeeklyPoints: standing.weeklyPoints
+                    }
+                  : prev
+              );
+            } else {
+              setIsCurrentUserInGlobalTop10(false);
+            }
+          }
         }
 
         if (!isAdminAccessAllowed) {
@@ -774,8 +866,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           if (!isAdminLoadStillValid()) return;
           const realStudents = await fetchRealStudents({
             attempts: allAttempts || [],
-            rankByStudentId: computedBoards.rankByStudentId,
-            leaderboardDocs: lbDocs || []
+            rankByStudentId: latestRankMapRef.current,
+            leaderboardDocs: lbDocs || latestLeaderboardDocsRef.current
           });
           if (!isAdminLoadStillValid()) return;
           const usingFallback = !(realTests && realTests.length > 0);
@@ -796,9 +888,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setAdminAllAttempts(allAttempts || []);
           if (allAttempts && allAttempts.length > 0 && (!lbDocs || lbDocs.length === 0)) {
             const fallbackBoards = computeRealLeaderboards(allAttempts, effectiveSettings);
-            setDailyLeaderboardState(fallbackBoards.daily);
-            setWeeklyLeaderboardState(fallbackBoards.weekly);
             setGlobalLeaderboardState(fallbackBoards.global);
+            setDailyLeaderboardState(prev => (prev.length === 0 ? fallbackBoards.daily : prev));
+            setWeeklyLeaderboardState(prev => (prev.length === 0 ? fallbackBoards.weekly : prev));
           }
         } else if (
           verifiedRole === 'teacher' &&
@@ -876,6 +968,159 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, [verifiedRole, teacherStatus, accountStatus, firebaseUser?.uid, reloadCounter]);
 
+  const ensureLeaderboardPeriodLoaded = useCallback(
+    async (
+      period: LeaderboardPeriod,
+      options?: {
+        forceRefresh?: boolean;
+        settingsOverride?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>;
+      }
+    ) => {
+      if (!options?.forceRefresh && leaderboardPeriodStatusRef.current[period] === 'ready') {
+        return;
+      }
+      const effectEpoch = authEpochRef.current;
+      const effectUid = firebaseUser?.uid || null;
+      const effectiveSettings = options?.settingsOverride || platformSettingsRef.current;
+
+      setLeaderboardPeriodStatus(prev => ({ ...prev, [period]: 'loading' }));
+      setLeaderboardPeriodError(prev => ({ ...prev, [period]: null }));
+
+      try {
+        const res = await fetchLeaderboardPeriodEntries(period, {
+          settings: effectiveSettings,
+          forceRefresh: options?.forceRefresh
+        });
+        if (authEpochRef.current !== effectEpoch) return;
+
+        if (period === 'daily') {
+          setDailyLeaderboardState(res.entries);
+        } else if (period === 'weekly') {
+          setWeeklyLeaderboardState(res.entries);
+        } else {
+          leaderboardLoadedKeyRef.current = `${effectUid || 'anon'}|${reloadCounter}`;
+          latestLeaderboardDocsRef.current = res.rawDocs;
+          const cutoffs = computeLeaderboardPeriodCutoffs(effectiveSettings);
+          const nextRankMap: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+          for (const raw of res.rawDocs) {
+            const norm = normalizeLeaderboardDocForPeriod(raw, cutoffs);
+            const gRank = res.rankByStudentId[norm.studentId];
+            if (gRank) {
+              nextRankMap[norm.studentId] = {
+                globalRank: gRank,
+                dailyPoints: norm.dailyPoints,
+                weeklyPoints: norm.weeklyPoints
+              };
+            }
+          }
+          latestRankMapRef.current = nextRankMap;
+          setGlobalLeaderboardState(res.entries);
+
+          if (effectUid) {
+            const standing = nextRankMap[effectUid];
+            if (standing) {
+              globalRankFetchKeyRef.current = `${effectUid}|${reloadCounter}|top10`;
+              setIsCurrentUserInGlobalTop10(true);
+              setPersonalGlobalRankStatus('ready');
+              setStudentProfile(prev =>
+                prev.uid === effectUid
+                  ? {
+                      ...prev,
+                      currentGlobalRank: standing.globalRank,
+                      currentDailyPoints: standing.dailyPoints,
+                      currentWeeklyPoints: standing.weeklyPoints
+                    }
+                  : prev
+              );
+            } else {
+              setIsCurrentUserInGlobalTop10(false);
+            }
+          }
+        }
+        setLeaderboardPeriodComplete(prev => ({ ...prev, [period]: res.complete }));
+        setLeaderboardPeriodStatus(prev => ({ ...prev, [period]: 'ready' }));
+        setLeaderboardPeriodError(prev => ({ ...prev, [period]: null }));
+      } catch (err) {
+        if (authEpochRef.current !== effectEpoch) return;
+        setLeaderboardPeriodStatus(prev => ({ ...prev, [period]: 'error' }));
+        setLeaderboardPeriodError(prev => ({
+          ...prev,
+          [period]: sanitizeStudentFacingError(err, 'Unable to load leaderboard right now.')
+        }));
+      }
+    },
+    [firebaseUser?.uid, reloadCounter]
+  );
+
+  // Lazy-load cached Global Top-10 leaderboard only when entering a section that displays it.
+  // Daily and Weekly leaderboards load independently only when their respective tabs are opened.
+  useEffect(() => {
+    if (!shouldLoadLeaderboardForSection(activeSection)) return;
+    const lbLoadKey = `${firebaseUser?.uid || 'anon'}|${reloadCounter}`;
+    if (leaderboardLoadedKeyRef.current === lbLoadKey) return;
+    void ensureLeaderboardPeriodLoaded('global');
+  }, [activeSection, firebaseUser?.uid, reloadCounter, ensureLeaderboardPeriodLoaded]);
+
+  // Resolve exact personal global rank via getCountFromServer ONLY when authenticated user
+  // is outside Global Top 10 and has verified attempts/points on a leaderboard-aware section.
+  useEffect(() => {
+    const uid = firebaseUser?.uid || null;
+    if (!uid) return;
+    if (!shouldLoadLeaderboardForSection(activeSection)) return;
+    if (leaderboardPeriodStatus.global !== 'ready') return;
+    if (isCurrentUserInGlobalTop10) return;
+    if (studentProfile.uid !== uid) return;
+
+    const hasVerifiedActivity =
+      studentProfile.totalTestsAttempted > 0 || studentProfile.lifetimePoints > 0;
+    if (!hasVerifiedActivity) {
+      setPersonalGlobalRankStatus('ready');
+      setStudentProfile(prev =>
+        prev.uid === uid && prev.currentGlobalRank !== 0 ? { ...prev, currentGlobalRank: 0 } : prev
+      );
+      return;
+    }
+
+    const fetchKey = `${uid}|${reloadCounter}|${studentProfile.totalTestsAttempted}|${studentProfile.lifetimePoints}`;
+    if (globalRankFetchKeyRef.current === fetchKey) return;
+
+    let cancelled = false;
+    const effectEpoch = authEpochRef.current;
+    const rankEpoch = ++personalRankEpochRef.current;
+    setPersonalGlobalRankStatus('loading');
+
+    fetchPersonalGlobalRankForUser(uid)
+      .then(exactRank => {
+        if (cancelled || authEpochRef.current !== effectEpoch || personalRankEpochRef.current !== rankEpoch) {
+          return;
+        }
+        globalRankFetchKeyRef.current = fetchKey;
+        setStudentProfile(prev =>
+          prev.uid === uid ? { ...prev, currentGlobalRank: exactRank ?? 0 } : prev
+        );
+        setPersonalGlobalRankStatus('ready');
+      })
+      .catch(() => {
+        if (cancelled || authEpochRef.current !== effectEpoch || personalRankEpochRef.current !== rankEpoch) {
+          return;
+        }
+        setPersonalGlobalRankStatus('error');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeSection,
+    firebaseUser?.uid,
+    isCurrentUserInGlobalTop10,
+    leaderboardPeriodStatus.global,
+    reloadCounter,
+    studentProfile.lifetimePoints,
+    studentProfile.totalTestsAttempted,
+    studentProfile.uid
+  ]);
+
   // Sync Firebase Auth state, subscribe to live user role/status changes, and fetch candidate data
   useEffect(() => {
     let unsubscribeUserDoc: (() => void) | null = null;
@@ -910,6 +1155,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         accountStatusRef.current = null;
         latestLeaderboardDocsRef.current = [];
         latestRankMapRef.current = {};
+        leaderboardLoadedKeyRef.current = null;
+        globalRankFetchKeyRef.current = null;
+        personalRankEpochRef.current += 1;
+        setIsCurrentUserInGlobalTop10(false);
+        setPersonalGlobalRankStatus('idle');
+        setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
+        setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
+        setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -1206,6 +1459,14 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         accountStatusRef.current = null;
         latestLeaderboardDocsRef.current = [];
         latestRankMapRef.current = {};
+        leaderboardLoadedKeyRef.current = null;
+        globalRankFetchKeyRef.current = null;
+        personalRankEpochRef.current += 1;
+        setIsCurrentUserInGlobalTop10(false);
+        setPersonalGlobalRankStatus('idle');
+        setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
+        setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
+        setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -1406,6 +1667,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       accountStatusRef.current = null;
       latestLeaderboardDocsRef.current = [];
       latestRankMapRef.current = {};
+      leaderboardLoadedKeyRef.current = null;
+      globalRankFetchKeyRef.current = null;
+      personalRankEpochRef.current += 1;
+      invalidatePublicLeaderboardCache();
+      setIsCurrentUserInGlobalTop10(false);
+      setPersonalGlobalRankStatus('idle');
+      setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
+      setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
+      setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
+      setDailyLeaderboardState([]);
+      setWeeklyLeaderboardState([]);
+      setGlobalLeaderboardState([]);
       activeExamTestRef.current = null;
       setActiveExam(createIdleActiveExamState());
       setFirebaseUser(null);
@@ -2111,26 +2384,80 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return nextAttempts;
       });
 
-      fetchLeaderboardEntries()
-        .then(lbDocs => {
+      invalidatePublicLeaderboardCache();
+      globalRankFetchKeyRef.current = null;
+      setIsCurrentUserInGlobalTop10(false);
+      setPersonalGlobalRankStatus('loading');
+      fetchLeaderboardPeriodEntries('global', {
+        settings: platformSettingsRef.current,
+        forceRefresh: true
+      })
+        .then(res => {
           if (!isStillValidCommit()) return;
-          latestLeaderboardDocsRef.current = lbDocs;
-          const computed = computeLeaderboardsFromDocs(lbDocs, platformSettings);
-          latestRankMapRef.current = computed.rankByStudentId;
-          setDailyLeaderboardState(computed.daily);
-          setWeeklyLeaderboardState(computed.weekly);
-          setGlobalLeaderboardState(computed.global);
-          const standing = computed.rankByStudentId[uid];
+          leaderboardLoadedKeyRef.current = `${uid}|${reloadCounter}`;
+          latestLeaderboardDocsRef.current = res.rawDocs;
+          const cutoffs = computeLeaderboardPeriodCutoffs(platformSettingsRef.current);
+          const nextRankMap: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+          for (const raw of res.rawDocs) {
+            const norm = normalizeLeaderboardDocForPeriod(raw, cutoffs);
+            const gRank = res.rankByStudentId[norm.studentId];
+            if (gRank) {
+              nextRankMap[norm.studentId] = {
+                globalRank: gRank,
+                dailyPoints: norm.dailyPoints,
+                weeklyPoints: norm.weeklyPoints
+              };
+            }
+          }
+          latestRankMapRef.current = nextRankMap;
+          setGlobalLeaderboardState(res.entries);
+          setLeaderboardPeriodComplete(prev => ({ ...prev, global: res.complete }));
+          setLeaderboardPeriodStatus(prev => ({ ...prev, global: 'ready' }));
+          setLeaderboardPeriodError(prev => ({ ...prev, global: null }));
+
+          const standing = nextRankMap[uid];
           if (standing) {
-            setStudentProfile(prev => ({
-              ...prev,
-              currentGlobalRank: standing.globalRank,
-              currentDailyPoints: standing.dailyPoints,
-              currentWeeklyPoints: standing.weeklyPoints
-            }));
+            globalRankFetchKeyRef.current = `${uid}|${reloadCounter}|top10`;
+            setIsCurrentUserInGlobalTop10(true);
+            setPersonalGlobalRankStatus('ready');
+            setStudentProfile(prev =>
+              prev.uid === uid
+                ? {
+                    ...prev,
+                    currentGlobalRank: standing.globalRank,
+                    currentDailyPoints: standing.dailyPoints,
+                    currentWeeklyPoints: standing.weeklyPoints
+                  }
+                : prev
+            );
+          } else {
+            const rankEpoch = ++personalRankEpochRef.current;
+            setIsCurrentUserInGlobalTop10(false);
+            fetchPersonalGlobalRankForUser(uid, { forceRefresh: true })
+              .then(exactRank => {
+                if (!isStillValidCommit() || personalRankEpochRef.current !== rankEpoch) return;
+                setStudentProfile(prev =>
+                  prev.uid === uid ? { ...prev, currentGlobalRank: exactRank ?? 0 } : prev
+                );
+                setPersonalGlobalRankStatus('ready');
+              })
+              .catch(() => {
+                if (!isStillValidCommit() || personalRankEpochRef.current !== rankEpoch) return;
+                setPersonalGlobalRankStatus('error');
+              });
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!isStillValidCommit()) return;
+          setPersonalGlobalRankStatus('error');
+        });
+      (['daily', 'weekly'] as const).forEach(period => {
+        if (leaderboardPeriodStatusRef.current[period] === 'ready' || leaderboardPeriodStatusRef.current[period] === 'loading') {
+          void ensureLeaderboardPeriodLoaded(period, { forceRefresh: true });
+        } else {
+          setLeaderboardPeriodStatus(prev => ({ ...prev, [period]: 'idle' }));
+        }
+      });
 
       const pointsEarned = Math.round(attemptResult.obtainedMarks * 10);
       setStudentProfile(prev => {
@@ -3475,6 +3802,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const refreshAdminDirectoryData = useCallback(async () => {
+    invalidatePublicLeaderboardCache();
     await runGuardedAdminDirectoryRefresh<AdminStudentItem>({
       getRuntimeState: getAdminDirectoryRuntimeState,
       beginRefresh: () => ++adminDirectoryRefreshEpochRef.current,
@@ -3490,7 +3818,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       fetchAuditLogs: fetchRealAuditLogs,
       fetchNotifications: fetchRealNotifications,
       fetchAttempts: fetchAllTestAttempts,
-      fetchLeaderboardDocs: fetchLeaderboardEntries,
+      fetchLeaderboardDocs: () => fetchLeaderboardEntries({ forceRefresh: true }),
       computeLeaderboards: computeLeaderboardsFromDocs,
       fetchStudents: fetchRealStudents,
       publish: staged => {
@@ -3506,7 +3834,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setAuthMetadataMap(staged.authMetadata);
       }
     });
-  }, [getAdminDirectoryRuntimeState]);
+    (['daily', 'weekly', 'global'] as const).forEach(period => {
+      if (leaderboardPeriodStatusRef.current[period] === 'ready') {
+        void ensureLeaderboardPeriodLoaded(period, { forceRefresh: true });
+      }
+    });
+  }, [getAdminDirectoryRuntimeState, ensureLeaderboardPeriodLoaded]);
 
   const shouldRefreshAfterAdminMutation = (startAuthEpoch: number, startUid: string | null) =>
     shouldRunPostMutationAdminRefresh({
@@ -3923,12 +4256,15 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         ? { ...platformSettings, dailyResetAt: nowIso }
         : { ...platformSettings, weeklyResetAt: nowIso };
     setPlatformSettings(nextSettings);
+    platformSettingsRef.current = nextSettings;
+    invalidatePublicLeaderboardCache(type);
 
-    const recomputed = computeLeaderboardsFromDocs(latestLeaderboardDocsRef.current, nextSettings);
-    latestRankMapRef.current = recomputed.rankByStudentId;
-    setDailyLeaderboardState(recomputed.daily);
-    setWeeklyLeaderboardState(recomputed.weekly);
-    setGlobalLeaderboardState(recomputed.global);
+    if (type === 'daily') {
+      setDailyLeaderboardState([]);
+    } else {
+      setWeeklyLeaderboardState([]);
+    }
+    void ensureLeaderboardPeriodLoaded(type, { forceRefresh: true, settingsOverride: nextSettings });
 
     const logSuccess = () => {
       if (type === 'daily') {
@@ -3956,11 +4292,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         .catch(err => {
           console.error('Leaderboard reset persist error:', err);
           setPlatformSettings(previousSettings);
-          const reverted = computeLeaderboardsFromDocs(latestLeaderboardDocsRef.current, previousSettings);
-          latestRankMapRef.current = reverted.rankByStudentId;
-          setDailyLeaderboardState(reverted.daily);
-          setWeeklyLeaderboardState(reverted.weekly);
-          setGlobalLeaderboardState(reverted.global);
+          platformSettingsRef.current = previousSettings;
+          invalidatePublicLeaderboardCache(type);
+          void ensureLeaderboardPeriodLoaded(type, {
+            forceRefresh: true,
+            settingsOverride: previousSettings
+          });
           showActionBanner('error', 'लीडरबोर्ड रीसेट सहेजने में त्रुटि हुई।');
         });
     } else {
@@ -4008,6 +4345,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         dailyLeaderboard: dailyLeaderboardState,
         weeklyLeaderboard: weeklyLeaderboardState,
         globalLeaderboard: globalLeaderboardState,
+        leaderboardPeriodStatus,
+        leaderboardPeriodError,
+        leaderboardPeriodComplete,
+        personalGlobalRankStatus,
+        isCurrentUserInGlobalTop10,
+        ensureLeaderboardPeriodLoaded,
         teachers,
         auditLogs,
         notifications,

@@ -21,6 +21,7 @@ import {
   findResumableOfficialTest,
   resolveDashboardPrimaryCta
 } from '../../lib/examUiFlow';
+import { formatGlobalRankStatus } from '../../lib/leaderboardFetch';
 import { SafeAvatar } from '../Common/SafeAvatar';
 
 export const StudentDashboardHome: React.FC = () => {
@@ -34,8 +35,17 @@ export const StudentDashboardHome: React.FC = () => {
     verifiedRole,
     teacherStatus,
     teacherRejectionReason,
-    officialExamServerStatus
+    officialExamServerStatus,
+    personalGlobalRankStatus,
+    isCurrentUserInGlobalTop10
   } = useQuiz();
+
+  const globalRankDisplay = formatGlobalRankStatus({
+    currentGlobalRank: studentProfile.currentGlobalRank,
+    status: personalGlobalRankStatus,
+    totalTestsAttempted: studentProfile.totalTestsAttempted,
+    isInTopList: isCurrentUserInGlobalTop10
+  });
 
   const currentUid = auth.currentUser?.uid || '';
   const resumableTest = findResumableOfficialTest({
@@ -203,10 +213,10 @@ export const StudentDashboardHome: React.FC = () => {
             <Trophy className="w-4 h-4 text-amber-400" />
           </div>
           <div className="text-2xl sm:text-3xl font-extrabold font-mono text-amber-400 pt-1">
-            {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : '—'}
+            {globalRankDisplay.valueLabel}
           </div>
           <div className="text-[10px] text-slate-400">
-            {studentProfile.currentGlobalRank > 0 ? 'Verified ranking' : 'Unranked'}
+            {globalRankDisplay.captionLabel}
           </div>
         </div>
 

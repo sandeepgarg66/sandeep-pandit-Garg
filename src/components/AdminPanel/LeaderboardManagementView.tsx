@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Trophy,
   RotateCcw,
@@ -17,6 +17,10 @@ export const LeaderboardManagementView: React.FC = () => {
     dailyLeaderboard,
     weeklyLeaderboard,
     globalLeaderboard,
+    leaderboardPeriodStatus,
+    leaderboardPeriodError,
+    leaderboardPeriodComplete,
+    ensureLeaderboardPeriodLoaded,
     resetLeaderboard,
     dataLoading,
     dataError
@@ -24,6 +28,10 @@ export const LeaderboardManagementView: React.FC = () => {
 
   const [activeBoard, setActiveBoard] = useState<'daily' | 'weekly' | 'global'>('daily');
   const [showResetConfirm, setShowResetConfirm] = useState<'daily' | 'weekly' | null>(null);
+
+  useEffect(() => {
+    void ensureLeaderboardPeriodLoaded(activeBoard);
+  }, [activeBoard, ensureLeaderboardPeriodLoaded]);
 
   const handleConfirmReset = (type: 'daily' | 'weekly') => {
     resetLeaderboard(type);
@@ -36,6 +44,9 @@ export const LeaderboardManagementView: React.FC = () => {
       : activeBoard === 'weekly'
       ? weeklyLeaderboard
       : globalLeaderboard;
+  const activeBoardStatus = leaderboardPeriodStatus[activeBoard];
+  const activeBoardError = leaderboardPeriodError[activeBoard] || (activeBoard === 'global' ? dataError : null);
+  const isBoardLoading = activeBoardStatus === 'loading' || (activeBoardStatus === 'idle' && dataLoading);
 
   return (
     <div className="space-y-6">
@@ -102,6 +113,19 @@ export const LeaderboardManagementView: React.FC = () => {
         </button>
       </div>
 
+      {/* Partial Snapshot Warning (if safety cap hit on huge busy period) */}
+      {!leaderboardPeriodComplete[activeBoard] && (
+        <div
+          role="status"
+          className="p-3 rounded-2xl border border-amber-500/30 bg-amber-950/20 text-xs text-amber-200 flex items-start gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+          <span>
+            Partial snapshot: this period exceeded the safe free-tier scan budget, so rankings below may be incomplete.
+          </span>
+        </div>
+      )}
+
       {/* Current Board Table */}
       <div className="glass-panel rounded-2xl border border-white/10 overflow-hidden">
         <div className="overflow-x-auto">
@@ -117,16 +141,23 @@ export const LeaderboardManagementView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5 font-medium">
-              {dataLoading && currentList.length === 0 ? (
+              {isBoardLoading && currentList.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-5 py-12 text-center text-slate-400">
                     Loading leaderboard standings…
                   </td>
                 </tr>
-              ) : dataError && currentList.length === 0 ? (
+              ) : (activeBoardStatus === 'error' || activeBoardError) && currentList.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-12 text-center text-rose-200">
-                    {dataError}
+                  <td colSpan={6} className="px-5 py-12 text-center text-rose-200 space-y-2">
+                    <div>{activeBoardError || 'Unable to load leaderboard standings.'}</div>
+                    <button
+                      type="button"
+                      onClick={() => void ensureLeaderboardPeriodLoaded(activeBoard, { forceRefresh: true })}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      Retry
+                    </button>
                   </td>
                 </tr>
               ) : currentList.length === 0 ? (

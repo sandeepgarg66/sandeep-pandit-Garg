@@ -461,6 +461,33 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </p>
             </div>
 
+            {/* Truthful Public Leaderboard Disclosure (before Google sign-in) */}
+            <div
+              role="note"
+              aria-label="Public leaderboard visibility notice"
+              className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-100/90 space-y-1 leading-relaxed"
+            >
+              <div className="font-bold text-amber-300">
+                सार्वजनिक लीडरबोर्ड सूचना / Public Leaderboard Disclosure
+              </div>
+              <p>
+                आधिकारिक टेस्ट देने पर आपका <strong>नाम (Name), अवतार (Avatar), कुल प्रयास (Attempts), सटीकता (Accuracy), अंक (Points) और रैंक (Rank)</strong> सार्वजनिक लीडरबोर्ड पर बिना लॉगिन के भी सभी विज़िटर्स को दिखाई देते हैं।
+              </p>
+              <p className="text-slate-300">
+                Official test participation displays your <strong>name, avatar, attempts, accuracy, points, and rank</strong> on the public leaderboard—visible to anyone even before login. Your email and private answers are not shown there.{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    setActiveSection('privacy-policy');
+                  }}
+                  className="text-[#FF8C32] hover:underline font-semibold cursor-pointer"
+                >
+                  Privacy Policy
+                </button>
+              </p>
+            </div>
+
             {/* Continue with Google */}
             <button
               type="button"
@@ -667,6 +694,33 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </h3>
               <p className="text-xs text-slate-400">
                 Join Sanskar-X-NarutoQuiz as a Student or Teacher.
+              </p>
+            </div>
+
+            {/* Truthful Public Leaderboard Disclosure (before Google sign-up) */}
+            <div
+              role="note"
+              aria-label="Public leaderboard visibility notice"
+              className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-100/90 space-y-1 leading-relaxed"
+            >
+              <div className="font-bold text-amber-300">
+                सार्वजनिक लीडरबोर्ड सूचना / Public Leaderboard Disclosure
+              </div>
+              <p>
+                आधिकारिक टेस्ट देने पर आपका <strong>नाम (Name), अवतार (Avatar), कुल प्रयास (Attempts), सटीकता (Accuracy), अंक (Points) और रैंक (Rank)</strong> सार्वजनिक लीडरबोर्ड पर बिना लॉगिन के भी सभी विज़िटर्स को दिखाई देते हैं।
+              </p>
+              <p className="text-slate-300">
+                Official test participation displays your <strong>name, avatar, attempts, accuracy, points, and rank</strong> on the public leaderboard—visible to anyone even before login. Your email and private answers are not shown there.{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    setActiveSection('privacy-policy');
+                  }}
+                  className="text-[#FF8C32] hover:underline font-semibold cursor-pointer"
+                >
+                  Privacy Policy
+                </button>
               </p>
             </div>
 

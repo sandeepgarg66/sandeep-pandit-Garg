@@ -8,9 +8,29 @@ import {
   query,
   where,
   orderBy,
-  limit
+  limit,
+  startAfter,
+  getCountFromServer,
+  type QueryDocumentSnapshot
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, firebaseProjectScope } from './firebase';
+import {
+  LEADERBOARD_PUBLIC_FETCH_LIMIT,
+  LEADERBOARD_PERIOD_PAGE_SIZE,
+  LEADERBOARD_PERIOD_MAX_PAGES,
+  buildRankedPeriodLeaderboard,
+  collectEligiblePeriodEntries,
+  computeLeaderboardPeriodCutoffs,
+  createCachedLeaderboardLoader,
+  deriveLeaderboardBadge,
+  getLeaderboardOrderField,
+  getLeaderboardPeriodResetKey,
+  getLeaderboardTimestampField,
+  isLeaderboardEntryGlobalEligible,
+  normalizeLeaderboardDocForPeriod,
+  type LeaderboardFetchStrategy,
+  type LeaderboardPeriod
+} from './leaderboardFetch';
 import {
   fetchQueryWithCacheFallbackWithMeta,
   isFirestorePermissionOrAuthError
@@ -412,14 +432,185 @@ export async function fetchRealPlatformSettings(): Promise<PlatformSettings | nu
   return snap.data() as PlatformSettings;
 }
 
-export async function fetchLeaderboardEntries(): Promise<LeaderboardEntryDoc[]> {
-  const q = query(collection(db, 'leaderboardEntries'), orderBy('lifetimePoints', 'desc'), limit(100));
-  const snap = await getDocs(q);
-  const entries: LeaderboardEntryDoc[] = [];
-  snap.forEach(d => {
-    entries.push({ id: d.id, ...d.data() } as LeaderboardEntryDoc);
+export interface LeaderboardPeriodResult {
+  entries: LeaderboardEntry[];
+  rawDocs: LeaderboardEntryDoc[];
+  rankByStudentId: Record<string, number>;
+  pagesFetched: number;
+  exhausted: boolean;
+  complete: boolean;
+  strategy: LeaderboardFetchStrategy;
+}
+
+const periodLeaderboardLoader = createCachedLeaderboardLoader<LeaderboardPeriodResult>();
+const personalGlobalRankLoader = createCachedLeaderboardLoader<number | null>();
+
+function getLeaderboardProjectScope(): string {
+  return `${firebaseProjectScope.projectId}|${firebaseProjectScope.databaseId}`;
+}
+
+export function clearPublicLeaderboardCache(): void {
+  periodLeaderboardLoader.clear();
+  personalGlobalRankLoader.clear();
+}
+
+export function invalidatePublicLeaderboardCache(period?: LeaderboardPeriod): void {
+  const projectScope = getLeaderboardProjectScope();
+  if (period) {
+    periodLeaderboardLoader.invalidate(`${projectScope}|${period}|`);
+    if (period === 'global') {
+      personalGlobalRankLoader.invalidate(`${projectScope}|`);
+    }
+    return;
+  }
+  periodLeaderboardLoader.invalidate(`${projectScope}|`);
+  personalGlobalRankLoader.invalidate(`${projectScope}|`);
+}
+
+/**
+ * Fetches an independent Top-N leaderboard for a single period (`daily`, `weekly`, or `global`)
+ * using single-field Firestore queries only (zero composite indexes):
+ * - `global`: single-field `lifetimePoints desc`, stops at `targetCount` without chasing ties.
+ * - `daily`/`weekly`: fast recent-timestamp probe (`timestamp >= cutoffIso`), bounded points
+ *   pagination for busy periods, and exact recent-timestamp fallback when stale rows dominate.
+ */
+export async function fetchLeaderboardPeriodEntries(
+  period: LeaderboardPeriod,
+  options?: {
+    settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>;
+    limitCount?: number;
+    pageSize?: number;
+    maxPages?: number;
+    forceRefresh?: boolean;
+    nowMs?: number;
+  }
+): Promise<LeaderboardPeriodResult> {
+  const projectScope = getLeaderboardProjectScope();
+  const resetKey = getLeaderboardPeriodResetKey(period, options?.settings);
+  const scopeKey = `${projectScope}|${period}|${resetKey}`;
+  const orderField = getLeaderboardOrderField(period);
+  const timestampField = period === 'global' ? null : getLeaderboardTimestampField(period);
+
+  return periodLeaderboardLoader.load({
+    scopeKey,
+    limitCount: options?.limitCount ?? LEADERBOARD_PUBLIC_FETCH_LIMIT,
+    forceRefresh: options?.forceRefresh,
+    fetcher: async safeLimit => {
+      return collectEligiblePeriodEntries<QueryDocumentSnapshot, QueryDocumentSnapshot>({
+        period,
+        targetCount: safeLimit,
+        pageSize: options?.pageSize ?? LEADERBOARD_PERIOD_PAGE_SIZE,
+        maxPages: options?.maxPages ?? LEADERBOARD_PERIOD_MAX_PAGES,
+        settings: options?.settings,
+        nowMs: options?.nowMs,
+        fetchPage: async ({ pageSize, cursor }) => {
+          const q = cursor
+            ? query(
+                collection(db, 'leaderboardEntries'),
+                orderBy(orderField, 'desc'),
+                startAfter(cursor),
+                limit(pageSize)
+              )
+            : query(
+                collection(db, 'leaderboardEntries'),
+                orderBy(orderField, 'desc'),
+                limit(pageSize)
+              );
+          const snap = await getDocs(q);
+          const docs: LeaderboardEntryDoc[] = snap.docs.map(
+            d => ({ id: d.id, ...d.data() } as LeaderboardEntryDoc)
+          );
+          return {
+            docs,
+            nextCursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+            hasMore: snap.docs.length >= pageSize
+          };
+        },
+        fetchRecentPage: timestampField
+          ? async ({ cutoffIso, pageSize, cursor }) => {
+              const q = cursor
+                ? query(
+                    collection(db, 'leaderboardEntries'),
+                    where(timestampField, '>=', cutoffIso),
+                    orderBy(timestampField, 'desc'),
+                    startAfter(cursor),
+                    limit(pageSize)
+                  )
+                : query(
+                    collection(db, 'leaderboardEntries'),
+                    where(timestampField, '>=', cutoffIso),
+                    orderBy(timestampField, 'desc'),
+                    limit(pageSize)
+                  );
+              const snap = await getDocs(q);
+              const docs: LeaderboardEntryDoc[] = snap.docs.map(
+                d => ({ id: d.id, ...d.data() } as LeaderboardEntryDoc)
+              );
+              return {
+                docs,
+                nextCursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+                hasMore: snap.docs.length >= pageSize
+              };
+            }
+          : undefined
+      });
+    }
   });
-  return entries;
+}
+
+/**
+ * Fetches Global Lifetime leaderboard raw docs (delegating to the cached global period loader).
+ */
+export async function fetchLeaderboardEntries(options?: {
+  limitCount?: number;
+  forceRefresh?: boolean;
+}): Promise<LeaderboardEntryDoc[]> {
+  const res = await fetchLeaderboardPeriodEntries('global', {
+    limitCount: options?.limitCount ?? LEADERBOARD_PUBLIC_FETCH_LIMIT,
+    forceRefresh: options?.forceRefresh
+  });
+  return res.rawDocs;
+}
+
+/**
+ * Computes exact personal global rank (`1 + count(lifetimePoints > ownLifetimePoints)`)
+ * using Firestore `getCountFromServer` (single-field range query, zero composite indexes).
+ * Matches public global eligibility (`testsAttempted > 0 || lifetimePoints > 0`), so official
+ * attempts scoring 0 marks still receive their exact competition rank instead of "Unranked".
+ */
+export async function fetchPersonalGlobalRankForUser(
+  uid: string,
+  options?: { forceRefresh?: boolean }
+): Promise<number | null> {
+  if (!uid) return null;
+  const projectScope = getLeaderboardProjectScope();
+  const scopeKey = `${projectScope}|rank|${uid}`;
+
+  return personalGlobalRankLoader.load({
+    scopeKey,
+    limitCount: 1,
+    forceRefresh: options?.forceRefresh,
+    fetcher: async () => {
+      const ownSnap = await getDoc(doc(db, 'leaderboardEntries', uid));
+      if (!ownSnap.exists()) return null;
+      const ownData = ownSnap.data() || {};
+      const ownLifetimePoints = Number(ownData.lifetimePoints) || 0;
+      const ownTestsAttempted = Number(ownData.testsAttempted) || 0;
+      if (!isLeaderboardEntryGlobalEligible({
+        testsAttempted: ownTestsAttempted,
+        lifetimePoints: ownLifetimePoints
+      })) {
+        return null;
+      }
+
+      const higherQuery = query(
+        collection(db, 'leaderboardEntries'),
+        where('lifetimePoints', '>', ownLifetimePoints)
+      );
+      const countSnap = await getCountFromServer(higherQuery);
+      return 1 + countSnap.data().count;
+    }
+  });
 }
 
 export async function fetchRealAuditLogs(): Promise<AdminAuditLog[]> {
@@ -450,17 +641,9 @@ export async function fetchRealBookmarks(uid: string): Promise<BookmarkedQuestio
   return bookmarks;
 }
 
-function deriveBadgeForRank(rank: number): LeaderboardEntry['badge'] {
-  if (rank === 1) return 'Hokage';
-  if (rank <= 3) return 'ANBU';
-  if (rank <= 6) return 'Jonin';
-  if (rank <= 9) return 'Chunin';
-  return 'Genin';
-}
-
 /**
- * Computes Daily, Weekly, and Global Leaderboards from public non-PII LeaderboardEntryDocs.
- * Respects admin reset timestamps (dailyResetAt, weeklyResetAt).
+ * Computes Daily, Weekly, and Global Leaderboards from a provided doc set
+ * using consistent competition tie ranking (`1, 1, 3`). Respects admin reset timestamps.
  */
 export function computeLeaderboardsFromDocs(
   docs: LeaderboardEntryDoc[],
@@ -472,86 +655,47 @@ export function computeLeaderboardsFromDocs(
   global: LeaderboardEntry[];
   rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>;
 } {
-  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-  const ONE_WEEK_MS = 7 * ONE_DAY_MS;
-  const parsedDailyReset = settings?.dailyResetAt ? Date.parse(settings.dailyResetAt) : 0;
-  const parsedWeeklyReset = settings?.weeklyResetAt ? Date.parse(settings.weeklyResetAt) : 0;
-  const dailyCutoff = Math.max(
-    nowMs - ONE_DAY_MS,
-    Number.isFinite(parsedDailyReset) ? parsedDailyReset : 0
-  );
-  const weeklyCutoff = Math.max(
-    nowMs - ONE_WEEK_MS,
-    Number.isFinite(parsedWeeklyReset) ? parsedWeeklyReset : 0
-  );
-
-  const normalized = docs.map(d => {
-    const accuracy =
-      d.totalAttemptedQuestions > 0
-        ? Math.round((d.totalCorrect / d.totalAttemptedQuestions) * 1000) / 10
-        : 0;
-    const dailyUpdatedMs = typeof d.lastDailyUpdatedAt === 'string' ? Date.parse(d.lastDailyUpdatedAt) : NaN;
-    const weeklyUpdatedMs = typeof d.lastWeeklyUpdatedAt === 'string' ? Date.parse(d.lastWeeklyUpdatedAt) : NaN;
-    const dailyValid = Number.isFinite(dailyUpdatedMs) && dailyUpdatedMs >= dailyCutoff;
-    const weeklyValid = Number.isFinite(weeklyUpdatedMs) && weeklyUpdatedMs >= weeklyCutoff;
-
-    return {
-      studentId: d.studentId || d.id,
-      name: d.name || 'Candidate',
-      avatar:
-        d.avatar ||
-        `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(d.name || d.id)}`,
-      lifetimePoints: Number(d.lifetimePoints) || 0,
-      dailyPoints: dailyValid ? Number(d.dailyPoints) || 0 : 0,
-      weeklyPoints: weeklyValid ? Number(d.weeklyPoints) || 0 : 0,
-      accuracy,
-      testsAttempted: Number(d.testsAttempted) || 0
-    };
+  const cutoffs = computeLeaderboardPeriodCutoffs(settings, nowMs);
+  const dailyBoard = buildRankedPeriodLeaderboard({
+    docs,
+    period: 'daily',
+    settings,
+    nowMs,
+    limitCount: LEADERBOARD_PUBLIC_FETCH_LIMIT
   });
-
-  const buildBoard = (
-    items: typeof normalized,
-    scoreKey: 'dailyPoints' | 'weeklyPoints' | 'lifetimePoints',
-    excludeZero: boolean
-  ): LeaderboardEntry[] => {
-    const filtered = excludeZero ? items.filter(i => i[scoreKey] > 0) : items.filter(i => i.testsAttempted > 0 || i[scoreKey] > 0);
-    const sorted = [...filtered].sort((a, b) => {
-      if (b[scoreKey] !== a[scoreKey]) return b[scoreKey] - a[scoreKey];
-      return b.accuracy - a.accuracy;
-    });
-    return sorted.slice(0, 10).map((item, idx) => {
-      const rank = idx + 1;
-      return {
-        rank,
-        studentId: item.studentId,
-        name: item.name,
-        avatar: item.avatar,
-        points: item[scoreKey],
-        accuracy: item.accuracy,
-        badge: deriveBadgeForRank(rank),
-        testsAttempted: item.testsAttempted,
-        change: 'same'
-      };
-    });
-  };
-
-  const fullGlobalSorted = [...normalized]
-    .filter(i => i.testsAttempted > 0 || i.lifetimePoints > 0)
-    .sort((a, b) => (b.lifetimePoints !== a.lifetimePoints ? b.lifetimePoints - a.lifetimePoints : b.accuracy - a.accuracy));
+  const weeklyBoard = buildRankedPeriodLeaderboard({
+    docs,
+    period: 'weekly',
+    settings,
+    nowMs,
+    limitCount: LEADERBOARD_PUBLIC_FETCH_LIMIT
+  });
+  const globalBoard = buildRankedPeriodLeaderboard({
+    docs,
+    period: 'global',
+    settings,
+    nowMs,
+    limitCount: LEADERBOARD_PUBLIC_FETCH_LIMIT
+  });
 
   const rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
-  fullGlobalSorted.forEach((item, idx) => {
-    rankByStudentId[item.studentId] = {
-      globalRank: idx + 1,
-      dailyPoints: item.dailyPoints,
-      weeklyPoints: item.weeklyPoints
-    };
-  });
+  for (const raw of docs) {
+    if (!raw) continue;
+    const normalized = normalizeLeaderboardDocForPeriod(raw, cutoffs);
+    const globalRank = globalBoard.rankByStudentId[normalized.studentId];
+    if (globalRank) {
+      rankByStudentId[normalized.studentId] = {
+        globalRank,
+        dailyPoints: normalized.dailyPoints,
+        weeklyPoints: normalized.weeklyPoints
+      };
+    }
+  }
 
   return {
-    daily: buildBoard(normalized, 'dailyPoints', true),
-    weekly: buildBoard(normalized, 'weeklyPoints', true),
-    global: buildBoard(normalized, 'lifetimePoints', false),
+    daily: dailyBoard.entries,
+    weekly: weeklyBoard.entries,
+    global: globalBoard.entries,
     rankByStudentId
   };
 }
@@ -629,15 +773,20 @@ export function computeRealLeaderboards(
       return accB - accA;
     });
 
+    let prevPoints: number | null = null;
+    let currentRank = 0;
     return list.slice(0, 10).map((item, idx) => {
       const accuracy =
         item.totalQuestions > 0
           ? Math.round((item.totalCorrect / item.totalQuestions) * 1000) / 10
           : 0;
 
-      const rank = idx + 1;
+      if (prevPoints === null || item.points < prevPoints) {
+        currentRank = idx + 1;
+        prevPoints = item.points;
+      }
       return {
-        rank,
+        rank: currentRank,
         studentId: item.studentId,
         name: item.name,
         avatar:
@@ -645,7 +794,7 @@ export function computeRealLeaderboards(
           `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(item.name)}`,
         points: item.points,
         accuracy,
-        badge: deriveBadgeForRank(rank),
+        badge: deriveLeaderboardBadge(currentRank),
         testsAttempted: item.testsAttempted,
         change: 'same'
       };

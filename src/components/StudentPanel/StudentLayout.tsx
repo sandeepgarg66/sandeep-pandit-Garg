@@ -16,6 +16,7 @@ import {
   X
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
+import { formatGlobalRankStatus } from '../../lib/leaderboardFetch';
 import { SafeAvatar } from '../Common/SafeAvatar';
 
 interface StudentLayoutProps {
@@ -23,8 +24,24 @@ interface StudentLayoutProps {
 }
 
 export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
-  const { activeSection, setActiveSection, studentProfile, verifiedRole, teacherStatus, setCurrentRole } = useQuiz();
+  const {
+    activeSection,
+    setActiveSection,
+    studentProfile,
+    verifiedRole,
+    teacherStatus,
+    setCurrentRole,
+    personalGlobalRankStatus,
+    isCurrentUserInGlobalTop10
+  } = useQuiz();
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+
+  const globalRankDisplay = formatGlobalRankStatus({
+    currentGlobalRank: studentProfile.currentGlobalRank,
+    status: personalGlobalRankStatus,
+    totalTestsAttempted: studentProfile.totalTestsAttempted,
+    isInTopList: isCurrentUserInGlobalTop10
+  });
 
   useEffect(() => {
     if (!isMobileDrawerOpen) return;
@@ -76,7 +93,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
           <div className="min-w-0 flex-1">
             <div className="text-xs font-bold text-white truncate">{currentTab.label}</div>
             <div className="text-[10px] text-slate-400 truncate">
-              {studentProfile.name} • {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
+              {studentProfile.name} • {globalRankDisplay.inlineLabel}
             </div>
           </div>
         </div>
@@ -123,7 +140,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
                     {studentProfile.rankTitle}
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono">
-                    Global Rank {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
+                    Global Rank {globalRankDisplay.inlineLabel}
                   </div>
                 </div>
               </div>
@@ -225,7 +242,7 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
               {studentProfile.rankTitle}
             </div>
             <div className="text-[10px] text-slate-400 font-mono">
-              Global Rank {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
+              Global Rank {globalRankDisplay.inlineLabel}
             </div>
           </div>
         </div>
