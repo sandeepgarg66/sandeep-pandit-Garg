@@ -10,8 +10,11 @@ import type { ExamStoreAdapter } from './examEngineService.ts';
 export const SPARK_PROJECT_ID = 'sanskar-x-narutoquiz';
 export const SPARK_DATABASE_ID = '(default)';
 export const SPARK_BRANCH_REF = 'codex/spark-exam-preview';
+export const SPARK_PRODUCTION_BRANCH_REF = 'main';
+export const SPARK_PRODUCTION_PROJECT_NUMBER = '302543917359';
 export const SPARK_VERCEL_PROJECT_ID = 'prj_AH8u34GyKCYNPuaZk06cGWzosGx7';
 export const SPARK_WIF_POOL_ID = 'quiz-vercel';
+export const SPARK_PRODUCTION_WIF_POOL_ID = 'quiz-prod';
 export const SPARK_WIF_PROVIDER_ID = 'vercel';
 export const SPARK_SERVICE_ACCOUNT_EMAIL =
   'quiz-exams@sanskar-x-narutoquiz.iam.gserviceaccount.com';
@@ -76,6 +79,8 @@ export type SparkPreviewModeResult =
   | { mode: 'blocked'; reason: string }
   | {
       mode: 'active';
+      environment: 'preview' | 'production';
+      poolId: typeof SPARK_WIF_POOL_ID | typeof SPARK_PRODUCTION_WIF_POOL_ID;
       projectId: typeof SPARK_PROJECT_ID;
       databaseId: typeof SPARK_DATABASE_ID;
       projectNumber: string;
@@ -136,8 +141,19 @@ function hasAnyEnvValue(
   return keys.some(key => hasNonEmptyEnvValue(env, key));
 }
 
-export function buildSparkWifAudience(projectNumber: string): string {
-  return `//iam.googleapis.com/projects/${projectNumber}/locations/global/workloadIdentityPools/${SPARK_WIF_POOL_ID}/providers/${SPARK_WIF_PROVIDER_ID}`;
+function hasRawNonEmptyEnvValue(
+  env: Record<string, string | undefined>,
+  key: string
+): boolean {
+  const value = env[key];
+  return typeof value === 'string' && value.length > 0;
+}
+
+export function buildSparkWifAudience(
+  projectNumber: string,
+  poolId: typeof SPARK_WIF_POOL_ID | typeof SPARK_PRODUCTION_WIF_POOL_ID = SPARK_WIF_POOL_ID
+): string {
+  return `//iam.googleapis.com/projects/${projectNumber}/locations/global/workloadIdentityPools/${poolId}/providers/${SPARK_WIF_PROVIDER_ID}`;
 }
 
 export function resolveSparkPreviewMode(options?: {
@@ -147,34 +163,30 @@ export function resolveSparkPreviewMode(options?: {
   const env = options?.env ?? process.env;
   const loadConfigFn = options?.loadConfig ?? loadFirebaseConfig;
 
-  const optInSeen = hasNonEmptyEnvValue(env, 'QUIZ_SPARK_PREVIEW');
+  const previewOptInSeen = hasRawNonEmptyEnvValue(env, 'QUIZ_SPARK_PREVIEW');
+  const productionOptInSeen = hasRawNonEmptyEnvValue(env, 'QUIZ_SPARK_PRODUCTION');
 
   let config: FirebaseAppletConfig;
   try {
     config = loadConfigFn();
   } catch {
-    if (optInSeen) {
+    if (previewOptInSeen || productionOptInSeen) {
       return { mode: 'blocked', reason: 'config_unavailable' };
     }
     return { mode: 'disabled' };
   }
 
   const sparkProjectSeen = config.projectId === SPARK_PROJECT_ID;
-  if (!optInSeen && !sparkProjectSeen) {
+  if (!previewOptInSeen && !productionOptInSeen && !sparkProjectSeen) {
     return { mode: 'disabled' };
   }
 
-  if (env.QUIZ_SPARK_PREVIEW !== '1') {
-    return { mode: 'blocked', reason: 'opt_in_incomplete' };
+  if (previewOptInSeen && productionOptInSeen) {
+    return { mode: 'blocked', reason: 'conflicting_spark_flags' };
   }
+
   if (env.VERCEL !== '1') {
     return { mode: 'blocked', reason: 'vercel_gate_incomplete' };
-  }
-  if (env.VERCEL_ENV !== 'preview') {
-    return { mode: 'blocked', reason: 'vercel_env_not_preview' };
-  }
-  if (env.VERCEL_GIT_COMMIT_REF !== SPARK_BRANCH_REF) {
-    return { mode: 'blocked', reason: 'branch_mismatch' };
   }
   if (env.VERCEL_PROJECT_ID !== SPARK_VERCEL_PROJECT_ID) {
     return { mode: 'blocked', reason: 'vercel_project_mismatch' };
@@ -214,6 +226,40 @@ export function resolveSparkPreviewMode(options?: {
     }
   }
 
+  if (productionOptInSeen) {
+    if (env.QUIZ_SPARK_PRODUCTION !== '1') {
+      return { mode: 'blocked', reason: 'production_opt_in_incomplete' };
+    }
+    if (env.VERCEL_ENV !== 'production') {
+      return { mode: 'blocked', reason: 'vercel_env_not_production' };
+    }
+    if (env.VERCEL_GIT_COMMIT_REF !== SPARK_PRODUCTION_BRANCH_REF) {
+      return { mode: 'blocked', reason: 'branch_mismatch' };
+    }
+    if (env.SPARK_GCP_PROJECT_NUMBER !== SPARK_PRODUCTION_PROJECT_NUMBER) {
+      return { mode: 'blocked', reason: 'production_project_number_mismatch' };
+    }
+    return {
+      mode: 'active',
+      environment: 'production',
+      poolId: SPARK_PRODUCTION_WIF_POOL_ID,
+      projectId: SPARK_PROJECT_ID,
+      databaseId: SPARK_DATABASE_ID,
+      projectNumber: SPARK_PRODUCTION_PROJECT_NUMBER,
+      audience: buildSparkWifAudience(SPARK_PRODUCTION_PROJECT_NUMBER, SPARK_PRODUCTION_WIF_POOL_ID)
+    };
+  }
+
+  if (env.QUIZ_SPARK_PREVIEW !== '1') {
+    return { mode: 'blocked', reason: 'opt_in_incomplete' };
+  }
+  if (env.VERCEL_ENV !== 'preview') {
+    return { mode: 'blocked', reason: 'vercel_env_not_preview' };
+  }
+  if (env.VERCEL_GIT_COMMIT_REF !== SPARK_BRANCH_REF) {
+    return { mode: 'blocked', reason: 'branch_mismatch' };
+  }
+
   const projectNumber =
     typeof env.SPARK_GCP_PROJECT_NUMBER === 'string'
       ? env.SPARK_GCP_PROJECT_NUMBER
@@ -224,10 +270,12 @@ export function resolveSparkPreviewMode(options?: {
 
   return {
     mode: 'active',
+    environment: 'preview',
+    poolId: SPARK_WIF_POOL_ID,
     projectId: SPARK_PROJECT_ID,
     databaseId: SPARK_DATABASE_ID,
     projectNumber,
-    audience: buildSparkWifAudience(projectNumber)
+    audience: buildSparkWifAudience(projectNumber, SPARK_WIF_POOL_ID)
   };
 }
 
@@ -383,7 +431,7 @@ export function createSparkExamStoreController(
       return false;
     }
 
-    const identityKey = `${mode.projectId}|${mode.databaseId}|${mode.projectNumber}`;
+    const identityKey = `${mode.environment}|${mode.poolId}|${mode.projectId}|${mode.databaseId}|${mode.projectNumber}`;
     if (probeState && probeState.identityKey === identityKey) {
       const ttl = probeState.ready ? successTtlMs : failureTtlMs;
       if (nowFn() - probeState.checkedAtMs < ttl) {
@@ -432,7 +480,7 @@ export function createSparkExamStoreController(
       return null;
     }
 
-    const identityKey = `${mode.projectId}|${mode.databaseId}|${mode.projectNumber}`;
+    const identityKey = `${mode.environment}|${mode.poolId}|${mode.projectId}|${mode.databaseId}|${mode.projectNumber}`;
     const ready = await verifyReadiness();
     if (!ready || cachedIdentityKey !== identityKey || !cachedStore) {
       return null;

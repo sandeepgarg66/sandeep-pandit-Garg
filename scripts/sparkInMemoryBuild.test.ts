@@ -11,9 +11,12 @@ import {
   EXPECTED_AUTH_DOMAIN,
   EXPECTED_BRANCH_REF,
   EXPECTED_DATABASE_ID,
+  EXPECTED_PRODUCTION_BRANCH_REF,
+  EXPECTED_PRODUCTION_PROJECT_NUMBER,
   EXPECTED_PROJECT_ID,
   EXPECTED_VERCEL_PROJECT_ID,
   prepareSparkPreview,
+  prepareSparkPreviewIfRequested,
   resolveSparkPreviewConfigIfRequested
 } from './prepareSparkPreview.mjs';
 import { buildServerBundle } from './buildServer.mjs';
@@ -125,10 +128,11 @@ function requestHealth(app: unknown): Promise<{ status: number; body: Record<str
 }
 
 test('resolveSparkPreviewConfigIfRequested is noop without signals, fails closed on partial/invalid gates, and returns only sanitized public fields', () => {
-  assert.deepEqual(resolveSparkPreviewConfigIfRequested({}), { mode: 'noop', config: null });
+  assert.deepEqual(resolveSparkPreviewConfigIfRequested({}), { mode: 'noop', target: null, config: null });
 
   const valid = resolveSparkPreviewConfigIfRequested(makeValidSparkEnv());
   assert.equal(valid.mode, 'spark');
+  assert.equal(valid.target, 'preview');
   assert.ok(Object.isFrozen(valid.config));
   assert.deepEqual(valid.config, {
     projectId: EXPECTED_PROJECT_ID,
@@ -419,4 +423,204 @@ test('all Vercel API route handlers import the bundled dist-server/apiApp.mjs an
       new RegExp(`import\\s*\\{\\s*createApiApp\\s*\\}\\s*from\\s*['"]${route.expectedImport.replace(/\./g, '\\.')}['"]`)
     );
   }
+});
+
+function makeValidSparkProductionEnv(
+  envOverrides: Record<string, string | undefined> = {},
+  configOverrides: Record<string, unknown> = {}
+): Record<string, string | undefined> {
+  const prodAppId = `1:${EXPECTED_PRODUCTION_PROJECT_NUMBER}:web:abcdef0123456789abcdef`;
+  return {
+    VERCEL: '1',
+    VERCEL_ENV: 'production',
+    VERCEL_GIT_COMMIT_REF: EXPECTED_PRODUCTION_BRANCH_REF,
+    VERCEL_PROJECT_ID: EXPECTED_VERCEL_PROJECT_ID,
+    QUIZ_SPARK_PRODUCTION: '1',
+    SPARK_GCP_PROJECT_NUMBER: EXPECTED_PRODUCTION_PROJECT_NUMBER,
+    SPARK_WEB_CONFIG_JSON: JSON.stringify(
+      makeValidWebConfig({
+        messagingSenderId: EXPECTED_PRODUCTION_PROJECT_NUMBER,
+        appId: prodAppId,
+        ...configOverrides
+      })
+    ),
+    CANARY_PRIVATE_SERVER_TOKEN: CANARY_SECRET,
+    ...envOverrides
+  };
+}
+
+test('Spark production mode validates strictly in memory, blocks mixed/invalid flags, and is unconditionally refused in file-writing paths', t => {
+  const beforeConfig = fs.readFileSync(BASELINE_CONFIG_PATH, 'utf8');
+  const tmpDir = createTempDir(t, 'spark-prod-refuse-write-');
+  const prodAppId = `1:${EXPECTED_PRODUCTION_PROJECT_NUMBER}:web:abcdef0123456789abcdef`;
+
+  const prodOutcome = resolveSparkPreviewConfigIfRequested(makeValidSparkProductionEnv());
+  assert.equal(prodOutcome.mode, 'spark');
+  assert.equal(prodOutcome.target, 'production');
+  assert.deepEqual(prodOutcome.config, {
+    projectId: EXPECTED_PROJECT_ID,
+    appId: prodAppId,
+    apiKey: SYNTHETIC_API_KEY,
+    authDomain: EXPECTED_AUTH_DOMAIN,
+    firestoreDatabaseId: EXPECTED_DATABASE_ID,
+    messagingSenderId: EXPECTED_PRODUCTION_PROJECT_NUMBER,
+    storageBucket: `${EXPECTED_PROJECT_ID}.firebasestorage.app`
+  });
+
+  // CLI --validate succeeds for exact production env without writing
+  const validCli = spawnSync(process.execPath, [PREPARE_SCRIPT, '--validate'], {
+    cwd: REPO_ROOT,
+    env: makeValidSparkProductionEnv() as NodeJS.ProcessEnv,
+    encoding: 'utf8'
+  });
+  assert.equal(validCli.status, 0, validCli.stderr);
+  assert.match(validCli.stdout, /Validated isolated Spark production config in memory/);
+  assert.equal(validCli.stdout.includes(CANARY_SECRET), false);
+  assert.equal(validCli.stdout.includes(SYNTHETIC_API_KEY), false);
+
+  // Reject mixed flags, wrong project number, wrong branch, wrong env, wrong projectId, mismatched senderId, overrides
+  const rejectedProdEnvs: Array<Record<string, string | undefined>> = [
+    { QUIZ_SPARK_PRODUCTION: '1' },
+    makeValidSparkProductionEnv({ QUIZ_SPARK_PREVIEW: '1' }),
+    makeValidSparkProductionEnv({ QUIZ_SPARK_PREVIEW: '0' }),
+    makeValidSparkProductionEnv({ QUIZ_SPARK_PREVIEW: ' ' }),
+    makeValidSparkEnv({ QUIZ_SPARK_PRODUCTION: '0' }),
+    makeValidSparkProductionEnv({ QUIZ_SPARK_PRODUCTION: '0' }),
+    makeValidSparkProductionEnv({ VERCEL: '0' }),
+    makeValidSparkProductionEnv({ VERCEL_ENV: 'preview' }),
+    makeValidSparkProductionEnv({ VERCEL_GIT_COMMIT_REF: EXPECTED_BRANCH_REF }),
+    makeValidSparkProductionEnv({ VERCEL_PROJECT_ID: 'prj_wrong' }),
+    makeValidSparkProductionEnv({ SPARK_GCP_PROJECT_NUMBER: SYNTHETIC_SENDER_ID }),
+    makeValidSparkProductionEnv({}, { projectId: LEGACY_PROJECT_ID }),
+    makeValidSparkProductionEnv({}, { authDomain: `${LEGACY_PROJECT_ID}.firebaseapp.com` }),
+    makeValidSparkProductionEnv({}, { messagingSenderId: SYNTHETIC_SENDER_ID, appId: SYNTHETIC_APP_ID }),
+    makeValidSparkProductionEnv({ FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' }),
+    makeValidSparkProductionEnv({ GOOGLE_APPLICATION_CREDENTIALS: '/tmp/sa.json' }),
+    makeValidSparkProductionEnv({ FIRESTORE_API_ENDPOINT: 'https://evil.example' })
+  ];
+  for (const env of rejectedProdEnvs) {
+    assert.throws(() => resolveSparkPreviewConfigIfRequested(env));
+  }
+
+  // File-writing paths MUST unconditionally refuse production mode even in a clean non-git temp dir
+  assert.throws(
+    () => prepareSparkPreview({ targetDir: tmpDir, env: makeValidSparkProductionEnv() }),
+    /production mode is not permitted/i
+  );
+  assert.throws(
+    () => prepareSparkPreviewIfRequested({ targetDir: tmpDir, env: makeValidSparkProductionEnv() }),
+    /production mode is not permitted/i
+  );
+  assert.throws(
+    () => prepareSparkPreviewIfRequested({ targetDir: tmpDir, env: { QUIZ_SPARK_PRODUCTION: '0' } }),
+    /production mode is not permitted/i
+  );
+  assert.equal(fs.existsSync(path.join(tmpDir, CONFIG_FILE_NAME)), false);
+
+  // CLI --build MUST refuse production mode
+  const buildProdCli = spawnSync(process.execPath, [PREPARE_SCRIPT, '--build'], {
+    cwd: REPO_ROOT,
+    env: makeValidSparkProductionEnv() as NodeJS.ProcessEnv,
+    encoding: 'utf8'
+  });
+  assert.notEqual(buildProdCli.status, 0);
+  assert.match(buildProdCli.stderr, /production mode is not permitted/i);
+
+  assert.equal(fs.readFileSync(BASELINE_CONFIG_PATH, 'utf8'), beforeConfig);
+});
+
+test('Spark production server and Vite client builds inject production config in memory with no secrets and no legacy fallback', async t => {
+  const beforeConfig = fs.readFileSync(BASELINE_CONFIG_PATH, 'utf8');
+  const tmpOutDir = createTempDir(t, 'spark-prod-vite-');
+  const tmpServerDir = fs.mkdtempSync(path.join(REPO_ROOT, '.tmp-spark-prod-bundle-'));
+  t.after(() => {
+    fs.rmSync(tmpServerDir, { recursive: true, force: true });
+  });
+  const prodAppId = `1:${EXPECTED_PRODUCTION_PROJECT_NUMBER}:web:abcdef0123456789abcdef`;
+
+  // 1. Server bundle for production
+  const prodOutFile = path.join(tmpServerDir, 'apiApp.mjs');
+  const prodResult = await buildServerBundle({
+    env: makeValidSparkProductionEnv(),
+    outDir: tmpServerDir,
+    outFile: prodOutFile
+  });
+  assert.equal(prodResult.mode, 'spark');
+  assert.equal(prodResult.target, 'production');
+
+  const prodBundleText = fs.readFileSync(prodOutFile, 'utf8');
+  assert.equal(prodBundleText.includes(EXPECTED_PROJECT_ID), true);
+  assert.equal(prodBundleText.includes(prodAppId), true);
+  assert.equal(prodBundleText.includes(LEGACY_DATABASE_ID), false);
+  assert.equal(prodBundleText.includes(LEGACY_APP_ID), false);
+  assert.equal(prodBundleText.includes(LEGACY_API_KEY), false);
+  assert.equal(prodBundleText.includes(CANARY_SECRET), false);
+
+  // Verify bundled /api/health returns Spark projectId + (default) even while disk config is still legacy
+  const prodMod = await import(pathToFileURL(prodOutFile).href);
+  const prodApp = prodMod.createApiApp({ isAdminSdkConfigured: async () => false });
+  const health = await requestHealth(prodApp);
+  assert.equal(health.status, 200);
+  assert.equal(health.body.projectId, EXPECTED_PROJECT_ID);
+  assert.equal(health.body.firestoreDatabaseId, EXPECTED_DATABASE_ID);
+
+  // Verify bundled server rejects mixed flags and wrong project number in buildServerBundle
+  await assert.rejects(() =>
+    buildServerBundle({
+      env: makeValidSparkProductionEnv({ QUIZ_SPARK_PREVIEW: '1' }),
+      outDir: path.join(tmpServerDir, 'mixed'),
+      outFile: path.join(tmpServerDir, 'mixed', 'apiApp.mjs')
+    })
+  );
+  await assert.rejects(() =>
+    buildServerBundle({
+      env: makeValidSparkProductionEnv({ SPARK_GCP_PROJECT_NUMBER: SYNTHETIC_SENDER_ID }),
+      outDir: path.join(tmpServerDir, 'wrong-num'),
+      outFile: path.join(tmpServerDir, 'wrong-num', 'apiApp.mjs')
+    })
+  );
+
+  // 2. Vite client bundle for production
+  const viteBin = path.join(REPO_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+  const prodViteOutDir = path.join(tmpOutDir, 'prod-client');
+  const prodViteBuild = spawnSync(
+    process.execPath,
+    [viteBin, 'build', '--outDir', prodViteOutDir, '--logLevel', 'error'],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        ...(makeValidSparkProductionEnv() as Record<string, string>)
+      } as NodeJS.ProcessEnv,
+      encoding: 'utf8'
+    }
+  );
+  assert.equal(prodViteBuild.status, 0, prodViteBuild.stderr);
+
+  const clientJs = readAllJsFiles(prodViteOutDir);
+  assert.equal(clientJs.includes(EXPECTED_PROJECT_ID), true);
+  assert.equal(clientJs.includes(prodAppId), true);
+  assert.equal(clientJs.includes(SYNTHETIC_API_KEY), true);
+  assert.equal(clientJs.includes(EXPECTED_PRODUCTION_PROJECT_NUMBER), true);
+  assert.equal(clientJs.includes(LEGACY_DATABASE_ID), false);
+  assert.equal(clientJs.includes(LEGACY_APP_ID), false);
+  assert.equal(clientJs.includes(LEGACY_API_KEY), false);
+  assert.equal(clientJs.includes(CANARY_SECRET), false);
+
+  // Mixed flag fails Vite build closed
+  const mixedViteBuild = spawnSync(
+    process.execPath,
+    [viteBin, 'build', '--outDir', path.join(tmpOutDir, 'mixed-client'), '--logLevel', 'error'],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        ...(makeValidSparkProductionEnv({ QUIZ_SPARK_PREVIEW: '1' }) as Record<string, string>)
+      } as NodeJS.ProcessEnv,
+      encoding: 'utf8'
+    }
+  );
+  assert.notEqual(mixedViteBuild.status, 0);
+
+  assert.equal(fs.readFileSync(BASELINE_CONFIG_PATH, 'utf8'), beforeConfig);
 });

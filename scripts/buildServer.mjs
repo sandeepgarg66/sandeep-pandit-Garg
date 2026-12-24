@@ -85,7 +85,8 @@ export async function buildServerBundle(options = {}) {
 
   return {
     outFile,
-    mode: sparkOutcome.mode
+    mode: sparkOutcome.mode,
+    target: sparkOutcome.mode === 'spark' ? sparkOutcome.target : null
   };
 }
 

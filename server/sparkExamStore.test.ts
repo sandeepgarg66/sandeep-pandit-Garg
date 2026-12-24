@@ -7,6 +7,9 @@ import {
   SPARK_DATABASE_ID,
   SPARK_FIRESTORE_SCOPE,
   SPARK_IMPERSONATION_URL,
+  SPARK_PRODUCTION_BRANCH_REF,
+  SPARK_PRODUCTION_PROJECT_NUMBER,
+  SPARK_PRODUCTION_WIF_POOL_ID,
   SPARK_PROJECT_ID,
   SPARK_SERVICE_ACCOUNT_EMAIL,
   SPARK_SUBJECT_TOKEN_TYPE,
@@ -495,5 +498,186 @@ test('apiApp fails closed without falling back to default Admin SDK when Spark o
     else process.env.QUIZ_SPARK_PREVIEW = prevOptIn;
     if (prevVercel === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = prevVercel;
+  }
+});
+
+function makeSparkProductionEnv(
+  overrides: Record<string, string | undefined> = {}
+): Record<string, string | undefined> {
+  return {
+    QUIZ_SPARK_PRODUCTION: '1',
+    VERCEL: '1',
+    VERCEL_ENV: 'production',
+    VERCEL_GIT_COMMIT_REF: SPARK_PRODUCTION_BRANCH_REF,
+    VERCEL_PROJECT_ID: SPARK_VERCEL_PROJECT_ID,
+    SPARK_GCP_PROJECT_NUMBER: SPARK_PRODUCTION_PROJECT_NUMBER,
+    ...overrides
+  };
+}
+
+test('resolveSparkPreviewMode activates isolated Spark production mode with quiz-prod WIF pool and exact project number', () => {
+  const result = resolveSparkPreviewMode({
+    env: makeSparkProductionEnv(),
+    loadConfig: () => makeSparkConfig()
+  });
+
+  assert.equal(result.mode, 'active');
+  if (result.mode === 'active') {
+    assert.equal(result.environment, 'production');
+    assert.equal(result.poolId, SPARK_PRODUCTION_WIF_POOL_ID);
+    assert.equal(result.projectId, SPARK_PROJECT_ID);
+    assert.equal(result.databaseId, SPARK_DATABASE_ID);
+    assert.equal(result.projectNumber, SPARK_PRODUCTION_PROJECT_NUMBER);
+    assert.equal(
+      result.audience,
+      `//iam.googleapis.com/projects/${SPARK_PRODUCTION_PROJECT_NUMBER}/locations/global/workloadIdentityPools/quiz-prod/providers/vercel`
+    );
+  }
+});
+
+test('resolveSparkPreviewMode rejects mixed flags, mismatched production project number, wrong branch/env, and overrides', () => {
+  const cases: Array<{ name: string; env: Record<string, string | undefined>; config?: () => { projectId: string; firestoreDatabaseId: string } }> = [
+    { name: 'mixed preview=1 and production=1', env: makeSparkProductionEnv({ QUIZ_SPARK_PREVIEW: '1' }) },
+    { name: 'mixed preview=0 and production=1', env: makeSparkProductionEnv({ QUIZ_SPARK_PREVIEW: '0' }) },
+    { name: 'mixed preview whitespace and production=1', env: makeSparkProductionEnv({ QUIZ_SPARK_PREVIEW: ' ' }) },
+    { name: 'mixed preview=1 and production=0', env: makeSparkEnv({ QUIZ_SPARK_PRODUCTION: '0' }) },
+    { name: 'production flag=0', env: makeSparkProductionEnv({ QUIZ_SPARK_PRODUCTION: '0' }) },
+    { name: 'production on preview env', env: makeSparkProductionEnv({ VERCEL_ENV: 'preview' }) },
+    { name: 'production on preview branch', env: makeSparkProductionEnv({ VERCEL_GIT_COMMIT_REF: SPARK_BRANCH_REF }) },
+    { name: 'preview on production env', env: makeSparkEnv({ VERCEL_ENV: 'production' }) },
+    { name: 'preview on main branch', env: makeSparkEnv({ VERCEL_GIT_COMMIT_REF: SPARK_PRODUCTION_BRANCH_REF }) },
+    { name: 'production wrong project number', env: makeSparkProductionEnv({ SPARK_GCP_PROJECT_NUMBER: VALID_PROJECT_NUMBER }) },
+    { name: 'production wrong vercel project id', env: makeSparkProductionEnv({ VERCEL_PROJECT_ID: 'prj_wrong' }) },
+    { name: 'production VERCEL=0', env: makeSparkProductionEnv({ VERCEL: '0' }) },
+    { name: 'production on legacy project config', env: makeSparkProductionEnv(), config: () => makeSparkConfig({ projectId: 'strange-world-2lkcn' }) },
+    { name: 'production on named database config', env: makeSparkProductionEnv(), config: () => makeSparkConfig({ firestoreDatabaseId: 'other-db' }) },
+    { name: 'production emulator override', env: makeSparkProductionEnv({ FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' }) },
+    { name: 'production service account override', env: makeSparkProductionEnv({ FIREBASE_SERVICE_ACCOUNT_JSON: '{}' }) },
+    { name: 'production endpoint override', env: makeSparkProductionEnv({ FIRESTORE_API_ENDPOINT: 'https://evil.example' }) },
+    { name: 'production universe domain override', env: makeSparkProductionEnv({ GOOGLE_CLOUD_UNIVERSE_DOMAIN: 'evil.example' }) },
+    { name: 'production with missing config throws blocked', env: makeSparkProductionEnv(), config: () => { throw new Error('missing'); } },
+    { name: 'Spark config with no flags fails closed', env: { VERCEL: '1', VERCEL_ENV: 'production', VERCEL_GIT_COMMIT_REF: 'main', VERCEL_PROJECT_ID: SPARK_VERCEL_PROJECT_ID, SPARK_GCP_PROJECT_NUMBER: SPARK_PRODUCTION_PROJECT_NUMBER } }
+  ];
+
+  for (const c of cases) {
+    const res = resolveSparkPreviewMode({
+      env: c.env,
+      loadConfig: c.config ?? (() => makeSparkConfig())
+    });
+    assert.equal(res.mode, 'blocked', `expected blocked for ${c.name}, got ${JSON.stringify(res)}`);
+  }
+});
+
+test('Spark production controller uses quiz-prod pool, vercel provider, quiz-exams SA, datastore scope only, and isolates cache from preview', async () => {
+  let activeEnv = makeSparkProductionEnv();
+  const authOptionsSeen: IdentityPoolClientOptions[] = [];
+  let tokenReads = 0;
+
+  const controller = createSparkExamStoreController({
+    env: new Proxy({} as Record<string, string | undefined>, {
+      get(_t, prop) {
+        return typeof prop === 'string' ? activeEnv[prop] : undefined;
+      },
+      ownKeys() {
+        return Object.keys(activeEnv);
+      },
+      getOwnPropertyDescriptor(_t, prop) {
+        return typeof prop === 'string' && prop in activeEnv
+          ? { enumerable: true, configurable: true, value: activeEnv[prop] }
+          : undefined;
+      }
+    }),
+    loadConfig: () => makeSparkConfig(),
+    getVercelOidcToken: async () => {
+      tokenReads += 1;
+      return `${SENTINEL_OIDC_TOKEN}-${tokenReads}`;
+    },
+    createIdentityPoolClient: options => {
+      authOptionsSeen.push(options);
+      return { universeDomain: SPARK_UNIVERSE_DOMAIN };
+    },
+    createFirestoreClient: () => ({
+      collection: () => ({
+        doc: () => ({
+          get: async () => ({ exists: true })
+        })
+      })
+    }),
+    createExamStoreForDb: () => makeFakeExamStore('prod-or-preview')
+  });
+
+  assert.equal(await controller.verifyReadiness(), true);
+  assert.equal(authOptionsSeen.length, 1);
+  const prodOpts = authOptionsSeen[0];
+  assert.equal(prodOpts.type, 'external_account');
+  assert.equal(
+    prodOpts.audience,
+    `//iam.googleapis.com/projects/${SPARK_PRODUCTION_PROJECT_NUMBER}/locations/global/workloadIdentityPools/quiz-prod/providers/vercel`
+  );
+  assert.equal(prodOpts.subject_token_type, SPARK_SUBJECT_TOKEN_TYPE);
+  assert.equal(prodOpts.token_url, SPARK_TOKEN_URL);
+  assert.equal(prodOpts.service_account_impersonation_url, SPARK_IMPERSONATION_URL);
+  assert.match(prodOpts.service_account_impersonation_url ?? '', new RegExp(SPARK_SERVICE_ACCOUNT_EMAIL));
+  assert.deepEqual(prodOpts.scopes, [SPARK_FIRESTORE_SCOPE]);
+  assert.equal(prodOpts.universe_domain, SPARK_UNIVERSE_DOMAIN);
+
+  const tok1 = await prodOpts.subject_token_supplier?.getSubjectToken({} as never);
+  const tok2 = await prodOpts.subject_token_supplier?.getSubjectToken({} as never);
+  assert.equal(tok1, `${SENTINEL_OIDC_TOKEN}-1`);
+  assert.equal(tok2, `${SENTINEL_OIDC_TOKEN}-2`);
+
+  // Switching env to preview MUST NOT reuse the cached production client
+  activeEnv = makeSparkEnv({ SPARK_GCP_PROJECT_NUMBER: SPARK_PRODUCTION_PROJECT_NUMBER });
+  assert.equal(await controller.verifyReadiness(), true);
+  assert.equal(authOptionsSeen.length, 2);
+  assert.equal(
+    authOptionsSeen[1].audience,
+    `//iam.googleapis.com/projects/${SPARK_PRODUCTION_PROJECT_NUMBER}/locations/global/workloadIdentityPools/quiz-vercel/providers/vercel`
+  );
+});
+
+test('apiApp fails closed without falling back to default Admin SDK when Spark production opt-in is incomplete or mixed', async () => {
+  const saved: Record<string, string | undefined> = {
+    QUIZ_SPARK_PRODUCTION: process.env.QUIZ_SPARK_PRODUCTION,
+    QUIZ_SPARK_PREVIEW: process.env.QUIZ_SPARK_PREVIEW,
+    VERCEL: process.env.VERCEL
+  };
+  process.env.QUIZ_SPARK_PRODUCTION = '1';
+  process.env.QUIZ_SPARK_PREVIEW = '1';
+  process.env.VERCEL = '1';
+
+  try {
+    const app = createApiApp({
+      verifyIdToken: async () => ({
+        uid: 'student-1',
+        email: 'student@example.com',
+        emailVerified: true,
+        name: 'Student One',
+        claims: {}
+      }),
+      createRoleStore: async () => makeFakeRoleStore()
+    });
+
+    await withServer(app, async baseUrl => {
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = await healthRes.json();
+      assert.equal(healthJson.adminSdkConfigured, false);
+
+      const startRes = await fetch(`${baseUrl}/api/exams/test-1/start`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer verified-student-token',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({})
+      });
+      assert.equal(startRes.status, 503);
+    });
+  } finally {
+    for (const [key, val] of Object.entries(saved)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
   }
 });

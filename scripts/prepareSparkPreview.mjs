@@ -7,6 +7,8 @@ export const EXPECTED_PROJECT_ID = 'sanskar-x-narutoquiz';
 export const EXPECTED_AUTH_DOMAIN = 'sanskar-x-narutoquiz.firebaseapp.com';
 export const EXPECTED_DATABASE_ID = '(default)';
 export const EXPECTED_BRANCH_REF = 'codex/spark-exam-preview';
+export const EXPECTED_PRODUCTION_BRANCH_REF = 'main';
+export const EXPECTED_PRODUCTION_PROJECT_NUMBER = '302543917359';
 export const EXPECTED_VERCEL_PROJECT_ID = 'prj_AH8u34GyKCYNPuaZk06cGWzosGx7';
 export const CONFIG_FILE_NAME = 'firebase-applet-config.json';
 
@@ -18,6 +20,9 @@ const SPARK_SIGNAL_ENV_VARS = Object.freeze([
   'SPARK_WEB_CONFIG_JSON',
   'SPARK_GCP_PROJECT_NUMBER'
 ]);
+
+const SPARK_PRODUCTION_FLAG = 'QUIZ_SPARK_PRODUCTION';
+const SPARK_PREVIEW_FLAG = 'QUIZ_SPARK_PREVIEW';
 
 const KNOWN_BASELINE_PROJECT_ID = 'strange-world-2lkcn';
 const KNOWN_BASELINE_AUTH_DOMAIN = 'strange-world-2lkcn.firebaseapp.com';
@@ -265,6 +270,18 @@ function hasNonEmptyEnvValue(env, key) {
 }
 
 /**
+ * Returns true when QUIZ_SPARK_PRODUCTION is present and non-empty.
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function hasSparkProductionSignal(env = process.env) {
+  if (!env || typeof env !== 'object') {
+    return false;
+  }
+  const value = env[SPARK_PRODUCTION_FLAG];
+  return typeof value === 'string' && value.length > 0;
+}
+
+/**
  * Returns true when any Spark preview build signal env var is present and non-empty.
  * @param {Record<string, string | undefined>} [env]
  */
@@ -279,6 +296,75 @@ export function hasSparkPreviewSignal(env = process.env) {
 }
 
 /**
+ * Returns true when any Spark preview or production signal env var is present and non-empty.
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function hasAnySparkSignal(env = process.env) {
+  return hasSparkPreviewSignal(env) || hasSparkProductionSignal(env);
+}
+
+/**
+ * @param {Record<string, string | undefined>} env
+ * @param {string} label
+ */
+function assertNoMixedSparkModeFlags(env, label) {
+  const previewVal = env[SPARK_PREVIEW_FLAG];
+  const productionVal = env[SPARK_PRODUCTION_FLAG];
+  const previewPresent = typeof previewVal === 'string' && previewVal.length > 0;
+  const productionPresent = typeof productionVal === 'string' && productionVal.length > 0;
+  if (previewPresent && productionPresent) {
+    throw new Error(`${label} refuses mixed QUIZ_SPARK_PREVIEW and QUIZ_SPARK_PRODUCTION flags.`);
+  }
+}
+
+/**
+ * @param {Record<string, string | undefined>} env
+ * @param {string} label
+ */
+function assertSharedSparkSafetyGuards(env, label) {
+  for (const key of EMULATOR_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key)) {
+      throw new Error(`${label} refuses emulator environment settings.`);
+    }
+  }
+
+  for (const key of CREDENTIAL_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key)) {
+      throw new Error(`${label} refuses credential override environment settings.`);
+    }
+  }
+
+  for (const key of ENDPOINT_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key)) {
+      throw new Error(`${label} refuses endpoint override environment settings.`);
+    }
+  }
+
+  if (
+    hasNonEmptyEnvValue(env, 'GOOGLE_CLOUD_UNIVERSE_DOMAIN') &&
+    env.GOOGLE_CLOUD_UNIVERSE_DOMAIN !== 'googleapis.com'
+  ) {
+    throw new Error(`${label} refuses universe domain overrides.`);
+  }
+
+  for (const key of PROJECT_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key) && env[key] !== EXPECTED_PROJECT_ID) {
+      throw new Error(`${label} detected a mismatched project environment variable.`);
+    }
+  }
+
+  for (const key of DATABASE_OVERRIDE_ENV_VARS) {
+    if (hasNonEmptyEnvValue(env, key) && env[key] !== EXPECTED_DATABASE_ID) {
+      throw new Error(`${label} refuses named database environment overrides.`);
+    }
+  }
+
+  if (typeof env.SPARK_WEB_CONFIG_JSON !== 'string' || env.SPARK_WEB_CONFIG_JSON.trim().length === 0) {
+    throw new Error(`${label} requires SPARK_WEB_CONFIG_JSON.`);
+  }
+}
+
+/**
  * Verifies that execution is explicitly opted in to the isolated
  * Vercel preview build for the Spark preview branch and free of
  * conflicting emulator, credential, endpoint, project, or database settings.
@@ -287,6 +373,11 @@ export function hasSparkPreviewSignal(env = process.env) {
 export function assertSparkPreviewEnvironment(env = process.env) {
   if (!env || typeof env !== 'object') {
     throw new Error('Preview environment configuration is missing.');
+  }
+
+  assertNoMixedSparkModeFlags(env, 'Spark preview preparation');
+  if (hasSparkProductionSignal(env)) {
+    throw new Error('Spark production mode is not permitted in file-writing preview preparation.');
   }
 
   if (env.VERCEL !== '1') {
@@ -311,46 +402,41 @@ export function assertSparkPreviewEnvironment(env = process.env) {
     throw new Error('Spark preview preparation requires a numeric SPARK_GCP_PROJECT_NUMBER.');
   }
 
-  for (const key of EMULATOR_ENV_VARS) {
-    if (hasNonEmptyEnvValue(env, key)) {
-      throw new Error('Spark preview preparation refuses emulator environment settings.');
-    }
+  assertSharedSparkSafetyGuards(env, 'Spark preview preparation');
+}
+
+/**
+ * Verifies that execution is explicitly opted in to the isolated
+ * Vercel production build for sanskar-x-narutoquiz (in-memory only).
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function assertSparkProductionEnvironment(env = process.env) {
+  if (!env || typeof env !== 'object') {
+    throw new Error('Production environment configuration is missing.');
   }
 
-  for (const key of CREDENTIAL_OVERRIDE_ENV_VARS) {
-    if (hasNonEmptyEnvValue(env, key)) {
-      throw new Error('Spark preview preparation refuses credential override environment settings.');
-    }
+  assertNoMixedSparkModeFlags(env, 'Spark production validation');
+
+  if (env.VERCEL !== '1') {
+    throw new Error('Spark production validation requires VERCEL=1.');
+  }
+  if (env.VERCEL_ENV !== 'production') {
+    throw new Error('Spark production validation requires VERCEL_ENV=production.');
+  }
+  if (env.VERCEL_GIT_COMMIT_REF !== EXPECTED_PRODUCTION_BRANCH_REF) {
+    throw new Error('Spark production validation requires the main branch.');
+  }
+  if (env.VERCEL_PROJECT_ID !== EXPECTED_VERCEL_PROJECT_ID) {
+    throw new Error('Spark production validation requires the designated Vercel project ID.');
+  }
+  if (env.QUIZ_SPARK_PRODUCTION !== '1') {
+    throw new Error('Spark production validation requires QUIZ_SPARK_PRODUCTION=1.');
+  }
+  if (env.SPARK_GCP_PROJECT_NUMBER !== EXPECTED_PRODUCTION_PROJECT_NUMBER) {
+    throw new Error('Spark production validation requires the exact Spark production SPARK_GCP_PROJECT_NUMBER.');
   }
 
-  for (const key of ENDPOINT_OVERRIDE_ENV_VARS) {
-    if (hasNonEmptyEnvValue(env, key)) {
-      throw new Error('Spark preview preparation refuses endpoint override environment settings.');
-    }
-  }
-
-  if (
-    hasNonEmptyEnvValue(env, 'GOOGLE_CLOUD_UNIVERSE_DOMAIN') &&
-    env.GOOGLE_CLOUD_UNIVERSE_DOMAIN !== 'googleapis.com'
-  ) {
-    throw new Error('Spark preview preparation refuses universe domain overrides.');
-  }
-
-  for (const key of PROJECT_OVERRIDE_ENV_VARS) {
-    if (hasNonEmptyEnvValue(env, key) && env[key] !== EXPECTED_PROJECT_ID) {
-      throw new Error('Spark preview preparation detected a mismatched project environment variable.');
-    }
-  }
-
-  for (const key of DATABASE_OVERRIDE_ENV_VARS) {
-    if (hasNonEmptyEnvValue(env, key) && env[key] !== EXPECTED_DATABASE_ID) {
-      throw new Error('Spark preview preparation refuses named database environment overrides.');
-    }
-  }
-
-  if (typeof env.SPARK_WEB_CONFIG_JSON !== 'string' || env.SPARK_WEB_CONFIG_JSON.trim().length === 0) {
-    throw new Error('Spark preview preparation requires SPARK_WEB_CONFIG_JSON.');
-  }
+  assertSharedSparkSafetyGuards(env, 'Spark production validation');
 }
 
 /**
@@ -684,31 +770,47 @@ export function prepareSparkPreview({ targetDir, env = process.env } = {}) {
 }
 
 /**
- * Pure in-memory build opt-in entry point: returns { mode: 'noop', config: null }
+ * Pure in-memory build opt-in entry point: returns { mode: 'noop', target: null, config: null }
  * when no Spark signal env var is present, and otherwise enforces the full
- * Spark preview environment gate and strict web config sanitizer without
- * reading or writing any files on disk.
+ * Spark preview OR production environment gate (never mixed) and strict web config
+ * sanitizer without reading or writing any files on disk.
  * @param {Record<string, string | undefined>} [env]
- * @returns {{ mode: 'noop'; config: null } | { mode: 'spark'; config: Readonly<{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }> }}
+ * @returns {
+ *   | { mode: 'noop'; target: null; config: null }
+ *   | { mode: 'spark'; target: 'preview' | 'production'; config: Readonly<{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }> }
+ * }
  */
 export function resolveSparkPreviewConfigIfRequested(env = process.env) {
-  if (!hasSparkPreviewSignal(env)) {
-    return { mode: 'noop', config: null };
+  if (!hasAnySparkSignal(env)) {
+    return { mode: 'noop', target: null, config: null };
   }
+  assertNoMixedSparkModeFlags(env, 'Spark configuration validation');
+
+  if (hasSparkProductionSignal(env)) {
+    assertSparkProductionEnvironment(env);
+    const sanitized = parseAndSanitizeSparkWebConfig(env.SPARK_WEB_CONFIG_JSON, {
+      expectedProjectNumber: EXPECTED_PRODUCTION_PROJECT_NUMBER
+    });
+    return { mode: 'spark', target: 'production', config: Object.freeze(sanitized) };
+  }
+
   assertSparkPreviewEnvironment(env);
   const sanitized = parseAndSanitizeSparkWebConfig(env.SPARK_WEB_CONFIG_JSON, {
     expectedProjectNumber: env.SPARK_GCP_PROJECT_NUMBER
   });
-  return { mode: 'spark', config: Object.freeze(sanitized) };
+  return { mode: 'spark', target: 'preview', config: Object.freeze(sanitized) };
 }
 
 /**
  * Build-only opt-in entry point: returns { mode: 'noop' } without touching disk
- * when no Spark signal env var is present, and otherwise enforces the full
- * Spark preview preparation contract.
+ * when no Spark signal env var is present, refuses production signals unconditionally,
+ * and otherwise enforces the full Spark preview preparation contract.
  * @param {{ targetDir?: string; env?: Record<string, string | undefined> }} [options]
  */
 export function prepareSparkPreviewIfRequested({ targetDir, env = process.env } = {}) {
+  if (hasSparkProductionSignal(env)) {
+    throw new Error('Spark production mode is not permitted in file-writing preview preparation.');
+  }
   if (!hasSparkPreviewSignal(env)) {
     return { mode: /** @type {const} */ ('noop') };
   }
@@ -729,7 +831,7 @@ if (isDirectExecution) {
       const outcome = resolveSparkPreviewConfigIfRequested(process.env);
       if (outcome.mode === 'spark') {
         process.stdout.write(
-          `Validated isolated Spark preview config in memory for project ${outcome.config.projectId} using database ${outcome.config.firestoreDatabaseId}.\n`
+          `Validated isolated Spark ${outcome.target} config in memory for project ${outcome.config.projectId} using database ${outcome.config.firestoreDatabaseId}.\n`
         );
       }
     } else if (args.length === 1 && args[0] === '--build') {
