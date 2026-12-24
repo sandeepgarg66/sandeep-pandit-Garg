@@ -1233,6 +1233,30 @@ class AdminSdkExamStore implements ExamStoreAdapter {
       return fn(ctx);
     });
   }
+
+  async listAttemptScoresForTest(
+    testId: string,
+    maxDocs: number
+  ): Promise<Array<{ studentId: string; obtainedMarks: number; isDemo?: boolean }>> {
+    const safeLimit = Math.max(1, Math.min(501, Math.floor(maxDocs)));
+    const baseQuery = this.db
+      .collection('testAttempts')
+      .where('testId', '==', testId)
+      .limit(safeLimit);
+    const snap =
+      typeof (baseQuery as { select?: (...fields: string[]) => typeof baseQuery }).select === 'function'
+        ? await baseQuery.select('studentId', 'obtainedMarks', 'isDemo').get()
+        : await baseQuery.get();
+
+    return snap.docs.map(d => {
+      const data = (d.data() || {}) as Record<string, unknown>;
+      return {
+        studentId: typeof data.studentId === 'string' ? data.studentId : '',
+        obtainedMarks: Number(data.obtainedMarks),
+        isDemo: data.isDemo === true
+      };
+    });
+  }
 }
 
 export function createAdminExamStoreForDb(db: Firestore): ExamStoreAdapter {

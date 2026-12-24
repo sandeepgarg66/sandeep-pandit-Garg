@@ -58,7 +58,18 @@ export const ImmutableScorecardModal: React.FC<ImmutableScorecardModalProps> = (
 
   if (!scorecard) return null;
 
-  const activeCard = serverCard || scorecard;
+  const activeCard = serverCard
+    ? {
+        ...serverCard,
+        ...(typeof serverCard.rank !== 'number' && typeof scorecard.rank === 'number'
+          ? { rank: scorecard.rank }
+          : {}),
+        ...(typeof serverCard.totalParticipants !== 'number' &&
+        typeof scorecard.totalParticipants === 'number'
+          ? { totalParticipants: scorecard.totalParticipants }
+          : {})
+      }
+    : scorecard;
   const resolvedTitle = getStudentFacingTestTitle({
     title: activeCard.testTitle,
     subject: activeCard.subject,

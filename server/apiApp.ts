@@ -26,6 +26,7 @@ import {
   executeSubmitOfficialExam,
   type ExamStoreAdapter
 } from './examEngineService.ts';
+import { executeGetTestStanding } from './testStandingService.ts';
 import {
   createVerifiedSparkExamStore,
   resolveSparkPreviewMode,
@@ -304,6 +305,23 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
         callerToken,
         examStore,
         testId: String(req.params.testId || '')
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/exams/:testId/standing', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const examStore = await createExamStoreFn();
+      const cfg = loadFirebaseConfig();
+      const result = await executeGetTestStanding({
+        callerToken,
+        examStore,
+        testId: String(req.params.testId || ''),
+        scopeKey: `${cfg.projectId}|${cfg.firestoreDatabaseId}`
       });
       res.json(result);
     } catch (err) {

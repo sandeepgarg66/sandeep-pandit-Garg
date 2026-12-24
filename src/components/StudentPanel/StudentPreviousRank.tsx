@@ -1,14 +1,27 @@
-import React, { useMemo, useState } from 'react';
-import { History, Trophy, Award } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { History, Trophy, Award, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import type { ImmutableAttemptScorecard } from '../../types/quiz';
-import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
+import {
+  getStudentFacingTestTitle,
+  sanitizeStudentFacingError
+} from '../../lib/studentMetrics';
 import {
   buildImmutableAttemptScorecard,
   computePrivatePracticeScope,
   resolveOwnerCompletedAttempts
 } from '../../lib/privatePracticeState';
+import { fetchOfficialTestStandingViaApi } from '../../lib/examService';
+import {
+  createEmptyStandingCache,
+  formatStandingPercentile,
+  resolveVisibleStandingsForOwner,
+  shouldCommitStandingResponse,
+  type OwnerScopedStandingCacheEntry
+} from '../../lib/testStanding';
 import { ImmutableScorecardModal } from './ImmutableScorecardModal';
+
+const STANDING_MAX_CONCURRENCY = 2;
 
 export const StudentPreviousRank: React.FC = () => {
   const {
@@ -18,7 +31,8 @@ export const StudentPreviousRank: React.FC = () => {
     firebaseUser,
     verifiedRole,
     accountStatus,
-    teacherStatus
+    teacherStatus,
+    officialExamServerStatus
   } = useQuiz();
   const [activeScorecard, setActiveScorecard] = useState<{
     card: ImmutableAttemptScorecard;
@@ -47,22 +61,235 @@ export const StudentPreviousRank: React.FC = () => {
     [privateScope.canAccessPrivateRecords, privateScope.ownerKey, completedAttempts]
   );
 
+  const allowedTestIds = useMemo(
+    () => new Set(myAttempts.map(a => a.testId)),
+    [myAttempts]
+  );
+  const allowedTestIdsKey = useMemo(
+    () => Array.from(allowedTestIds).sort().join('|'),
+    [allowedTestIds]
+  );
+
+  const [standingCache, setStandingCache] = useState<OwnerScopedStandingCacheEntry>(() =>
+    createEmptyStandingCache(privateScope.ownerKey)
+  );
+  const [isRefreshingAll, setIsRefreshingAll] = useState(false);
+
+  const requestEpochRef = useRef<number>(0);
+  const activeOwnerRef = useRef<string | null>(privateScope.ownerKey);
+  const allowedTestIdsRef = useRef<ReadonlySet<string>>(allowedTestIds);
+  activeOwnerRef.current = privateScope.ownerKey;
+  allowedTestIdsRef.current = allowedTestIds;
+
+  // Reset standing cache immediately whenever owner changes (zero cross-account leak)
+  useEffect(() => {
+    requestEpochRef.current += 1;
+    setStandingCache(createEmptyStandingCache(privateScope.ownerKey));
+    setIsRefreshingAll(false);
+  }, [privateScope.ownerKey]);
+
+  const fetchStandingsForTests = useCallback(
+    async (targetTestIds: string[], options?: { force?: boolean }) => {
+      const ownerKey = activeOwnerRef.current;
+      if (!ownerKey || targetTestIds.length === 0) return;
+      if (officialExamServerStatus !== 'ready' && !options?.force) {
+        setStandingCache(prev => {
+          const base =
+            prev.ownerKey === ownerKey ? prev.byTestId : {};
+          const next = { ...base };
+          for (const testId of targetTestIds) {
+            if (!next[testId]?.standing) {
+              next[testId] = {
+                status: 'error',
+                errorMessage:
+                  officialExamServerStatus === 'checking'
+                    ? 'सर्वर स्थिति की जांच हो रही है। (Checking standing service…)'
+                    : 'लाइव रैंक सेवा अभी उपलब्ध नहीं है। (Live standing service is temporarily unavailable.)'
+              };
+            }
+          }
+          return { ownerKey, byTestId: next };
+        });
+        return;
+      }
+
+      const epoch = requestEpochRef.current;
+      const uniqueIds = Array.from(new Set(targetTestIds)).filter(id =>
+        allowedTestIdsRef.current.has(id)
+      );
+      if (uniqueIds.length === 0) return;
+
+      setStandingCache(prev => {
+        const base = prev.ownerKey === ownerKey ? { ...prev.byTestId } : {};
+        for (const testId of uniqueIds) {
+          base[testId] = {
+            ...base[testId],
+            status: 'loading',
+            errorMessage: undefined
+          };
+        }
+        return { ownerKey, byTestId: base };
+      });
+
+      const queue = [...uniqueIds];
+      const workerCount = Math.min(STANDING_MAX_CONCURRENCY, queue.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0) {
+          const testId = queue.shift();
+          if (!testId) break;
+          try {
+            const standing = await fetchOfficialTestStandingViaApi(testId, {
+              expectedUid: ownerKey
+            });
+            if (
+              !shouldCommitStandingResponse({
+                requestEpoch: epoch,
+                activeEpoch: requestEpochRef.current,
+                requestOwnerKey: ownerKey,
+                activeOwnerKey: activeOwnerRef.current,
+                testId,
+                allowedTestIds: allowedTestIdsRef.current
+              })
+            ) {
+              return;
+            }
+            setStandingCache(prev => {
+              if (prev.ownerKey !== ownerKey) return prev;
+              return {
+                ownerKey,
+                byTestId: {
+                  ...prev.byTestId,
+                  [testId]: {
+                    status: 'ready',
+                    standing,
+                    fetchedAtMs: Date.now()
+                  }
+                }
+              };
+            });
+          } catch (err: unknown) {
+            if (
+              !shouldCommitStandingResponse({
+                requestEpoch: epoch,
+                activeEpoch: requestEpochRef.current,
+                requestOwnerKey: ownerKey,
+                activeOwnerKey: activeOwnerRef.current,
+                testId,
+                allowedTestIds: allowedTestIdsRef.current
+              })
+            ) {
+              return;
+            }
+            const rawMsg = err instanceof Error ? err.message : '';
+            const safeMsg = sanitizeStudentFacingError(
+              rawMsg,
+              'लाइव रैंक अभी लोड नहीं हो सकी। कृपया पुनः प्रयास करें। (Unable to load live standing right now.)'
+            );
+            setStandingCache(prev => {
+              if (prev.ownerKey !== ownerKey) return prev;
+              return {
+                ownerKey,
+                byTestId: {
+                  ...prev.byTestId,
+                  [testId]: {
+                    status: 'error',
+                    errorMessage: safeMsg,
+                    fetchedAtMs: Date.now()
+                  }
+                }
+              };
+            });
+          }
+        }
+      });
+
+      await Promise.all(workers);
+    },
+    [officialExamServerStatus]
+  );
+
+  // Fetch live provisional standings automatically once per test on load / new submission / server recovery
+  useEffect(() => {
+    const ownerKey = privateScope.ownerKey;
+    if (!ownerKey || allowedTestIds.size === 0) return;
+
+    const currentVisible = resolveVisibleStandingsForOwner(
+      standingCache,
+      ownerKey,
+      allowedTestIds
+    );
+    const idsToLoad = Array.from(allowedTestIds).filter(testId => {
+      const existing = currentVisible[testId];
+      if (!existing) return true;
+      if (existing.status === 'error' && !existing.fetchedAtMs && officialExamServerStatus === 'ready') {
+        return true;
+      }
+      return false;
+    });
+
+    if (idsToLoad.length > 0 && officialExamServerStatus !== 'checking') {
+      void fetchStandingsForTests(idsToLoad);
+    }
+  }, [privateScope.ownerKey, allowedTestIdsKey, officialExamServerStatus]);
+
+  useEffect(() => {
+    return () => {
+      requestEpochRef.current += 1;
+    };
+  }, []);
+
+  const visibleStandings = useMemo(
+    () => resolveVisibleStandingsForOwner(standingCache, privateScope.ownerKey, allowedTestIds),
+    [standingCache, privateScope.ownerKey, allowedTestIds]
+  );
+
+  const handleRefreshAll = async () => {
+    if (isRefreshingAll || allowedTestIds.size === 0) return;
+    setIsRefreshingAll(true);
+    try {
+      await fetchStandingsForTests(Array.from(allowedTestIds), { force: true });
+    } finally {
+      setIsRefreshingAll(false);
+    }
+  };
+
   const realAttemptsList = myAttempts.map((att) => {
-    const hasRank = typeof att.rank === 'number' && att.rank > 0;
-    const hasParticipants = typeof att.totalParticipants === 'number' && att.totalParticipants > 0;
-    const computedPercentile =
-      hasRank && hasParticipants
-        ? `${Math.min(99.9, Math.max(0, Math.round((1 - (att.rank! - 1) / att.totalParticipants!) * 1000) / 10))}th Percentile`
-        : 'Pending';
+    const standingEntry = visibleStandings[att.testId];
+    const standing = standingEntry?.status === 'ready' ? standingEntry.standing : undefined;
+    const isLoadingStanding =
+      !standingEntry || standingEntry.status === 'loading';
+    const standingError =
+      standingEntry?.status === 'error' ? standingEntry.errorMessage : undefined;
+    const cohortExceeded =
+      standing?.available === false && standing.reason === 'cohort_too_large';
+
+    const hasStandingRank =
+      standing?.available === true &&
+      typeof standing.rank === 'number' &&
+      standing.rank > 0;
+    const hasStandingParticipants =
+      standing?.available === true &&
+      typeof standing.totalParticipants === 'number' &&
+      standing.totalParticipants > 0;
+
     const matchedTopic = tests.find((t) => t.id === att.testId)?.topic;
-    const scorecard = buildImmutableAttemptScorecard(
+    const baseScorecard = buildImmutableAttemptScorecard(
       att,
       privateScope.ownerKey,
       accountStatus === 'Suspended'
     );
+    const scorecard =
+      baseScorecard && hasStandingRank && hasStandingParticipants
+        ? {
+            ...baseScorecard,
+            rank: standing!.rank!,
+            totalParticipants: standing!.totalParticipants!
+          }
+        : baseScorecard;
 
     return {
       attemptId: att.id,
+      testId: att.testId,
       testName: getStudentFacingTestTitle({
         title: att.testTitle,
         subject: att.subject,
@@ -70,8 +297,14 @@ export const StudentPreviousRank: React.FC = () => {
       }),
       topicHint: matchedTopic,
       scorecard,
-      rank: hasRank ? att.rank! : null,
-      totalParticipants: hasParticipants ? att.totalParticipants! : null,
+      rank: hasStandingRank ? standing!.rank! : null,
+      totalParticipants: hasStandingParticipants ? standing!.totalParticipants! : null,
+      percentileLabel: hasStandingRank
+        ? formatStandingPercentile(standing!.percentile)
+        : null,
+      isLoadingStanding,
+      standingError,
+      cohortExceeded,
       obtainedMarks: att.obtainedMarks,
       highestMarks: att.maxMarks,
       accuracy: att.accuracy,
@@ -80,136 +313,197 @@ export const StudentPreviousRank: React.FC = () => {
         month: 'short',
         year: 'numeric'
       }),
-      percentile: computedPercentile,
       category: att.category
     };
   });
 
-  const allHistoricalRanks = realAttemptsList;
-
   return (
-    <div className="space-y-8 max-w-6xl">
+    <div className="space-y-6 sm:space-y-8 max-w-6xl w-full min-w-0">
       {/* Header */}
-      <div>
-        <div className="text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
-          <History className="w-3.5 h-3.5" />
-          <span>Historical Standing Ledger</span>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 min-w-0">
+        <div className="min-w-0">
+          <div className="text-[11px] sm:text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
+            <History className="w-3.5 h-3.5 shrink-0" />
+            <span>Live Provisional Standing Ledger</span>
+          </div>
+          <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white break-words leading-tight">
+            My Previous Ranks & Percentiles
+          </h2>
+          <p className="text-xs text-slate-400 mt-1 break-words leading-relaxed">
+            ये प्रत्येक टेस्ट की <strong className="text-slate-200">अस्थायी लाइव रैंक (Live Provisional Standing)</strong> है, जो केवल सबमिट किए गए आधिकारिक प्रयासों से सर्वर पर सुरक्षित रूप से निकाली जाती है। जब तक टेस्ट खुला है, नए प्रयास जुड़ने पर रैंक बदल सकती है।
+          </p>
         </div>
-        <h2 className="font-heading text-2xl sm:text-3xl font-extrabold text-white">
-          My Previous Ranks & Percentiles
-        </h2>
-        <p className="text-xs text-slate-400 mt-1">
-          Historical records of all officially evaluated assessments, benchmarked against state-wide aspirants and test toppers.
-        </p>
+
+        {realAttemptsList.length > 0 && (
+          <button
+            type="button"
+            disabled={isRefreshingAll}
+            onClick={() => void handleRefreshAll()}
+            className="w-full sm:w-auto px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed border border-white/10 text-slate-200 font-semibold text-xs inline-flex items-center justify-center gap-2 shrink-0 min-h-[40px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#FF8C32] ${isRefreshingAll ? 'animate-spin' : ''}`} />
+            <span>{isRefreshingAll ? 'रीफ़्रेश हो रहा है…' : 'Refresh / रीफ़्रेश करें'}</span>
+          </button>
+        )}
       </div>
 
       {/* Historical Cards Grid or Empty State */}
-      {allHistoricalRanks.length === 0 ? (
-        <div className="glass-card p-12 sm:p-16 rounded-3xl border border-white/10 text-center max-w-lg mx-auto space-y-4">
-          <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto shadow-inner">
-            <Trophy className="w-8 h-8 opacity-80" />
+      {realAttemptsList.length === 0 ? (
+        <div className="glass-card p-8 sm:p-14 rounded-3xl border border-white/10 text-center max-w-lg mx-auto space-y-4">
+          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto shadow-inner">
+            <Trophy className="w-7 h-7 sm:w-8 sm:h-8 opacity-80" />
           </div>
           <div className="space-y-1.5">
-            <h3 className="font-heading font-bold text-lg text-white">
-              No completed assessment data yet
+            <h3 className="font-heading font-bold text-base sm:text-lg text-white break-words">
+              अभी कोई सबमिट किया गया टेस्ट नहीं है / No completed attempts yet
             </h3>
-            <p className="text-xs text-slate-400 leading-relaxed max-w-sm mx-auto">
-              Historical records of your evaluated attempts, rank certificates, and percentile standing will appear here once you submit tests from the New Tests catalog.
+            <p className="text-xs text-slate-400 leading-relaxed max-w-sm mx-auto break-words">
+              जब आप New Tests से कोई आधिकारिक परीक्षा सबमिट करेंगे, तो आपकी लाइव अस्थायी रैंक, पर्सेंटाइल और स्कोरकार्ड यहाँ दिखाई देंगे।
             </p>
           </div>
           <button
+            type="button"
             onClick={() => setActiveSection('student-new-tests')}
-            className="px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition cursor-pointer"
+            className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition cursor-pointer min-h-[42px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
             Explore Available Tests
           </button>
         </div>
       ) : (
         <div className="space-y-4">
-        {allHistoricalRanks.map((item, idx) => (
-          <div
-            key={idx}
-            className="glass-card p-6 rounded-2xl border border-white/10 hover:border-[#FF8C32]/30 transition space-y-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] uppercase font-bold text-[#FF8C32] bg-[#FF8C32]/10 px-2 py-0.5 rounded">
-                    {item.category}
-                  </span>
-                  <span className="text-xs text-slate-400 font-mono">{item.testDate}</span>
-                </div>
-                <h3 className="font-heading font-bold text-base sm:text-lg text-white break-words whitespace-normal min-w-0">
-                  {item.testName}
-                </h3>
-              </div>
-
-              {/* Rank Callout */}
-              <div className="flex flex-wrap items-center gap-3 shrink-0">
-                <div className="flex items-center gap-3 bg-slate-900/90 px-4 py-2 rounded-xl border border-white/10">
-                  <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                    <Trophy className="w-5 h-5" />
+          {realAttemptsList.map((item) => (
+            <div
+              key={item.attemptId}
+              className="glass-card p-4 sm:p-6 rounded-2xl border border-white/10 hover:border-[#FF8C32]/30 transition space-y-4 min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 min-w-0">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] uppercase font-bold text-[#FF8C32] bg-[#FF8C32]/10 px-2 py-0.5 rounded">
+                      {item.category}
+                    </span>
+                    <span className="text-[11px] sm:text-xs text-slate-400 font-mono">{item.testDate}</span>
+                    {item.rank !== null && (
+                      <span className="text-[10px] font-semibold text-amber-200 bg-amber-500/10 border border-amber-400/25 px-2 py-0.5 rounded">
+                        अस्थायी लाइव / Provisional
+                      </span>
+                    )}
                   </div>
-                  <div>
-                    <span className="text-[10px] text-slate-400 uppercase font-semibold block">Secured Rank</span>
-                    <div className="font-mono text-base font-extrabold text-white">
-                      {item.rank !== null ? (
-                        <>
-                          Rank <span className="text-[#FF8C32]">#{item.rank}</span>
-                          {item.totalParticipants !== null ? ` / ${item.totalParticipants}` : ''}
-                        </>
-                      ) : (
-                        <span className="text-slate-300">— (Pending)</span>
-                      )}
+                  <h3 className="font-heading font-bold text-sm sm:text-lg text-white break-words whitespace-normal min-w-0 leading-snug">
+                    {item.testName}
+                  </h3>
+                </div>
+
+                {/* Rank Callout + Scorecard Action */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 shrink-0 w-full sm:w-auto">
+                  <div className="flex items-center gap-3 bg-slate-900/90 px-3.5 py-2.5 rounded-xl border border-white/10 min-w-0">
+                    <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                      <Trophy className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[10px] text-slate-400 uppercase font-semibold block">
+                        Test Standing (Provisional)
+                      </span>
+                      <div className="font-mono text-sm sm:text-base font-extrabold text-white break-words">
+                        {item.rank !== null && item.totalParticipants !== null ? (
+                          <>
+                            Rank <span className="text-[#FF8C32]">#{item.rank}</span> / {item.totalParticipants}
+                          </>
+                        ) : item.isLoadingStanding ? (
+                          <span className="text-xs font-sans font-semibold text-slate-300">
+                            गणना हो रही है… / Loading…
+                          </span>
+                        ) : item.cohortExceeded ? (
+                          <span className="text-xs font-sans font-semibold text-amber-300">
+                            सीमा से अधिक प्रतिभागी / Cap reached
+                          </span>
+                        ) : (
+                          <span className="text-xs font-sans font-semibold text-rose-300">
+                            लोड नहीं हुई / Unavailable
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {item.scorecard && (
+                  {item.scorecard && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveScorecard({ card: item.scorecard!, topicHint: item.topicHint })
+                      }
+                      className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition min-h-[42px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                    >
+                      <Award className="w-4 h-4 shrink-0" />
+                      <span>Scorecard</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Error / Retry or Cohort Cap Notice */}
+              {item.standingError && !item.isLoadingStanding && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl border border-rose-500/35 bg-rose-950/35 text-xs text-rose-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <span className="break-words leading-relaxed">{item.standingError}</span>
+                  </div>
                   <button
                     type="button"
-                    onClick={() =>
-                      setActiveScorecard({ card: item.scorecard!, topicHint: item.topicHint })
-                    }
-                    className="px-3.5 py-2 rounded-xl bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition"
+                    onClick={() => void fetchStandingsForTests([item.testId], { force: true })}
+                    className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer min-h-[38px]"
                   >
-                    <Award className="w-4 h-4" />
-                    <span>Scorecard</span>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry / पुनः प्रयास करें</span>
                   </button>
-                )}
-              </div>
-            </div>
+                </div>
+              )}
 
-            {/* Metrics Breakdown Grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-white/5 text-xs">
-              <div className="p-3 rounded-xl bg-white/5 space-y-0.5">
-                <span className="text-[10px] text-slate-400 uppercase block font-semibold">Your Score</span>
-                <span className="font-mono font-bold text-white text-sm">
-                  {item.obtainedMarks} Marks
-                </span>
-              </div>
-              <div className="p-3 rounded-xl bg-white/5 space-y-0.5">
-                <span className="text-[10px] text-slate-400 uppercase block font-semibold">Maximum Marks</span>
-                <span className="font-mono font-bold text-emerald-400 text-sm">
-                  {item.highestMarks} Marks
-                </span>
-              </div>
-              <div className="p-3 rounded-xl bg-white/5 space-y-0.5">
-                <span className="text-[10px] text-slate-400 uppercase block font-semibold">Accuracy</span>
-                <span className="font-mono font-bold text-sky-400 text-sm">
-                  {item.accuracy}%
-                </span>
-              </div>
-              <div className="p-3 rounded-xl bg-white/5 space-y-0.5">
-                <span className="text-[10px] text-slate-400 uppercase block font-semibold">Normalized Percentile</span>
-                <span className="font-mono font-bold text-[#FF8C32] text-sm">
-                  {item.percentile}
-                </span>
+              {item.cohortExceeded && !item.isLoadingStanding && (
+                <div className="p-3 rounded-xl border border-amber-400/30 bg-amber-950/25 text-xs text-amber-100 break-words leading-relaxed">
+                  इस टेस्ट में प्रतिभागियों की संख्या लाइव गणना सीमा (500) से अधिक है, इसलिए अभी अस्थायी लाइव रैंक उपलब्ध नहीं है। आपका स्कोर सुरक्षित है।
+                </div>
+              )}
+
+              {/* Metrics Breakdown Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 pt-3 border-t border-white/5 text-xs">
+                <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Your Score</span>
+                  <span className="font-mono font-bold text-white text-sm break-words">
+                    {item.obtainedMarks} Marks
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Maximum Marks</span>
+                  <span className="font-mono font-bold text-emerald-400 text-sm break-words">
+                    {item.highestMarks} Marks
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Accuracy</span>
+                  <span className="font-mono font-bold text-sky-400 text-sm break-words">
+                    {item.accuracy}%
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">
+                    Percentile (Live)
+                  </span>
+                  <span className="font-mono font-bold text-[#FF8C32] text-sm break-words">
+                    {item.percentileLabel !== null
+                      ? item.percentileLabel
+                      : item.isLoadingStanding
+                      ? '…'
+                      : '—'}
+                  </span>
+                </div>
               </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
       )}
 
       <ImmutableScorecardModal

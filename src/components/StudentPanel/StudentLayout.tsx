@@ -66,14 +66,14 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
   };
 
   return (
-    <div className="w-full max-w-full overflow-x-hidden min-h-screen bg-[#0B0F19] text-slate-100 flex flex-col md:flex-row">
-      {/* Mobile Top Sub-Header Bar (md:hidden) */}
-      <div className="md:hidden w-full bg-slate-900/90 border-b border-white/10 px-4 py-3 flex items-center justify-between sticky top-14 z-30 backdrop-blur-md">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div className="w-full max-w-full overflow-x-clip min-h-[calc(100vh-3.5rem)] sm:min-h-[calc(100vh-4rem)] bg-[#0B0F19] text-slate-100 flex flex-col md:flex-row">
+      {/* Mobile Top Sub-Header Bar (in-flow under Navbar to prevent sticky gap/overlap on 320–430px) */}
+      <div className="md:hidden w-full bg-slate-900/95 border-b border-white/10 px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <div className="w-8 h-8 rounded-lg bg-[#FF8C32]/15 text-[#FF8C32] flex items-center justify-center shrink-0">
             <CurrentIcon className="w-4 h-4" />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="text-xs font-bold text-white truncate">{currentTab.label}</div>
             <div className="text-[10px] text-slate-400 truncate">
               {studentProfile.name} • {studentProfile.currentGlobalRank > 0 ? `#${studentProfile.currentGlobalRank}` : 'Unranked'}
@@ -82,8 +82,9 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
         </div>
 
         <button
+          type="button"
           onClick={() => setIsMobileDrawerOpen(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[#FF8C32] text-xs font-bold cursor-pointer transition shrink-0 min-h-[36px]"
+          className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[#FF8C32] text-xs font-bold cursor-pointer transition shrink-0 min-h-[40px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
           aria-label="Open Student Navigation Menu"
         >
           <Menu className="w-4 h-4" />
@@ -288,8 +289,8 @@ export const StudentLayout: React.FC<StudentLayoutProps> = ({ children }) => {
         </div>
       </aside>
 
-      {/* Main Content Viewport */}
-      <main className="flex-1 w-full max-w-full min-w-0 pb-12 p-3 sm:p-6 lg:p-8 overflow-y-auto">
+      {/* Main Content Viewport (uses single root document scroll) */}
+      <main className="flex-1 w-full max-w-full min-w-0 pb-12 px-3 py-4 sm:p-6 lg:p-8">
         {children}
       </main>
     </div>

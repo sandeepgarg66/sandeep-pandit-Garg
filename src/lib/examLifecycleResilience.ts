@@ -19,7 +19,7 @@ export type ExamApiErrorCode =
   | 'conflict'
   | 'server_error';
 
-export type ExamOperationKind = 'start' | 'submit' | 'review' | 'scorecard';
+export type ExamOperationKind = 'start' | 'submit' | 'review' | 'scorecard' | 'standing';
 
 export interface ExamHttpClassification {
   status: number;

@@ -66,6 +66,10 @@ export interface ExamTransactionContext {
 export interface ExamStoreAdapter {
   readonly mode: 'admin_sdk';
   runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T>;
+  listAttemptScoresForTest?(
+    testId: string,
+    maxDocs: number
+  ): Promise<Array<{ studentId: string; obtainedMarks: number; isDemo?: boolean }>>;
 }
 
 function assertValidTestId(testId: unknown): string {

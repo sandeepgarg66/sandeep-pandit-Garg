@@ -8,7 +8,11 @@ import {
 } from '../lib/studentMetrics';
 import { SafeAvatar } from './Common/SafeAvatar';
 
-export const LeaderboardSection: React.FC = () => {
+interface LeaderboardSectionProps {
+  embedded?: boolean;
+}
+
+export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded = false }) => {
   const {
     dailyLeaderboard,
     weeklyLeaderboard,
@@ -58,53 +62,73 @@ export const LeaderboardSection: React.FC = () => {
   };
 
   return (
-    <section className="w-full max-w-full overflow-hidden py-10 sm:py-14 bg-[#0B0F19]">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-4 mb-8">
-          <div>
-            <div className="text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
-              <Trophy className="w-3.5 h-3.5" />
+    <section
+      className={`w-full max-w-full overflow-x-clip bg-[#0B0F19] ${
+        embedded ? 'py-1 sm:py-2' : 'py-8 sm:py-14'
+      }`}
+    >
+      <div className={embedded ? 'max-w-6xl w-full min-w-0' : 'max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 w-full min-w-0'}>
+        <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-4 mb-6 sm:mb-8 min-w-0">
+          <div className="min-w-0 w-full sm:w-auto">
+            <div className="text-[11px] sm:text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
+              <Trophy className="w-3.5 h-3.5 shrink-0" />
               <span>Competitive Rankings</span>
             </div>
-            <h2 className="font-heading text-2xl sm:text-3xl font-extrabold text-white">
+            <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white break-words leading-tight">
               Shinobi Leaderboard Arena
             </h2>
-            <p className="text-xs text-slate-400 mt-1">
+            <p className="text-xs text-slate-400 mt-1 break-words leading-relaxed">
               Top 10 aspirants ranked by verified published test scores. Private practice scores are strictly excluded from Global standings.
             </p>
           </div>
 
           {/* Leaderboard Tabs */}
-          <div className="flex bg-slate-900 p-1 rounded-xl border border-white/10 w-full sm:w-auto overflow-x-auto scrollbar-none">
+          <div
+            role="tablist"
+            aria-label="Leaderboard ranking period"
+            className="grid grid-cols-3 sm:flex bg-slate-900 p-1 rounded-xl border border-white/10 w-full sm:w-auto shrink-0 gap-1"
+          >
             <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'daily'}
               onClick={() => setActiveTab('daily')}
-              className={`flex-1 sm:flex-none px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center whitespace-nowrap ${
+              className={`px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'daily'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Daily Ranks
+              <span className="sm:hidden">Daily</span>
+              <span className="hidden sm:inline">Daily Ranks</span>
             </button>
             <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'weekly'}
               onClick={() => setActiveTab('weekly')}
-              className={`flex-1 sm:flex-none px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center whitespace-nowrap ${
+              className={`px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'weekly'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Weekly Ranks
+              <span className="sm:hidden">Weekly</span>
+              <span className="hidden sm:inline">Weekly Ranks</span>
             </button>
             <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'global'}
               onClick={() => setActiveTab('global')}
-              className={`flex-1 sm:flex-none px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center whitespace-nowrap ${
+              className={`px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'global'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Global Lifetime
+              <span className="sm:hidden">Global</span>
+              <span className="hidden sm:inline">Global Lifetime</span>
             </button>
           </div>
         </div>

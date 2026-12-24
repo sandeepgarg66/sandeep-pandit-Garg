@@ -225,7 +225,7 @@ function MainAppContent() {
           {activeSection === 'student-new-tests' && <NewTestsSection showFilters={true} />}
           {activeSection === 'student-practice' && <StudentPractice />}
           {activeSection === 'student-performance' && <StudentPerformance />}
-          {activeSection === 'student-leaderboard' && <LeaderboardSection />}
+          {activeSection === 'student-leaderboard' && <LeaderboardSection embedded />}
           {activeSection === 'student-previous-rank' && <StudentPreviousRank />}
           {activeSection === 'student-bookmarks' && <StudentBookmarks />}
           {activeSection === 'student-profile' && <StudentProfileSettings />}

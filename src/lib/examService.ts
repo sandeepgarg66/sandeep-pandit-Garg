@@ -36,6 +36,7 @@ import {
   executeAuthenticatedExamRequest,
   type ExamApiErrorCode
 } from './examLifecycleResilience';
+import type { OfficialTestStanding } from './testStanding';
 
 const ATTEMPTS_COLLECTION = 'testAttempts';
 
@@ -674,6 +675,38 @@ export async function fetchOfficialAttemptScorecardViaApi(
       const obj = raw as { scorecard?: unknown } | null;
       if (!obj?.scorecard) return null;
       return obj.scorecard as ImmutableAttemptScorecard;
+    }
+  });
+}
+
+/**
+ * Retrieves live provisional per-test standing (rank, participant count, percentile)
+ * strictly for an official assessment already submitted by the authenticated caller.
+ * Never returns peer PII or substitutes global rank.
+ */
+export async function fetchOfficialTestStandingViaApi(
+  testId: string,
+  options?: { expectedUid?: string }
+): Promise<OfficialTestStanding> {
+  return executeAuthenticatedExamRequest({
+    url: `/api/exams/${encodeURIComponent(testId)}/standing`,
+    method: 'GET',
+    expectedUid: options?.expectedUid,
+    getCurrentUser: () => auth.currentUser,
+    operation: 'standing',
+    fallbackMessage: 'लाइव रैंक अभी लोड नहीं हो सकी। (Unable to load live standing right now.)',
+    validatePayload: raw => {
+      const obj = raw as { standing?: unknown } | null;
+      const standing = obj?.standing as Partial<OfficialTestStanding> | undefined;
+      if (
+        !standing ||
+        typeof standing.testId !== 'string' ||
+        typeof standing.available !== 'boolean' ||
+        standing.provisional !== true
+      ) {
+        return null;
+      }
+      return standing as OfficialTestStanding;
     }
   });
 }
