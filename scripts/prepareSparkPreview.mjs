@@ -684,6 +684,25 @@ export function prepareSparkPreview({ targetDir, env = process.env } = {}) {
 }
 
 /**
+ * Pure in-memory build opt-in entry point: returns { mode: 'noop', config: null }
+ * when no Spark signal env var is present, and otherwise enforces the full
+ * Spark preview environment gate and strict web config sanitizer without
+ * reading or writing any files on disk.
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {{ mode: 'noop'; config: null } | { mode: 'spark'; config: Readonly<{ projectId: string; appId: string; apiKey: string; authDomain: string; firestoreDatabaseId: string; messagingSenderId: string; storageBucket?: string }> }}
+ */
+export function resolveSparkPreviewConfigIfRequested(env = process.env) {
+  if (!hasSparkPreviewSignal(env)) {
+    return { mode: 'noop', config: null };
+  }
+  assertSparkPreviewEnvironment(env);
+  const sanitized = parseAndSanitizeSparkWebConfig(env.SPARK_WEB_CONFIG_JSON, {
+    expectedProjectNumber: env.SPARK_GCP_PROJECT_NUMBER
+  });
+  return { mode: 'spark', config: Object.freeze(sanitized) };
+}
+
+/**
  * Build-only opt-in entry point: returns { mode: 'noop' } without touching disk
  * when no Spark signal env var is present, and otherwise enforces the full
  * Spark preview preparation contract.
@@ -706,7 +725,14 @@ if (isDirectExecution) {
     const args = process.argv.slice(2);
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-    if (args.length === 1 && args[0] === '--build') {
+    if (args.length === 1 && args[0] === '--validate') {
+      const outcome = resolveSparkPreviewConfigIfRequested(process.env);
+      if (outcome.mode === 'spark') {
+        process.stdout.write(
+          `Validated isolated Spark preview config in memory for project ${outcome.config.projectId} using database ${outcome.config.firestoreDatabaseId}.\n`
+        );
+      }
+    } else if (args.length === 1 && args[0] === '--build') {
       const outcome = prepareSparkPreviewIfRequested({ targetDir: repoRoot, env: process.env });
       if (outcome.mode === 'prepared') {
         process.stdout.write(
@@ -719,7 +745,7 @@ if (isDirectExecution) {
         `Prepared isolated Spark preview config for project ${result.projectId} using database ${result.firestoreDatabaseId}.\n`
       );
     } else {
-      throw new Error('prepareSparkPreview accepts only no arguments or --build.');
+      throw new Error('prepareSparkPreview accepts only no arguments, --build, or --validate.');
     }
   } catch (err) {
     const safeMessage =

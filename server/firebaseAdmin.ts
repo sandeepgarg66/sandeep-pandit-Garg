@@ -26,7 +26,24 @@ export interface FirebaseAppletConfig {
   firestoreDatabaseId: string;
 }
 
+declare const __SPARK_FIREBASE_CONFIG__: FirebaseAppletConfig | null | undefined;
+
 export function loadFirebaseConfig(): FirebaseAppletConfig {
+  if (typeof __SPARK_FIREBASE_CONFIG__ !== 'undefined' && __SPARK_FIREBASE_CONFIG__ !== null) {
+    const projectId =
+      typeof __SPARK_FIREBASE_CONFIG__.projectId === 'string'
+        ? __SPARK_FIREBASE_CONFIG__.projectId.trim()
+        : '';
+    const firestoreDatabaseId =
+      typeof __SPARK_FIREBASE_CONFIG__.firestoreDatabaseId === 'string'
+        ? __SPARK_FIREBASE_CONFIG__.firestoreDatabaseId.trim()
+        : '';
+    if (!projectId || !firestoreDatabaseId) {
+      throw new Error('Bundled Spark Firebase configuration is invalid.');
+    }
+    return { projectId, firestoreDatabaseId };
+  }
+
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
