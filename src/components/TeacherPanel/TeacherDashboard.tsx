@@ -38,6 +38,11 @@ import {
   summarizeLegacyMigrationWarnings
 } from '../../lib/testEligibility';
 import { isValidMcqForPersistence } from '../../lib/questionPersistence';
+import {
+  formatAssessmentCreatedNotice,
+  resolveSubmittedAssessmentSummary,
+  type SubmittedAssessmentSummary
+} from '../../lib/teacherAssessmentNotice';
 
 export const TeacherDashboard: React.FC = () => {
   const {
@@ -61,7 +66,7 @@ export const TeacherDashboard: React.FC = () => {
   const [testTopic, setTestTopic] = useState('Constitutional Bodies');
   const [testDuration, setTestDuration] = useState(15);
   const [negativeMarking, setNegativeMarking] = useState(true);
-  const [testCreatedNotice, setTestCreatedNotice] = useState(false);
+  const [testCreatedNotice, setTestCreatedNotice] = useState<SubmittedAssessmentSummary | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   // Question Selection State for Create Assessment Form
@@ -232,8 +237,13 @@ export const TeacherDashboard: React.FC = () => {
       qIdsSet.add(q.id);
     }
 
+    const submittedFallback: SubmittedAssessmentSummary = {
+      totalQuestions: calculatedTotalQuestions,
+      maxMarks: calculatedMaxMarks
+    };
+
     try {
-      await createTest({
+      const savedTest = await createTest({
         title: testTitle.trim(),
         description: testDescription.trim(),
         category: testCategory,
@@ -251,13 +261,13 @@ export const TeacherDashboard: React.FC = () => {
         status: 'Pending Approval'
       });
 
-      setTestCreatedNotice(true);
+      setTestCreatedNotice(resolveSubmittedAssessmentSummary(savedTest, submittedFallback));
       // Reset selection and form only after confirmed save
       setTestTitle('');
       setTestDescription('');
       setSelectedQuestionIds([]);
       setTimeout(() => {
-        setTestCreatedNotice(false);
+        setTestCreatedNotice(null);
         setActiveTab('tests');
       }, 2200);
     } catch (err) {
@@ -622,7 +632,7 @@ export const TeacherDashboard: React.FC = () => {
             {testCreatedNotice && (
               <div className="p-4 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center gap-2">
                 <CheckCircle className="w-5 h-5 shrink-0" />
-                <span>Assessment created successfully with {calculatedTotalQuestions} questions! Submitted to Admin for verification and publishing.</span>
+                <span>{formatAssessmentCreatedNotice(testCreatedNotice)}</span>
               </div>
             )}
 

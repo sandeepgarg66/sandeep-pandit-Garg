@@ -282,7 +282,7 @@ interface QuizContextType {
   }>;
   updateQuestion: (id: string, updated: Partial<Question>) => Promise<void>;
   deleteQuestion: (id: string) => Promise<void>;
-  createTest: (testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }) => Promise<void>;
+  createTest: (testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }) => Promise<Test>;
   approveTest: (testId: string) => Promise<void>;
   rejectTest: (testId: string, reason?: string) => Promise<void>;
   publishTest: (testId: string) => Promise<void>;
@@ -2668,7 +2668,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const createTest = async (
     testData: Omit<Test, 'id' | 'createdAt' | 'status'> & { status?: TestStatus }
-  ): Promise<void> => {
+  ): Promise<Test> => {
     if (!hasApprovedEducatorAccess()) {
       const msg = 'केवल सक्रिय और स्वीकृत शिक्षक या एडमिन ही टेस्ट बना सकते हैं। (Approved Teacher or Admin role required.)';
       showActionBanner('error', msg);
@@ -2828,6 +2828,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       target: trimmedTitle,
       status: 'Success'
     });
+    return createdLocalTest;
   };
 
   const approveTest = async (testId: string): Promise<void> => {
