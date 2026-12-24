@@ -19,7 +19,17 @@ import type {
 } from '../src/types/quiz.ts';
 import { assembleQuestionsFromChunks } from '../src/lib/testAnswerKeys.ts';
 import { extractSignInProviderFromClaims } from '../src/lib/bootstrapOwner.ts';
-import type { ExamSessionDoc, ExamStoreAdapter, ExamTransactionContext } from './examEngineService.ts';
+import {
+  buildStandingKey,
+  buildStandingKeyPrefixRange,
+  buildStandingKeyStrictlyHigherRange
+} from '../src/lib/testStanding.ts';
+import type {
+  AttemptStandingPageResult,
+  ExamSessionDoc,
+  ExamStoreAdapter,
+  ExamTransactionContext
+} from './examEngineService.ts';
 
 export interface FirebaseAppletConfig {
   projectId: string;
@@ -1218,7 +1228,19 @@ class AdminSdkExamStore implements ExamStoreAdapter {
         },
         createAttempt: (attemptId: string, data: TestAttempt) => {
           const ref = this.db.collection('testAttempts').doc(attemptId);
-          fsTx.create(ref, stripUndefined(data as unknown as Record<string, unknown>));
+          const cleaned = stripUndefined(data as unknown as Record<string, unknown>);
+          // Never trust any incoming standingKey; generate strictly server-side for official attempts only.
+          delete cleaned.standingKey;
+          if (cleaned.isDemo !== true) {
+            const standingKey = buildStandingKey(
+              typeof cleaned.testId === 'string' ? cleaned.testId : '',
+              Number(cleaned.obtainedMarks)
+            );
+            if (standingKey) {
+              cleaned.standingKey = standingKey;
+            }
+          }
+          fsTx.create(ref, cleaned);
         },
         setStudentProfile: (uid: string, data: Record<string, unknown>, merge = true) => {
           const ref = this.db.collection('studentProfiles').doc(uid);
@@ -1234,11 +1256,90 @@ class AdminSdkExamStore implements ExamStoreAdapter {
     });
   }
 
+  async countAttemptsForTest(testId: string): Promise<{
+    testTotal: number;
+    keyedTotal: number;
+  }> {
+    const range = buildStandingKeyPrefixRange(testId);
+    const [testSnap, keyedSnap] = await Promise.all([
+      this.db.collection('testAttempts').where('testId', '==', testId).count().get(),
+      range
+        ? this.db
+            .collection('testAttempts')
+            .where('standingKey', '>=', range.start)
+            .where('standingKey', '<', range.end)
+            .count()
+            .get()
+        : Promise.resolve(null)
+    ]);
+    return {
+      testTotal: Number(testSnap.data().count) || 0,
+      keyedTotal: keyedSnap ? Number(keyedSnap.data().count) || 0 : 0
+    };
+  }
+
+  async countAttemptsStrictlyHigherByStandingKey(
+    testId: string,
+    callerMarks: number
+  ): Promise<number> {
+    const range = buildStandingKeyStrictlyHigherRange(testId, callerMarks);
+    if (!range) {
+      throw new Error('Cannot construct standingKey range for invalid testId or marks.');
+    }
+    const snap = await this.db
+      .collection('testAttempts')
+      .where('standingKey', '>', range.after)
+      .where('standingKey', '<', range.end)
+      .count()
+      .get();
+    return Number(snap.data().count) || 0;
+  }
+
+  async listAttemptStandingProjectionPage(params: {
+    testId: string;
+    pageSize: number;
+    cursor?: unknown;
+  }): Promise<AttemptStandingPageResult> {
+    const safePageSize = Math.max(1, Math.min(500, Math.floor(params.pageSize || 500)));
+    let query = this.db
+      .collection('testAttempts')
+      .where('testId', '==', params.testId)
+      .limit(safePageSize + 1);
+
+    if (params.cursor !== undefined && params.cursor !== null) {
+      query = query.startAfter(params.cursor);
+    }
+
+    const snap =
+      typeof (query as { select?: (...fields: string[]) => typeof query }).select === 'function'
+        ? await query.select('studentId', 'obtainedMarks', 'isDemo', 'standingKey').get()
+        : await query.get();
+
+    const hasMore = snap.docs.length > safePageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, safePageSize) : snap.docs;
+    const nextCursor = hasMore ? pageDocs[pageDocs.length - 1] : null;
+
+    return {
+      rows: pageDocs.map(d => {
+        const data = (d.data() || {}) as Record<string, unknown>;
+        return {
+          docId: d.id,
+          studentId: typeof data.studentId === 'string' ? data.studentId : '',
+          obtainedMarks: Number(data.obtainedMarks),
+          isDemo: data.isDemo === true,
+          standingKey: typeof data.standingKey === 'string' ? data.standingKey : undefined
+        };
+      }),
+      nextCursor,
+      hasMore
+    };
+  }
+
   async listAttemptScoresForTest(
     testId: string,
     maxDocs: number
   ): Promise<Array<{ studentId: string; obtainedMarks: number; isDemo?: boolean }>> {
-    const safeLimit = Math.max(1, Math.min(501, Math.floor(maxDocs)));
+    const safeLimit = Math.max(1, Math.min(1_000_000, Math.floor(maxDocs)));
     const baseQuery = this.db
       .collection('testAttempts')
       .where('testId', '==', testId)

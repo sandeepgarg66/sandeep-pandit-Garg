@@ -260,8 +260,7 @@ export const StudentPreviousRank: React.FC = () => {
       !standingEntry || standingEntry.status === 'loading';
     const standingError =
       standingEntry?.status === 'error' ? standingEntry.errorMessage : undefined;
-    const cohortExceeded =
-      standing?.available === false && standing.reason === 'cohort_too_large';
+    const standingUnavailable = standing?.available === false;
 
     const hasStandingRank =
       standing?.available === true &&
@@ -304,7 +303,7 @@ export const StudentPreviousRank: React.FC = () => {
         : null,
       isLoadingStanding,
       standingError,
-      cohortExceeded,
+      standingUnavailable,
       obtainedMarks: att.obtainedMarks,
       highestMarks: att.maxMarks,
       accuracy: att.accuracy,
@@ -413,9 +412,9 @@ export const StudentPreviousRank: React.FC = () => {
                           <span className="text-xs font-sans font-semibold text-slate-300">
                             गणना हो रही है… / Loading…
                           </span>
-                        ) : item.cohortExceeded ? (
+                        ) : item.standingUnavailable ? (
                           <span className="text-xs font-sans font-semibold text-amber-300">
-                            सीमा से अधिक प्रतिभागी / Cap reached
+                            अभी उपलब्ध नहीं / Temporarily unavailable
                           </span>
                         ) : (
                           <span className="text-xs font-sans font-semibold text-rose-300">
@@ -462,9 +461,9 @@ export const StudentPreviousRank: React.FC = () => {
                 </div>
               )}
 
-              {item.cohortExceeded && !item.isLoadingStanding && (
+              {item.standingUnavailable && !item.isLoadingStanding && (
                 <div className="p-3 rounded-xl border border-amber-400/30 bg-amber-950/25 text-xs text-amber-100 break-words leading-relaxed">
-                  इस टेस्ट में प्रतिभागियों की संख्या लाइव गणना सीमा (500) से अधिक है, इसलिए अभी अस्थायी लाइव रैंक उपलब्ध नहीं है। आपका स्कोर सुरक्षित है।
+                  अभी इस टेस्ट की अस्थायी लाइव रैंक अस्थायी रूप से उपलब्ध नहीं है। आपका स्कोर सुरक्षित है — कृपया थोड़ी देर बाद रीफ़्रेश करें।
                 </div>
               )}
 

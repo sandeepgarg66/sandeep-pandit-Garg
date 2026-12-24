@@ -63,9 +63,36 @@ export interface ExamTransactionContext {
   setLeaderboardEntry(uid: string, data: LeaderboardEntryDoc, merge?: boolean): void;
 }
 
+export interface AttemptStandingQueryRow {
+  docId?: string;
+  studentId: string;
+  obtainedMarks: number;
+  isDemo?: boolean;
+  standingKey?: string;
+}
+
+export interface AttemptStandingPageResult {
+  rows: AttemptStandingQueryRow[];
+  nextCursor: unknown | null;
+  hasMore: boolean;
+}
+
 export interface ExamStoreAdapter {
   readonly mode: 'admin_sdk';
   runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T>;
+  countAttemptsForTest?(testId: string): Promise<{
+    testTotal: number;
+    keyedTotal: number;
+  }>;
+  countAttemptsStrictlyHigherByStandingKey?(
+    testId: string,
+    callerMarks: number
+  ): Promise<number>;
+  listAttemptStandingProjectionPage?(params: {
+    testId: string;
+    pageSize: number;
+    cursor?: unknown;
+  }): Promise<AttemptStandingPageResult>;
   listAttemptScoresForTest?(
     testId: string,
     maxDocs: number

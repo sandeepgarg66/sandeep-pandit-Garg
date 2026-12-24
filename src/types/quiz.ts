@@ -160,6 +160,7 @@ export interface TestAttempt {
   submittedAt: string;
   rank?: number;
   totalParticipants?: number;
+  standingKey?: string;
   isDemo?: boolean;
 }
 

@@ -381,10 +381,261 @@ test('cohort cache reuses reads inside TTL, isolates project scopes, and caps >5
     testId: 'huge-test',
     scopeKey: 'spark|(default)'
   });
-  assert.equal(largeRes.standing.available, false);
-  assert.equal(largeRes.standing.reason, 'cohort_too_large');
-  assert.equal(largeRes.standing.rank, null);
-  assert.equal(largeRes.standing.percentile, null);
+  assert.equal(largeRes.standing.available, true);
+  assert.equal(largeRes.standing.rank, 1);
+  assert.equal(largeRes.standing.totalParticipants, 502);
+  assert.equal(largeRes.standing.percentile, 100);
+});
+
+test('count-based fast path computes exact standing for 1001+ keyed attempts with zero projection scans', async () => {
+  let nowMs = 1_750_000_000_000;
+  let countCalls = 0;
+  let higherCalls = 0;
+  let scanCalls = 0;
+
+  // Build 1001 official keyed attempts:
+  // 100 @ 10, 200 @ 8, 300 @ 7.5, 401 @ 5
+  const attempts: TestAttempt[] = [];
+  for (let i = 0; i < 1001; i += 1) {
+    const score = i < 100 ? 10 : i < 300 ? 8 : i < 600 ? 7.5 : 5;
+    const uid = `k-${i}`;
+    attempts.push(
+      makeAttempt('fast-1001', uid, score, {
+        standingKey: `fast-1001|${String(Math.round(score * 100)).padStart(12, '0')}`
+      })
+    );
+  }
+
+  const users: Record<string, UserAccount> = {
+    'k-0': makeUser('k-0'),
+    'k-150': makeUser('k-150'),
+    'k-400': makeUser('k-400'),
+    'k-900': makeUser('k-900')
+  };
+  const base = makeFakeStore({ users, attempts });
+  base.countAttemptsForTest = async () => {
+    countCalls += 1;
+    return { testTotal: attempts.length, keyedTotal: attempts.length };
+  };
+  base.countAttemptsStrictlyHigherByStandingKey = async (_testId, callerMarks) => {
+    higherCalls += 1;
+    return attempts.filter(a => a.obtainedMarks > callerMarks).length;
+  };
+  base.listAttemptStandingProjectionPage = async () => {
+    scanCalls += 1;
+    return { rows: [], nextCursor: null, hasMore: false };
+  };
+
+  const service = createTestStandingService({ now: () => nowMs, cacheTtlMs: 60_000 });
+  const rTop = await service.executeGetTestStanding({
+    callerToken: makeCaller('k-0'),
+    examStore: base,
+    testId: 'fast-1001',
+    scopeKey: 'spark|(default)'
+  });
+  const rMid = await service.executeGetTestStanding({
+    callerToken: makeCaller('k-400'),
+    examStore: base,
+    testId: 'fast-1001',
+    scopeKey: 'spark|(default)'
+  });
+
+  assert.equal(rTop.standing.rank, 1);
+  assert.equal(rTop.standing.totalParticipants, 1001);
+  assert.equal(rTop.standing.percentile, 100);
+  assert.equal(rMid.standing.rank, 301);
+  assert.equal(rMid.standing.totalParticipants, 1001);
+  assert.equal(rMid.standing.percentile, 70);
+  assert.equal(scanCalls, 0);
+  assert.equal(countCalls, 1);
+  assert.equal(higherCalls, 2);
+
+  // Add a late joiner scoring 10 and expire count TTL -> rank updates without any scan
+  attempts.push(
+    makeAttempt('fast-1001', 'k-1001', 10, { standingKey: 'fast-1001|000000001000' })
+  );
+  nowMs += 61_000;
+  const rMidAfter = await service.executeGetTestStanding({
+    callerToken: makeCaller('k-400'),
+    examStore: base,
+    testId: 'fast-1001',
+    scopeKey: 'spark|(default)'
+  });
+  assert.equal(rMidAfter.standing.rank, 302);
+  assert.equal(rMidAfter.standing.totalParticipants, 1002);
+  assert.equal(scanCalls, 0);
+  assert.equal(countCalls, 2);
+});
+
+test('mixed legacy paper (2 old + 1000 new) caches ONLY legacy projection, coalesces concurrent reads, and retries transient count races', async () => {
+  let nowMs = 1_750_000_000_000;
+  let scanPages = 0;
+  let countCalls = 0;
+  let injectRaceOnce = true;
+
+  const attempts: TestAttempt[] = [
+    makeAttempt('mixed-1002', 'legacy-1', 10), // unkeyed
+    makeAttempt('mixed-1002', 'legacy-2', 7.5) // unkeyed
+  ];
+  for (let i = 0; i < 1000; i += 1) {
+    const score = i < 100 ? 9 : i < 500 ? 7.5 : 4;
+    attempts.push(
+      makeAttempt('mixed-1002', `new-${i}`, score, {
+        standingKey: `mixed-1002|${String(Math.round(score * 100)).padStart(12, '0')}`
+      })
+    );
+  }
+
+  const users: Record<string, UserAccount> = {
+    'legacy-1': makeUser('legacy-1'),
+    'legacy-2': makeUser('legacy-2'),
+    'new-0': makeUser('new-0'),
+    'new-200': makeUser('new-200'),
+    'new-700': makeUser('new-700')
+  };
+  const store = makeFakeStore({ users, attempts });
+  store.countAttemptsForTest = async () => {
+    countCalls += 1;
+    const keyedTotal = attempts.filter(a => typeof a.standingKey === 'string').length;
+    if (injectRaceOnce) {
+      injectRaceOnce = false;
+      // Simulate concurrent write race where keyedTotal temporarily exceeds testTotal
+      return { testTotal: keyedTotal - 1, keyedTotal };
+    }
+    return { testTotal: attempts.length, keyedTotal };
+  };
+  store.countAttemptsStrictlyHigherByStandingKey = async (_testId, callerMarks) =>
+    attempts.filter(a => typeof a.standingKey === 'string' && a.obtainedMarks > callerMarks).length;
+  store.listAttemptStandingProjectionPage = async ({ pageSize, cursor }) => {
+    scanPages += 1;
+    const startIdx = typeof cursor === 'number' ? cursor : 0;
+    const slice = attempts.slice(startIdx, startIdx + pageSize);
+    const hasMore = startIdx + pageSize < attempts.length;
+    return {
+      rows: slice.map(a => ({
+        docId: a.id,
+        studentId: a.studentId,
+        obtainedMarks: a.obtainedMarks,
+        isDemo: a.isDemo === true,
+        standingKey: a.standingKey
+      })),
+      nextCursor: hasMore ? startIdx + pageSize : null,
+      hasMore
+    };
+  };
+
+  const service = createTestStandingService({
+    now: () => nowMs,
+    cacheTtlMs: 60_000,
+    legacyPageSize: 500
+  });
+
+  // Concurrent burst across legacy + keyed callers coalesces legacy scan to a single pass
+  const [l1, l2, n0, n200] = await Promise.all([
+    service.executeGetTestStanding({
+      callerToken: makeCaller('legacy-1'),
+      examStore: store,
+      testId: 'mixed-1002',
+      scopeKey: 'spark|(default)'
+    }),
+    service.executeGetTestStanding({
+      callerToken: makeCaller('legacy-2'),
+      examStore: store,
+      testId: 'mixed-1002',
+      scopeKey: 'spark|(default)'
+    }),
+    service.executeGetTestStanding({
+      callerToken: makeCaller('new-0'),
+      examStore: store,
+      testId: 'mixed-1002',
+      scopeKey: 'spark|(default)'
+    }),
+    service.executeGetTestStanding({
+      callerToken: makeCaller('new-200'),
+      examStore: store,
+      testId: 'mixed-1002',
+      scopeKey: 'spark|(default)'
+    })
+  ]);
+
+  assert.equal(l1.standing.rank, 1);
+  assert.equal(l1.standing.totalParticipants, 1002);
+  assert.equal(n0.standing.rank, 2); // behind legacy-1 (10)
+  assert.equal(l2.standing.rank, 102); // behind legacy-1 (10) + 100 new @ 9
+  assert.equal(n200.standing.rank, 102); // tied with legacy-2 at 7.5
+  const pagesAfterFirstLoad = scanPages;
+  assert.equal(pagesAfterFirstLoad, 3); // ceil(1002 / 500)
+
+  // Add a NEW keyed attempt (#1003) and expire 60s count TTL -> legacyCount stays 2, ZERO rescan!
+  attempts.push(
+    makeAttempt('mixed-1002', 'new-1000', 10, { standingKey: 'mixed-1002|000000001000' })
+  );
+  nowMs += 61_000;
+  const l2After = await service.executeGetTestStanding({
+    callerToken: makeCaller('legacy-2'),
+    examStore: store,
+    testId: 'mixed-1002',
+    scopeKey: 'spark|(default)'
+  });
+  assert.equal(l2After.standing.rank, 103);
+  assert.equal(l2After.standing.totalParticipants, 1003);
+  assert.equal(scanPages, pagesAfterFirstLoad);
+  assert.ok(countCalls >= 3);
+});
+
+test('persistent count inconsistency fails safely with HTTP 503 and anomaly triggers exact deduped scan', async () => {
+  const attempts = [
+    makeAttempt('broken-counts', 'u1', 10, { standingKey: 'broken-counts|000000001000' })
+  ];
+  const brokenStore = makeFakeStore({ users: { u1: makeUser('u1') }, attempts });
+  brokenStore.countAttemptsForTest = async () => ({ testTotal: 0, keyedTotal: 5 });
+  brokenStore.countAttemptsStrictlyHigherByStandingKey = async () => 0;
+
+  const service = createTestStandingService();
+  await assert.rejects(
+    () =>
+      service.executeGetTestStanding({
+        callerToken: makeCaller('u1'),
+        examStore: brokenStore,
+        testId: 'broken-counts',
+        scopeKey: 'spark|(default)'
+      }),
+    (err: unknown) => (err as { status?: number }).status === 503
+  );
+
+  // Anomaly: demo doc carrying a standingKey + legacy unkeyed doc
+  const anomalyAttempts: TestAttempt[] = [
+    makeAttempt('anom-1', 'real-1', 8),
+    makeAttempt('anom-1', 'real-2', 6, { standingKey: 'anom-1|000000000600' }),
+    makeAttempt('anom-1', 'demo-bad', 10, { isDemo: true, standingKey: 'anom-1|000000001000' })
+  ];
+  const anomStore = makeFakeStore({
+    users: { 'real-1': makeUser('real-1'), 'real-2': makeUser('real-2') },
+    attempts: anomalyAttempts
+  });
+  anomStore.countAttemptsForTest = async () => ({ testTotal: 3, keyedTotal: 2 });
+  anomStore.countAttemptsStrictlyHigherByStandingKey = async () => 1;
+  anomStore.listAttemptStandingProjectionPage = async () => ({
+    rows: anomalyAttempts.map(a => ({
+      docId: a.id,
+      studentId: a.studentId,
+      obtainedMarks: a.obtainedMarks,
+      isDemo: a.isDemo === true,
+      standingKey: a.standingKey
+    })),
+    nextCursor: null,
+    hasMore: false
+  });
+
+  const anomRes = await service.executeGetTestStanding({
+    callerToken: makeCaller('real-1'),
+    examStore: anomStore,
+    testId: 'anom-1',
+    scopeKey: 'spark|(default)'
+  });
+  assert.equal(anomRes.standing.rank, 1);
+  assert.equal(anomRes.standing.totalParticipants, 2); // demo excluded
+  assert.equal(anomRes.standing.percentile, 100);
 });
 
 test('GET /api/exams/:testId/standing enforces auth and ownership over HTTP with zero peer PII', async () => {
