@@ -15,6 +15,12 @@ import {
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import { isEligibleCandidatePublishedTest } from '../../lib/testEligibility';
+import { auth } from '../../lib/firebase';
+import { readStoredActiveExamSession } from '../../lib/examService';
+import {
+  findResumableOfficialTest,
+  resolveDashboardPrimaryCta
+} from '../../lib/examUiFlow';
 import { SafeAvatar } from '../Common/SafeAvatar';
 
 export const StudentDashboardHome: React.FC = () => {
@@ -22,6 +28,7 @@ export const StudentDashboardHome: React.FC = () => {
     studentProfile,
     setActiveSection,
     tests,
+    activeExam,
     startTestInstructions,
     hasAttempted,
     verifiedRole,
@@ -30,9 +37,26 @@ export const StudentDashboardHome: React.FC = () => {
     officialExamServerStatus
   } = useQuiz();
 
-  const nextUnattemptedTest = tests.find(
-    t => isEligibleCandidatePublishedTest(t) && !hasAttempted(t.id)
-  );
+  const currentUid = auth.currentUser?.uid || '';
+  const resumableTest = findResumableOfficialTest({
+    tests,
+    isEligible: isEligibleCandidatePublishedTest,
+    hasAttempted,
+    getStoredSession: (testId) =>
+      currentUid ? readStoredActiveExamSession(testId, currentUid) : null,
+    activeExam: activeExam.test
+      ? {
+          testId: activeExam.test.id,
+          status: activeExam.status,
+          startedAt: activeExam.startedAt,
+          serverDeadlineMs: activeExam.serverDeadlineMs
+        }
+      : null
+  });
+  const primaryCta = resolveDashboardPrimaryCta({
+    hasResumableTest: Boolean(resumableTest),
+    officialExamServerStatus
+  });
 
   return (
     <div className="space-y-8 max-w-6xl">
@@ -110,23 +134,25 @@ export const StudentDashboardHome: React.FC = () => {
             </div>
           </div>
 
-          {nextUnattemptedTest && (
-            <button
-              type="button"
-              disabled={officialExamServerStatus !== 'ready'}
-              onClick={() => startTestInstructions(nextUnattemptedTest)}
-              className="px-5 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-md transition flex items-center gap-2 shrink-0 cursor-pointer"
-            >
+          <button
+            type="button"
+            disabled={primaryCta.disabled}
+            onClick={() => {
+              if (primaryCta.kind === 'resume' && resumableTest) {
+                void startTestInstructions(resumableTest);
+              } else {
+                setActiveSection('student-new-tests');
+              }
+            }}
+            className="px-5 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-md transition flex items-center gap-2 shrink-0 cursor-pointer"
+          >
+            {primaryCta.kind === 'resume' ? (
               <Zap className="w-4 h-4 fill-slate-950" />
-              <span>
-                {officialExamServerStatus === 'ready'
-                  ? 'Resume Daily Assessment'
-                  : officialExamServerStatus === 'checking'
-                  ? 'Checking Exam Service…'
-                  : 'Exam Service Offline'}
-              </span>
-            </button>
-          )}
+            ) : (
+              <BookOpen className="w-4 h-4" />
+            )}
+            <span>{primaryCta.label}</span>
+          </button>
         </div>
       </div>
 

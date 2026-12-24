@@ -344,6 +344,20 @@ function stampSessionScope(
 }
 
 /**
+ * Reads a stored active exam session draft strictly within the current project+database scope
+ * and student UID without modifying or migrating any storage entry.
+ */
+export function readStoredActiveExamSession(
+  testId: string,
+  studentId: string,
+  scope: ExamSessionProjectScope = firebaseProjectScope
+): ActiveExamSession | null {
+  if (!testId || !studentId) return null;
+  const sessionKey = buildExamSessionStorageKey(testId, studentId, scope);
+  return parseStoredExamSession(safeStorageGet(sessionKey), studentId, testId, scope);
+}
+
+/**
  * Initializes a local Demo exam session.
  * Never writes questions, correctAnswer, or explanations to localStorage.
  */

@@ -22,6 +22,7 @@ import { SubmitConfirmationModal } from './SubmitConfirmationModal';
 import { DEFAULT_QUESTION_MARKS, resolveQuestionMarks } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
+import { resolveLastQuestionPrimaryAction } from '../../lib/examUiFlow';
 import { computeExamSubmitTally } from '../../lib/submitTally';
 import {
   buildExamAttemptKey,
@@ -391,8 +392,25 @@ export const ExaminationScreen: React.FC = () => {
                 </button>
 
                 <button
-                  onClick={saveAndNext}
-                  className="px-5 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow-md transition flex items-center gap-1 cursor-pointer"
+                  type="button"
+                  disabled={
+                    resolveLastQuestionPrimaryAction({
+                      isLastQuestion,
+                      isSubmitting: isSubmittingExam
+                    }) === 'disabled'
+                  }
+                  onClick={() => {
+                    const action = resolveLastQuestionPrimaryAction({
+                      isLastQuestion,
+                      isSubmitting: isSubmittingExam
+                    });
+                    if (action === 'open_review_modal') {
+                      setIsSubmitModalOpen(true);
+                    } else if (action === 'save_and_next') {
+                      saveAndNext();
+                    }
+                  }}
+                  className="px-5 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs shadow-md transition flex items-center gap-1 cursor-pointer"
                 >
                   <span>{isLastQuestion ? 'Review Answers' : 'Save & Next'}</span>
                   <ChevronRight className="w-4 h-4" />
@@ -475,8 +493,25 @@ export const ExaminationScreen: React.FC = () => {
         </button>
 
         <button
-          onClick={saveAndNext}
-          className="py-2.5 px-4 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow flex items-center gap-1 cursor-pointer shrink-0 min-h-[44px]"
+          type="button"
+          disabled={
+            resolveLastQuestionPrimaryAction({
+              isLastQuestion,
+              isSubmitting: isSubmittingExam
+            }) === 'disabled'
+          }
+          onClick={() => {
+            const action = resolveLastQuestionPrimaryAction({
+              isLastQuestion,
+              isSubmitting: isSubmittingExam
+            });
+            if (action === 'open_review_modal') {
+              setIsSubmitModalOpen(true);
+            } else if (action === 'save_and_next') {
+              saveAndNext();
+            }
+          }}
+          className="py-2.5 px-4 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs shadow flex items-center gap-1 cursor-pointer shrink-0 min-h-[44px]"
         >
           <span>{isLastQuestion ? 'Review' : 'Next'}</span>
           <ChevronRight className="w-4 h-4" />

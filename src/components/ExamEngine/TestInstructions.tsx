@@ -8,12 +8,20 @@ import {
 } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
+import {
+  canBeginExamClick,
+  hasAcknowledgedServerSession,
+  resolveBriefingQuestionCount
+} from '../../lib/examUiFlow';
 
 export const TestInstructions: React.FC = () => {
   const {
     activeExam,
     beginExamination,
     cancelExam,
+    isStartingExam,
+    examStartError,
+    clearExamStartError,
     studentProfile,
     officialExamServerStatus,
     retryExamServerCheck,
@@ -24,6 +32,13 @@ export const TestInstructions: React.FC = () => {
   if (!activeExam.test) return null;
   const test = activeExam.test;
   const isDemo = isDemoTestRecord(test);
+  const isResumingSession =
+    !isDemo &&
+    hasAcknowledgedServerSession({
+      startedAt: activeExam.startedAt,
+      serverDeadlineMs: activeExam.serverDeadlineMs
+    });
+  const totalQuestionCount = resolveBriefingQuestionCount(test);
   const totalMaxMarks = calculateTestTotalMarks(test.questions, test.maxMarks);
   const markingScheme = summarizeTestMarkingScheme(
     test.questions,
@@ -32,6 +47,12 @@ export const TestInstructions: React.FC = () => {
   const positiveMarkLabel = markingScheme.isUniform
     ? `+${markingScheme.minMark}`
     : `+${markingScheme.minMark} to +${markingScheme.maxMark}`;
+  const canStartNow = canBeginExamClick({
+    agreed,
+    isDemo,
+    officialExamServerStatus,
+    isStartingExam
+  });
 
   return (
     <div className="w-full max-w-4xl mx-auto py-6 sm:py-8 px-3 sm:px-6 overflow-x-hidden">
@@ -64,8 +85,10 @@ export const TestInstructions: React.FC = () => {
           </div>
 
           <button
+            type="button"
+            disabled={isStartingExam}
             onClick={cancelExam}
-            className="p-2 text-slate-400 hover:text-white rounded-lg transition shrink-0"
+            className="p-2 text-slate-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition shrink-0"
             title="Cancel & Go Back"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -77,7 +100,7 @@ export const TestInstructions: React.FC = () => {
           <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Total Questions</span>
             <span className="font-mono text-base font-extrabold text-white">
-              {test.questions.length} {test.questions.length === 1 ? 'Question' : 'Questions'}
+              {totalQuestionCount} {totalQuestionCount === 1 ? 'Question' : 'Questions'}
             </span>
           </div>
 
@@ -152,9 +175,13 @@ export const TestInstructions: React.FC = () => {
           <label className="flex items-start gap-3 text-xs text-slate-300 cursor-pointer select-none">
             <input
               type="checkbox"
+              disabled={isStartingExam}
               checked={agreed}
-              onChange={(e) => setAgreed(e.target.checked)}
-              className="mt-0.5 rounded accent-[#FF8C32] w-4 h-4 cursor-pointer"
+              onChange={(e) => {
+                setAgreed(e.target.checked);
+                if (examStartError) clearExamStartError();
+              }}
+              className="mt-0.5 rounded accent-[#FF8C32] w-4 h-4 cursor-pointer disabled:cursor-not-allowed"
             />
             <span>
               I, <strong>{studentProfile.name}</strong>, have read and understood all the above examination instructions, including the <strong>Option E No-Response rule</strong>{' '}
@@ -209,21 +236,54 @@ export const TestInstructions: React.FC = () => {
             </div>
           )}
 
+          {isResumingSession && (
+            <div className="p-3 rounded-xl border border-amber-400/30 bg-amber-500/10 text-xs text-amber-100">
+              An active server session is already in progress for this assessment. Your original timer will continue without resetting.
+            </div>
+          )}
+
+          {examStartError && !isStartingExam && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-2xl border border-rose-500/40 bg-rose-950/60 text-xs text-rose-100"
+            >
+              <p className="font-semibold leading-relaxed">{examStartError}</p>
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
             <button
+              type="button"
+              disabled={isStartingExam}
               onClick={cancelExam}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl border border-white/10 hover:bg-white/5 text-slate-300 font-semibold text-xs transition cursor-pointer text-center"
+              className="w-full sm:w-auto px-5 py-2.5 rounded-xl border border-white/10 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 font-semibold text-xs transition cursor-pointer text-center"
             >
               Cancel & Return
             </button>
 
             <button
-              onClick={beginExamination}
-              disabled={!agreed || (!isDemo && officialExamServerStatus !== 'ready')}
+              type="button"
+              onClick={() => void beginExamination()}
+              disabled={!canStartNow}
               className="w-full sm:w-auto px-8 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-lg shadow-orange-500/20 transition flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Play className="w-4 h-4 fill-slate-950" />
-              <span>{isDemo ? 'Start Demo Examination' : 'Start Examination'}</span>
+              {isStartingExam ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                  <span>Starting Examination…</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4 fill-slate-950" />
+                  <span>
+                    {isDemo
+                      ? 'Start Demo Examination'
+                      : isResumingSession
+                      ? 'Resume Examination'
+                      : 'Start Examination'}
+                  </span>
+                </>
+              )}
             </button>
           </div>
         </div>

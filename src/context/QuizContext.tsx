@@ -82,6 +82,7 @@ import {
   fetchCandidateSubmissions,
   fetchOfficialExamReviewViaApi,
   fetchOfficialExamServerReadiness,
+  readStoredActiveExamSession,
   sanitizeTestForCandidate,
   startOfficialExamViaApi,
   submitOfficialExamViaApi,
@@ -92,6 +93,11 @@ import {
   resolveSubmitFailureRecovery,
   shouldClearLocalSessionOnExamError
 } from '../lib/examLifecycleResilience';
+import {
+  isStoredSessionResumable,
+  shouldCallStartApiOnBeginExam,
+  shouldCreateServerSessionInInstructions
+} from '../lib/examUiFlow';
 import { DEMO_SCORE_NOTICE, isDemoModeEnvironment, isDemoTestRecord } from '../lib/demoMode';
 import {
   type CatalogErrorKind,
@@ -240,11 +246,14 @@ interface QuizContextType {
 
   // Examination Engine
   activeExam: ActiveExamState;
+  isStartingExam: boolean;
+  examStartError: string | null;
+  clearExamStartError: () => void;
   isSubmittingExam: boolean;
   examSubmitError: ExamSubmitErrorState | null;
   clearExamSubmitError: () => void;
   startTestInstructions: (test: Test) => Promise<void>;
-  beginExamination: () => void;
+  beginExamination: () => Promise<void>;
   selectAnswer: (questionId: string, option: StudentResponseKey) => void;
   clearResponse: (questionId: string) => void;
   markForReview: (questionId: string) => void;
@@ -526,8 +535,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [activeExam, setActiveExam] = useState<ActiveExamState>(() => createIdleActiveExamState());
   const activeExamRef = useRef<ActiveExamState>(activeExam);
   activeExamRef.current = activeExam;
+  const [isStartingExam, setIsStartingExam] = useState<boolean>(false);
+  const [examStartError, setExamStartError] = useState<string | null>(null);
   const [isSubmittingExam, setIsSubmittingExam] = useState<boolean>(false);
   const [examSubmitError, setExamSubmitError] = useState<ExamSubmitErrorState | null>(null);
+  const clearExamStartError = useCallback(() => setExamStartError(null), []);
   const clearExamSubmitError = useCallback(() => setExamSubmitError(null), []);
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -901,6 +913,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
+        setIsStartingExam(false);
+        setExamStartError(null);
         submissionAttemptIdRef.current += 1;
         isSubmittingRef.current = false;
         autoSubmitAttemptedRef.current = false;
@@ -1195,6 +1209,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
+        setIsStartingExam(false);
+        setExamStartError(null);
         submissionAttemptIdRef.current += 1;
         isSubmittingRef.current = false;
         autoSubmitAttemptedRef.current = false;
@@ -1478,6 +1494,68 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     return auth.currentUser?.uid || '';
   };
 
+  const handleOfficialExamStartFailure = (
+    testId: string,
+    uid: string,
+    requestAuthEpoch: number,
+    error: unknown,
+    surface: 'banner' | 'instructions'
+  ) => {
+    if (
+      !isExamMutationStillValid({
+        requestAuthEpoch,
+        currentAuthEpoch: authEpochRef.current,
+        requestUid: uid,
+        currentAuthUid: auth.currentUser?.uid
+      })
+    ) {
+      return;
+    }
+
+    // Preserve local draft answers on disconnects, timeouts, 401 expired auth, and 503/5xx!
+    // Clear ONLY when server confirms permanent finality (already_submitted, deadline_expired, not_found).
+    if (shouldClearLocalSessionOnExamError(error)) {
+      clearExamSession(testId, uid);
+    }
+
+    if (error instanceof ExamApiError && error.code === 'server_unavailable') {
+      setOfficialExamServerStatus('unavailable');
+      setAdminSdkConfigured(false);
+    }
+
+    if (error instanceof ExamApiError && error.code === 'already_submitted') {
+      checkStudentAttempted(testId, uid)
+        .then(foundAttempt => {
+          if (
+            foundAttempt &&
+            foundAttempt.studentId === uid &&
+            isExamMutationStillValid({
+              requestAuthEpoch,
+              currentAuthEpoch: authEpochRef.current,
+              requestUid: uid,
+              currentAuthUid: auth.currentUser?.uid
+            })
+          ) {
+            setCompletedAttempts(prev => [
+              foundAttempt,
+              ...prev.filter(a => a.testId !== foundAttempt.testId && a.id !== foundAttempt.id)
+            ]);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const rawMsg = error instanceof Error ? error.message : '';
+    const msg = sanitizeStudentFacingError(
+      rawMsg,
+      OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE
+    );
+    if (surface === 'instructions') {
+      setExamStartError(msg);
+    }
+    showActionBanner('error', msg);
+  };
+
   const startTestInstructions = async (test: Test) => {
     const isDemo = isDemoTestRecord(test);
     if (isDemo && (!demoModeAvailable || !isDemoMode)) {
@@ -1504,6 +1582,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const requestAuthEpoch = authEpochRef.current;
     const myStartId = ++startAttemptIdRef.current;
     isStartingExamRef.current = true;
+    setExamStartError(null);
 
     try {
       if (!isDemo) {
@@ -1557,7 +1636,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return;
       }
 
-      // Official assessments: check local attempt cache quickly, then start/resume server-authenticated session (fail closed!)
+      // Official assessments: check local attempt cache quickly (One Student = One Attempt Policy)
       if (hasAttempted(test.id)) {
         showActionBanner(
           'warning',
@@ -1566,6 +1645,39 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return;
       }
 
+      const storedSession = readStoredActiveExamSession(test.id, uid);
+      const hasStoredResumableSession = isStoredSessionResumable(storedSession);
+
+      // Fresh attempt: open briefing BEFORE creating a server session so the timer never ticks while reading instructions.
+      if (!shouldCreateServerSessionInInstructions({ isDemo: false, hasStoredResumableSession })) {
+        examSessionEpochRef.current += 1;
+        const normalizedTest = normalizeTestRecord(test);
+        const sanitizedTest = sanitizeTestForCandidate(normalizedTest);
+        activeExamTestRef.current = sanitizedTest;
+
+        const initialStates: Record<string, QuestionState> = {};
+        sanitizedTest.questions.forEach((q, idx) => {
+          initialStates[q.id] = idx === 0 ? 'not_answered' : 'not_visited';
+        });
+
+        autoSubmitAttemptedRef.current = false;
+        setExamSubmitError(null);
+        setActiveExam({
+          test: sanitizedTest,
+          status: 'instructions',
+          currentQuestionIndex: 0,
+          answers: {},
+          questionStates: initialStates,
+          remainingSeconds: normalizedTest.durationMinutes * 60,
+          lastAttemptResult: null,
+          serverDeadlineMs: 0,
+          startedAt: ''
+        });
+        setActiveSection('exam');
+        return;
+      }
+
+      // Existing resumable session: recover authoritative server session & deadline without resetting the timer.
       try {
         const { test: serverSanitizedTest, session: serverSession } = await startOfficialExamViaApi(test.id, {
           expectedUid: uid
@@ -1601,56 +1713,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         });
         setActiveSection('exam');
       } catch (error: unknown) {
-        if (
-          !isExamMutationStillValid({
-            requestAuthEpoch,
-            currentAuthEpoch: authEpochRef.current,
-            requestUid: uid,
-            currentAuthUid: auth.currentUser?.uid
-          })
-        ) {
-          return;
-        }
-
-        // Preserve local draft answers on disconnects, timeouts, 401 expired auth, and 503/5xx!
-        // Clear ONLY when server confirms permanent finality (already_submitted, deadline_expired, not_found).
-        if (shouldClearLocalSessionOnExamError(error)) {
-          clearExamSession(test.id, uid);
-        }
-
-        if (error instanceof ExamApiError && error.code === 'server_unavailable') {
-          setOfficialExamServerStatus('unavailable');
-          setAdminSdkConfigured(false);
-        }
-
-        if (error instanceof ExamApiError && error.code === 'already_submitted') {
-          checkStudentAttempted(test.id, uid)
-            .then(foundAttempt => {
-              if (
-                foundAttempt &&
-                foundAttempt.studentId === uid &&
-                isExamMutationStillValid({
-                  requestAuthEpoch,
-                  currentAuthEpoch: authEpochRef.current,
-                  requestUid: uid,
-                  currentAuthUid: auth.currentUser?.uid
-                })
-              ) {
-                setCompletedAttempts(prev => [
-                  foundAttempt,
-                  ...prev.filter(a => a.testId !== foundAttempt.testId && a.id !== foundAttempt.id)
-                ]);
-              }
-            })
-            .catch(() => {});
-        }
-
-        const rawMsg = error instanceof Error ? error.message : '';
-        const msg = sanitizeStudentFacingError(
-          rawMsg,
-          OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE
-        );
-        showActionBanner('error', msg);
+        handleOfficialExamStartFailure(test.id, uid, requestAuthEpoch, error, 'banner');
       }
     } finally {
       if (startAttemptIdRef.current === myStartId) {
@@ -1659,15 +1722,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
-  const beginExamination = () => {
+  const beginExamination = async (): Promise<void> => {
     const currentExam = activeExamRef.current;
     if (!currentExam.test) return;
+    if (isStartingExamRef.current) return;
     const uid = getExamSessionUid(currentExam.test);
 
     if (isDemoTestRecord(currentExam.test)) {
       const session = initializeExamSession(currentExam.test, uid);
       const remainingSecs = Math.max(0, Math.floor((session.serverDeadlineMs - Date.now()) / 1000));
       autoSubmitAttemptedRef.current = false;
+      setExamStartError(null);
       setExamSubmitError(null);
 
       setActiveExam(prev => ({
@@ -1684,44 +1749,106 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     if (!uid || (lastAuthUidRef.current && uid !== lastAuthUidRef.current)) {
-      showActionBanner(
-        'info',
-        'आधिकारिक परीक्षा शुरू करने के लिए कृपया साइन इन करें। (Please sign in before starting an official test.)'
-      );
+      const msg =
+        'आधिकारिक परीक्षा शुरू करने के लिए कृपया साइन इन करें। (Please sign in before starting an official test.)';
+      setExamStartError(msg);
+      showActionBanner('info', msg);
       return;
     }
 
     if (officialExamServerStatus !== 'ready') {
+      setExamStartError(OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
       showActionBanner('warning', OFFICIAL_EXAM_SERVICE_UNAVAILABLE_MESSAGE);
       return;
     }
 
-    if (!currentExam.startedAt || currentExam.serverDeadlineMs <= 0) {
-      showActionBanner('error', 'Server exam session is missing. Please restart the assessment.');
+    // Resumed session already holds an acknowledged server deadline — enter exam without duplicate /start or timer reset.
+    if (
+      !shouldCallStartApiOnBeginExam({
+        isDemo: false,
+        startedAt: currentExam.startedAt,
+        serverDeadlineMs: currentExam.serverDeadlineMs
+      })
+    ) {
+      const syncedSession = syncSessionWithServerMetadata(currentExam.test, uid, {
+        sessionId: '',
+        testId: currentExam.test.id,
+        studentId: uid,
+        startedAt: currentExam.startedAt,
+        serverDeadlineMs: currentExam.serverDeadlineMs
+      });
+      const remainingSecs = Math.max(0, Math.floor((currentExam.serverDeadlineMs - Date.now()) / 1000));
+      autoSubmitAttemptedRef.current = false;
+      setExamStartError(null);
+      setExamSubmitError(null);
+
+      setActiveExam(prev => ({
+        ...prev,
+        status: 'in_progress',
+        answers: syncedSession.answers,
+        questionStates: syncedSession.questionStates,
+        currentQuestionIndex: syncedSession.currentQuestionIndex,
+        serverDeadlineMs: syncedSession.serverDeadlineMs,
+        startedAt: syncedSession.startedAt,
+        remainingSeconds: remainingSecs
+      }));
       return;
     }
 
-    const syncedSession = syncSessionWithServerMetadata(currentExam.test, uid, {
-      sessionId: '',
-      testId: currentExam.test.id,
-      studentId: uid,
-      startedAt: currentExam.startedAt,
-      serverDeadlineMs: currentExam.serverDeadlineMs
-    });
-    const remainingSecs = Math.max(0, Math.floor((currentExam.serverDeadlineMs - Date.now()) / 1000));
-    autoSubmitAttemptedRef.current = false;
-    setExamSubmitError(null);
+    // Fresh official attempt: create the authoritative server session ONLY upon acknowledged Start Examination click.
+    const testId = currentExam.test.id;
+    const requestAuthEpoch = authEpochRef.current;
+    const requestExamSessionEpoch = examSessionEpochRef.current;
+    const myStartId = ++startAttemptIdRef.current;
+    isStartingExamRef.current = true;
+    setIsStartingExam(true);
+    setExamStartError(null);
 
-    setActiveExam(prev => ({
-      ...prev,
-      status: 'in_progress',
-      answers: syncedSession.answers,
-      questionStates: syncedSession.questionStates,
-      currentQuestionIndex: syncedSession.currentQuestionIndex,
-      serverDeadlineMs: syncedSession.serverDeadlineMs,
-      startedAt: syncedSession.startedAt,
-      remainingSeconds: remainingSecs
-    }));
+    try {
+      const { test: serverSanitizedTest, session: serverSession } = await startOfficialExamViaApi(
+        testId,
+        { expectedUid: uid }
+      );
+      if (
+        !isExamMutationStillValid({
+          requestAuthEpoch,
+          currentAuthEpoch: authEpochRef.current,
+          requestUid: uid,
+          currentAuthUid: auth.currentUser?.uid,
+          requestExamSessionEpoch,
+          currentExamSessionEpoch: examSessionEpochRef.current
+        })
+      ) {
+        return;
+      }
+
+      examSessionEpochRef.current += 1;
+      activeExamTestRef.current = serverSanitizedTest;
+      const syncedSession = syncSessionWithServerMetadata(serverSanitizedTest, uid, serverSession);
+      const remainingSecs = Math.max(0, Math.floor((serverSession.serverDeadlineMs - Date.now()) / 1000));
+
+      autoSubmitAttemptedRef.current = false;
+      setExamStartError(null);
+      setExamSubmitError(null);
+      setActiveExam({
+        test: serverSanitizedTest,
+        status: 'in_progress',
+        currentQuestionIndex: syncedSession.currentQuestionIndex,
+        answers: syncedSession.answers,
+        questionStates: syncedSession.questionStates,
+        remainingSeconds: remainingSecs,
+        lastAttemptResult: null,
+        serverDeadlineMs: serverSession.serverDeadlineMs,
+        startedAt: serverSession.startedAt
+      });
+    } catch (error: unknown) {
+      handleOfficialExamStartFailure(testId, uid, requestAuthEpoch, error, 'instructions');
+    } finally {
+      if (startAttemptIdRef.current === myStartId) {
+        isStartingExamRef.current = false;
+        setIsStartingExam(false);
+      }
+    }
   };
 
   const selectAnswer = (questionId: string, option: StudentResponseKey) => {
@@ -2156,6 +2283,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
     }
     examSessionEpochRef.current += 1;
+    startAttemptIdRef.current += 1;
+    isStartingExamRef.current = false;
+    setIsStartingExam(false);
+    setExamStartError(null);
     submissionAttemptIdRef.current += 1;
     isSubmittingRef.current = false;
     autoSubmitAttemptedRef.current = false;
@@ -3885,6 +4016,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         subjects,
         allStudents,
         activeExam,
+        isStartingExam,
+        examStartError,
+        clearExamStartError,
         isSubmittingExam,
         examSubmitError,
         clearExamSubmitError,
