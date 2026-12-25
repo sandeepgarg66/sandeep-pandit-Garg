@@ -150,7 +150,9 @@ import {
 } from '../lib/productionDataService';
 import {
   computeLeaderboardPeriodCutoffs,
+  isLeaderboardEntryGlobalEligible,
   normalizeLeaderboardDocForPeriod,
+  shouldFetchPersonalGlobalRank,
   shouldLoadLeaderboardForSection,
   type LeaderboardPeriod,
   type PersonalGlobalRankStatus
@@ -1061,18 +1063,29 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     void ensureLeaderboardPeriodLoaded('global');
   }, [activeSection, firebaseUser?.uid, reloadCounter, ensureLeaderboardPeriodLoaded]);
 
-  // Resolve exact personal global rank via getCountFromServer ONLY when authenticated user
-  // is outside Global Top 10 and has verified attempts/points on a leaderboard-aware section.
+  // Resolve exact personal global rank via cached getCountFromServer for:
+  // 1. Cold deep links / reloads on /student/rank (`student-previous-rank`) even while Global Top 10 is idle,
+  //    without triggering any public leaderboard fetch.
+  // 2. Authenticated users outside Global Top 10 on leaderboard-aware sections after Global Top 10 is ready.
   useEffect(() => {
     const uid = firebaseUser?.uid || null;
-    if (!uid) return;
-    if (!shouldLoadLeaderboardForSection(activeSection)) return;
-    if (leaderboardPeriodStatus.global !== 'ready') return;
-    if (isCurrentUserInGlobalTop10) return;
-    if (studentProfile.uid !== uid) return;
+    if (
+      shouldFetchPersonalGlobalRank({
+        section: activeSection,
+        authUid: uid,
+        profileUid: studentProfile.uid || null,
+        globalBoardStatus: leaderboardPeriodStatus.global,
+        isInGlobalTop10: isCurrentUserInGlobalTop10
+      }) !== 'fetch' ||
+      !uid
+    ) {
+      return;
+    }
 
-    const hasVerifiedActivity =
-      studentProfile.totalTestsAttempted > 0 || studentProfile.lifetimePoints > 0;
+    const hasVerifiedActivity = isLeaderboardEntryGlobalEligible({
+      testsAttempted: studentProfile.totalTestsAttempted,
+      lifetimePoints: studentProfile.lifetimePoints
+    });
     if (!hasVerifiedActivity) {
       setPersonalGlobalRankStatus('ready');
       setStudentProfile(prev =>
@@ -1109,6 +1122,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     return () => {
       cancelled = true;
+      if (personalRankEpochRef.current === rankEpoch) {
+        personalRankEpochRef.current += 1;
+      }
     };
   }, [
     activeSection,

@@ -14,6 +14,7 @@ import {
   getLeaderboardPeriodResetKey,
   getLeaderboardTimestampField,
   isLeaderboardEntryGlobalEligible,
+  shouldFetchPersonalGlobalRank,
   shouldLoadLeaderboardForSection
 } from './leaderboardFetch.ts';
 
@@ -676,4 +677,99 @@ test('Phase 40c: zero-marks official attempt is globally eligible and ranked con
   assert.match(dataServiceSrc, /fetchRecentPage:/);
   assert.match(dataServiceSrc, /where\(timestampField, '>=', cutoffIso\)/);
   assert.match(dataServiceSrc, /orderBy\(timestampField, 'desc'\)/);
+});
+
+test('Phase 40d: cold /student/rank deep link resolves personal global rank while keeping public leaderboard gated', () => {
+  // Public leaderboard MUST remain disabled on /student/rank
+  assert.equal(shouldLoadLeaderboardForSection('student-previous-rank'), false);
+
+  // Cold deep link / reload on /student/rank with idle global board -> fetch personal rank
+  assert.equal(
+    shouldFetchPersonalGlobalRank({
+      section: 'student-previous-rank',
+      authUid: 'student-1',
+      profileUid: 'student-1',
+      globalBoardStatus: 'idle',
+      isInGlobalTop10: false
+    }),
+    'fetch'
+  );
+
+  // Zero-score official attempt eligibility still matches shared helper
+  assert.equal(isLeaderboardEntryGlobalEligible({ testsAttempted: 1, lifetimePoints: 0 }), true);
+
+  // Unauthenticated, mismatched UID, or already known Top 10 -> skip
+  assert.equal(
+    shouldFetchPersonalGlobalRank({
+      section: 'student-previous-rank',
+      authUid: null,
+      profileUid: 'student-1',
+      globalBoardStatus: 'idle',
+      isInGlobalTop10: false
+    }),
+    'skip'
+  );
+  assert.equal(
+    shouldFetchPersonalGlobalRank({
+      section: 'student-previous-rank',
+      authUid: 'student-1',
+      profileUid: 'other-user',
+      globalBoardStatus: 'idle',
+      isInGlobalTop10: false
+    }),
+    'skip'
+  );
+  assert.equal(
+    shouldFetchPersonalGlobalRank({
+      section: 'student-previous-rank',
+      authUid: 'student-1',
+      profileUid: 'student-1',
+      globalBoardStatus: 'ready',
+      isInGlobalTop10: true
+    }),
+    'skip'
+  );
+
+  // Other gated routes stay skipped even when authenticated
+  for (const route of ['about', 'contact', 'privacy-policy', 'student-bookmarks', 'student-profile', 'student-practice']) {
+    assert.equal(
+      shouldFetchPersonalGlobalRank({
+        section: route,
+        authUid: 'student-1',
+        profileUid: 'student-1',
+        globalBoardStatus: 'idle',
+        isInGlobalTop10: false
+      }),
+      'skip',
+      `Expected route ${route} to stay skipped`
+    );
+  }
+
+  // Leaderboard routes still wait for global board to be ready
+  assert.equal(
+    shouldFetchPersonalGlobalRank({
+      section: 'student-dashboard',
+      authUid: 'student-1',
+      profileUid: 'student-1',
+      globalBoardStatus: 'idle',
+      isInGlobalTop10: false
+    }),
+    'skip'
+  );
+  assert.equal(
+    shouldFetchPersonalGlobalRank({
+      section: 'student-dashboard',
+      authUid: 'student-1',
+      profileUid: 'student-1',
+      globalBoardStatus: 'ready',
+      isInGlobalTop10: false
+    }),
+    'fetch'
+  );
+
+  // QuizContext wiring check: uses helper, eligibility check, and epoch cancellation on cleanup
+  const ctxSrc = fs.readFileSync(path.resolve('src/context/QuizContext.tsx'), 'utf8');
+  assert.match(ctxSrc, /shouldFetchPersonalGlobalRank\(\{/);
+  assert.match(ctxSrc, /isLeaderboardEntryGlobalEligible\(\{/);
+  assert.match(ctxSrc, /if \(personalRankEpochRef\.current === rankEpoch\) \{\s*personalRankEpochRef\.current \+= 1;\s*\}/);
 });

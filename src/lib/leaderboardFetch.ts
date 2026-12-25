@@ -31,6 +31,30 @@ export function shouldLoadLeaderboardForSection(section: string): boolean {
   return LEADERBOARD_SECTIONS.has(section);
 }
 
+/**
+ * Decides whether the cached personal global rank count query (`fetchPersonalGlobalRankForUser`)
+ * should run for the current route and auth/profile state.
+ * - Keeps `shouldLoadLeaderboardForSection('student-previous-rank') === false` so `/student/rank`
+ *   never triggers a public leaderboard fetch.
+ * - Allows cold deep-link visits to `student-previous-rank` to resolve the authenticated
+ *   student's personal global rank even when `globalBoardStatus` is `idle`.
+ * - Preserves existing behavior on all other routes (only outside Top 10 after Global is ready).
+ */
+export function shouldFetchPersonalGlobalRank(params: {
+  section: string;
+  authUid: string | null;
+  profileUid: string | null;
+  globalBoardStatus: 'idle' | 'loading' | 'ready' | 'error';
+  isInGlobalTop10: boolean;
+}): 'skip' | 'fetch' {
+  if (!params.authUid || params.profileUid !== params.authUid) return 'skip';
+  if (params.isInGlobalTop10) return 'skip';
+  if (params.section === 'student-previous-rank') return 'fetch';
+  if (!shouldLoadLeaderboardForSection(params.section)) return 'skip';
+  if (params.globalBoardStatus !== 'ready') return 'skip';
+  return 'fetch';
+}
+
 export function clampLeaderboardFetchLimit(limitCount?: number): number {
   if (typeof limitCount !== 'number' || !Number.isFinite(limitCount)) {
     return LEADERBOARD_PUBLIC_FETCH_LIMIT;
