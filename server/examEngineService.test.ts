@@ -21,6 +21,7 @@ import {
   executeGetSubmittedScorecard,
   executeStartOfficialExam,
   executeSubmitOfficialExam,
+  runExamTransactionWithConflictMapping,
   type ExamSessionDoc,
   type ExamStoreAdapter,
   type ExamTransactionContext
@@ -1161,6 +1162,269 @@ test('Owner can retrieve immutable score-only scorecard after exam ends or is un
       }),
     (err: unknown) => err instanceof RoleServiceHttpError && err.status === 403
   );
+});
+
+test('runExamTransactionWithConflictMapping retries once with jitter on definitive ABORTED (10 or aborted) within budget and succeeds', async () => {
+  for (const abortedErr of [
+    Object.assign(new Error('10 ABORTED: Transaction lock timeout'), { code: 10 }),
+    Object.assign(new Error('ABORTED internal lock details'), { code: 'aborted' })
+  ]) {
+    let calls = 0;
+    const sleeps: number[] = [];
+    let clockMs = 10_000;
+
+    const fakeStore: ExamStoreAdapter = {
+      mode: 'admin_sdk',
+      async runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T> {
+        calls += 1;
+        if (calls === 1) {
+          clockMs += 150;
+          throw abortedErr;
+        }
+        return fn({} as ExamTransactionContext);
+      }
+    };
+
+    const result = await runExamTransactionWithConflictMapping(
+      fakeStore,
+      async () => 'committed-ok',
+      {
+        safeToRetry: true,
+        nowFn: () => clockMs,
+        sleepFn: async ms => {
+          sleeps.push(ms);
+          clockMs += ms;
+        },
+        randomFn: () => 0.5
+      }
+    );
+
+    assert.equal(result, 'committed-ok');
+    assert.equal(calls, 2);
+    assert.equal(sleeps.length, 1);
+    assert.ok(sleeps[0] >= 40 && sleeps[0] <= 180);
+  }
+});
+
+test('executeSubmitOfficialExam retries once on ABORTED (code 10) and records attempt + points strictly once', async () => {
+  const fullTest = makeFullTest();
+  const { sanitizedTest, answerKeyDoc } = splitTestForPrivateAnswerKeys(fullTest);
+  const { adapter, state } = makeInMemoryExamStore({
+    tests: { [fullTest.id]: sanitizedTest },
+    answerKeys: { [fullTest.id]: answerKeyDoc }
+  });
+
+  const startMs = 1_700_000_000_000;
+  await executeStartOfficialExam({
+    callerToken: studentToken,
+    examStore: adapter,
+    testId: fullTest.id,
+    nowMs: startMs
+  });
+
+  let submitTxCalls = 0;
+  const abortOnceStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    async runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T> {
+      submitTxCalls += 1;
+      if (submitTxCalls === 1) {
+        throw Object.assign(new Error('10 ABORTED: Transaction lock timeout'), { code: 10 });
+      }
+      return adapter.runTransaction(fn);
+    }
+  };
+
+  const res = await executeSubmitOfficialExam({
+    callerToken: studentToken,
+    examStore: abortOnceStore,
+    testId: fullTest.id,
+    nowMs: startMs + 30_000,
+    body: { answers: { q1: 'B', q2: 'A', q3: 'C' } }
+  });
+
+  assert.equal(submitTxCalls, 2);
+  assert.equal(res.attempt.obtainedMarks, 7);
+  assert.equal(state.profiles[studentToken.uid].totalTestsAttempted, 1);
+  assert.equal(state.profiles[studentToken.uid].lifetimePoints, 70);
+  assert.equal(state.leaderboard[studentToken.uid].lifetimePoints, 70);
+});
+
+test('Repeated ABORTED, budget-exceeded ABORTED, and unsafe callback return sanitized retryable 503 with bounded attempts', async () => {
+  // 1. Repeated ABORTED -> max 2 calls (1 retry), clean 503 without raw gRPC text
+  let repeatedCalls = 0;
+  const repeatedStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    async runTransaction(): Promise<never> {
+      repeatedCalls += 1;
+      throw Object.assign(new Error('10 ABORTED: Transaction lock timeout raw-detail'), { code: 10 });
+    }
+  };
+
+  await assert.rejects(
+    () =>
+      runExamTransactionWithConflictMapping(repeatedStore, async () => 'never', {
+        safeToRetry: true,
+        nowFn: () => 5_000,
+        sleepFn: async () => undefined,
+        randomFn: () => 0.25
+      }),
+    (err: unknown) =>
+      err instanceof RoleServiceHttpError &&
+      err.status === 503 &&
+      !/gRPC|lock timeout|raw-detail|code 10|ABORTED/i.test(err.message)
+  );
+  assert.equal(repeatedCalls, 2);
+
+  // 2. Wall-time budget (>= 3000ms elapsed) -> NO retry, immediate safe 503
+  let budgetCalls = 0;
+  let budgetClock = 1_000;
+  const budgetStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    async runTransaction(): Promise<never> {
+      budgetCalls += 1;
+      budgetClock += 3_000;
+      throw Object.assign(new Error('10 ABORTED: Transaction lock timeout'), { code: 10 });
+    }
+  };
+  await assert.rejects(
+    () =>
+      runExamTransactionWithConflictMapping(budgetStore, async () => 'never', {
+        safeToRetry: true,
+        nowFn: () => budgetClock,
+        sleepFn: async () => {
+          throw new Error('Should not sleep when budget is exhausted');
+        }
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 503
+  );
+  assert.equal(budgetCalls, 1);
+
+  // 3. Budget exceeded during jitter delay -> NO retry, immediate safe 503
+  let jitterCalls = 0;
+  let jitterClock = 1_000;
+  const jitterStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    async runTransaction(): Promise<never> {
+      jitterCalls += 1;
+      jitterClock += 2_950;
+      throw Object.assign(new Error('10 ABORTED: Transaction lock timeout'), { code: 10 });
+    }
+  };
+  await assert.rejects(
+    () =>
+      runExamTransactionWithConflictMapping(jitterStore, async () => 'never', {
+        safeToRetry: true,
+        nowFn: () => jitterClock,
+        sleepFn: async () => {
+          throw new Error('Should not sleep past 3s budget');
+        },
+        randomFn: () => 0.9
+      }),
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 503
+  );
+  assert.equal(jitterCalls, 1);
+
+  // 4. safeToRetry omitted/false -> NO retry, still sanitized 503
+  let unsafeCalls = 0;
+  const unsafeStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    async runTransaction(): Promise<never> {
+      unsafeCalls += 1;
+      throw Object.assign(new Error('aborted secret'), { code: 'ABORTED' });
+    }
+  };
+  await assert.rejects(
+    () => runExamTransactionWithConflictMapping(unsafeStore, async () => 'never'),
+    (err: unknown) =>
+      err instanceof RoleServiceHttpError &&
+      err.status === 503 &&
+      !/secret|aborted/i.test(err.message)
+  );
+  assert.equal(unsafeCalls, 1);
+});
+
+test('runExamTransactionWithConflictMapping never retries duplicate, deadline, auth, validation, or unknown/ambiguous errors', async () => {
+  const cases: Array<{
+    name: string;
+    error: unknown;
+    verify: (err: unknown) => boolean;
+  }> = [
+    {
+      name: 'already-exists numeric 6',
+      error: Object.assign(new Error('ALREADY_EXISTS'), { code: 6 }),
+      verify: err => err instanceof RoleServiceHttpError && err.status === 409
+    },
+    {
+      name: 'already-exists string',
+      error: Object.assign(new Error('doc exists'), { code: 'already-exists' }),
+      verify: err => err instanceof RoleServiceHttpError && err.status === 409
+    },
+    {
+      name: 'RoleServiceHttpError 403 auth',
+      error: new RoleServiceHttpError(403, 'Forbidden'),
+      verify: err => err instanceof RoleServiceHttpError && err.status === 403 && err.message === 'Forbidden'
+    },
+    {
+      name: 'RoleServiceHttpError 400 validation',
+      error: new RoleServiceHttpError(400, 'Invalid payload'),
+      verify: err => err instanceof RoleServiceHttpError && err.status === 400
+    },
+    {
+      name: 'RoleServiceHttpError 409 deadline expired',
+      error: new RoleServiceHttpError(409, 'Examination deadline has expired.'),
+      verify: err => err instanceof RoleServiceHttpError && err.status === 409
+    },
+    {
+      name: 'DEADLINE_EXCEEDED code 4',
+      error: Object.assign(new Error('DEADLINE_EXCEEDED'), { code: 4 }),
+      verify: err => (err as { code?: unknown }).code === 4
+    },
+    {
+      name: 'UNAVAILABLE code 14',
+      error: Object.assign(new Error('UNAVAILABLE'), { code: 14 }),
+      verify: err => (err as { code?: unknown }).code === 14
+    },
+    {
+      name: 'ambiguous message-only aborted without code',
+      error: new Error('Transaction aborted due to lock timeout'),
+      verify: err => err instanceof Error && err.message === 'Transaction aborted due to lock timeout'
+    },
+    {
+      name: 'string code "10" (not numeric)',
+      error: Object.assign(new Error('weird code'), { code: '10' }),
+      verify: err => (err as { code?: unknown }).code === '10'
+    },
+    {
+      name: 'unknown generic error',
+      error: new TypeError('unexpected failure'),
+      verify: err => err instanceof TypeError && err.message === 'unexpected failure'
+    }
+  ];
+
+  for (const tc of cases) {
+    let calls = 0;
+    const store: ExamStoreAdapter = {
+      mode: 'admin_sdk',
+      async runTransaction(): Promise<never> {
+        calls += 1;
+        throw tc.error;
+      }
+    };
+
+    await assert.rejects(
+      () =>
+        runExamTransactionWithConflictMapping(store, async () => 'never', {
+          safeToRetry: true,
+          nowFn: () => 0,
+          sleepFn: async () => {
+            throw new Error(`Must not retry case: ${tc.name}`);
+          }
+        }),
+      tc.verify,
+      `Failed case: ${tc.name}`
+    );
+    assert.equal(calls, 1, `Expected exactly 1 attempt for case: ${tc.name}`);
+  }
 });
 
 

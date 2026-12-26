@@ -236,24 +236,90 @@ function isFirestoreAlreadyExistsError(err: unknown): boolean {
   return code === 6 || code === 'already-exists' || /ALREADY_EXISTS/i.test(message);
 }
 
-async function runExamTransactionWithConflictMapping<T>(
-  store: ExamStoreAdapter,
-  fn: (tx: ExamTransactionContext) => Promise<T>
-): Promise<T> {
-  try {
-    return await store.runTransaction(fn);
-  } catch (err) {
-    if (err instanceof RoleServiceHttpError) {
-      throw err;
-    }
-    if (isFirestoreAlreadyExistsError(err)) {
-      throw new RoleServiceHttpError(
-        409,
-        'One Student = One Attempt Policy: This assessment attempt has already been recorded.'
-      );
-    }
-    throw err;
+const TX_ABORT_RETRY_MAX_RETRIES = 1;
+const TX_ABORT_RETRY_BUDGET_MS = 3_000;
+const TX_ABORT_RETRY_MIN_JITTER_MS = 40;
+const TX_ABORT_RETRY_MAX_JITTER_MS = 180;
+const TX_ABORT_BUSY_MESSAGE =
+  'The examination service is temporarily busy. Your answers are preserved locally; please retry shortly.';
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isDefinitiveFirestoreAbortedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 10) return true;
+  if (typeof code === 'string') {
+    return code.trim().toLowerCase() === 'aborted';
   }
+  return false;
+}
+
+export interface ExamTransactionRetryOptions {
+  /** Enable only for pure transaction callbacks with zero external side effects. */
+  safeToRetry?: boolean;
+  nowFn?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
+  randomFn?: () => number;
+}
+
+export async function runExamTransactionWithConflictMapping<T>(
+  store: ExamStoreAdapter,
+  fn: (tx: ExamTransactionContext) => Promise<T>,
+  options?: ExamTransactionRetryOptions
+): Promise<T> {
+  const safeToRetry = options?.safeToRetry === true;
+  const nowFn = options?.nowFn ?? Date.now;
+  const sleepFn = options?.sleepFn ?? defaultSleep;
+  const randomFn = options?.randomFn ?? Math.random;
+  const startedAtMs = nowFn();
+
+  for (let attempt = 0; attempt <= TX_ABORT_RETRY_MAX_RETRIES; attempt += 1) {
+    try {
+      return await store.runTransaction(fn);
+    } catch (err) {
+      if (err instanceof RoleServiceHttpError) {
+        throw err;
+      }
+      if (isFirestoreAlreadyExistsError(err)) {
+        throw new RoleServiceHttpError(
+          409,
+          'One Student = One Attempt Policy: This assessment attempt has already been recorded.'
+        );
+      }
+      if (!isDefinitiveFirestoreAbortedError(err)) {
+        throw err;
+      }
+
+      const elapsedMs = nowFn() - startedAtMs;
+      if (
+        !safeToRetry ||
+        attempt >= TX_ABORT_RETRY_MAX_RETRIES ||
+        elapsedMs >= TX_ABORT_RETRY_BUDGET_MS
+      ) {
+        throw new RoleServiceHttpError(503, TX_ABORT_BUSY_MESSAGE);
+      }
+
+      const jitterRange = TX_ABORT_RETRY_MAX_JITTER_MS - TX_ABORT_RETRY_MIN_JITTER_MS;
+      const rand = Math.max(0, Math.min(1, randomFn()));
+      const delayMs = Math.min(
+        TX_ABORT_RETRY_MAX_JITTER_MS,
+        TX_ABORT_RETRY_MIN_JITTER_MS + Math.floor(rand * (jitterRange + 1))
+      );
+      if (elapsedMs + delayMs >= TX_ABORT_RETRY_BUDGET_MS) {
+        throw new RoleServiceHttpError(503, TX_ABORT_BUSY_MESSAGE);
+      }
+
+      await sleepFn(delayMs);
+      if (nowFn() - startedAtMs >= TX_ABORT_RETRY_BUDGET_MS) {
+        throw new RoleServiceHttpError(503, TX_ABORT_BUSY_MESSAGE);
+      }
+    }
+  }
+
+  throw new RoleServiceHttpError(503, TX_ABORT_BUSY_MESSAGE);
 }
 
 function resolveCandidateName(userDoc: UserAccount | null, callerToken: VerifiedCallerToken): string {
@@ -350,7 +416,7 @@ export async function executeStartOfficialExam(params: {
         serverDeadlineMs: sessionToReturn.serverDeadlineMs
       }
     };
-  });
+  }, { safeToRetry: true });
 }
 
 export interface ExamProfileSummary {
@@ -564,7 +630,7 @@ export async function executeSubmitOfficialExam(params: {
         currentWeeklyPoints: updatedWeeklyPoints
       }
     };
-  });
+  }, { safeToRetry: true });
 }
 
 export async function executeGetSubmittedExamReview(params: {
