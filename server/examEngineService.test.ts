@@ -21,6 +21,8 @@ import {
   executeGetSubmittedScorecard,
   executeStartOfficialExam,
   executeSubmitOfficialExam,
+  createPaperAdmissionGate,
+  resolvePaperAdmissionScopeKey,
   runExamTransactionWithConflictMapping,
   type ExamSessionDoc,
   type ExamStoreAdapter,
@@ -1425,6 +1427,309 @@ test('runExamTransactionWithConflictMapping never retries duplicate, deadline, a
     );
     assert.equal(calls, 1, `Expected exactly 1 attempt for case: ${tc.name}`);
   }
+});
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createFakeTimers() {
+  let nextId = 1;
+  const timers = new Map<number, { cb: () => void; ms: number; cleared: boolean }>();
+  return {
+    setTimeoutFn(cb: () => void, ms: number): ReturnType<typeof setTimeout> {
+      const id = nextId++;
+      timers.set(id, { cb, ms, cleared: false });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeoutFn(timer: ReturnType<typeof setTimeout>): void {
+      const id = timer as unknown as number;
+      const entry = timers.get(id);
+      if (entry) entry.cleared = true;
+      timers.delete(id);
+    },
+    fireAll(): void {
+      const pending = Array.from(timers.entries());
+      for (const [id, entry] of pending) {
+        if (!entry.cleared) {
+          timers.delete(id);
+          entry.cb();
+        }
+      }
+    },
+    size(): number {
+      return timers.size;
+    }
+  };
+}
+
+test('Paper admission gate enforces strict FIFO order, cleans up on success and failure, and keeps other papers independent', async () => {
+  const timers = createFakeTimers();
+  const gate = createPaperAdmissionGate({
+    maxWaitMs: 2_000,
+    maxWaitersPerKey: 32,
+    maxTrackedKeys: 256,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn
+  });
+
+  const order: string[] = [];
+  const d1 = createDeferred();
+  const d2 = createDeferred();
+  const d3 = createDeferred();
+
+  const p1 = gate.run('proj|db|paper-A', async () => {
+    order.push('A1-start');
+    await d1.promise;
+    order.push('A1-end');
+    return 'A1';
+  });
+
+  const p2 = gate.run('proj|db|paper-A', async () => {
+    order.push('A2-start-throw');
+    await d2.promise;
+    throw new RoleServiceHttpError(409, 'duplicate');
+  });
+
+  const p3 = gate.run('proj|db|paper-A', async () => {
+    order.push('A3-start');
+    await d3.promise;
+    order.push('A3-end');
+    return 'A3';
+  });
+
+  // Independent paper B runs immediately without waiting for paper A
+  const pB = gate.run('proj|db|paper-B', async () => {
+    order.push('B1-immediate');
+    return 'B1';
+  });
+
+  assert.equal(await pB, 'B1');
+  assert.deepEqual(order, ['A1-start', 'B1-immediate']);
+  assert.equal(gate.getStats().activeKeys, 1);
+  assert.equal(gate.getStats().totalWaiters, 2);
+  assert.equal(gate.getStats().pendingTimers, 2);
+
+  // Finish A1 -> A2 starts next (FIFO)
+  d1.resolve();
+  assert.equal(await p1, 'A1');
+  await Promise.resolve();
+  assert.deepEqual(order, ['A1-start', 'B1-immediate', 'A1-end', 'A2-start-throw']);
+
+  // Fail A2 -> slot releases cleanly and A3 starts next
+  d2.resolve();
+  await assert.rejects(
+    () => p2,
+    (err: unknown) => err instanceof RoleServiceHttpError && err.status === 409
+  );
+  await Promise.resolve();
+  assert.deepEqual(order, ['A1-start', 'B1-immediate', 'A1-end', 'A2-start-throw', 'A3-start']);
+
+  // Finish A3 -> bucket and timers completely cleaned up
+  d3.resolve();
+  assert.equal(await p3, 'A3');
+  assert.deepEqual(gate.getStats(), { activeKeys: 0, totalWaiters: 0, pendingTimers: 0 });
+  assert.equal(timers.size(), 0);
+});
+
+test('Paper admission gate bypasses immediately on per-key waiter cap overflow and global key cap', async () => {
+  const timers = createFakeTimers();
+  const gate = createPaperAdmissionGate({
+    maxWaitMs: 2_000,
+    maxWaitersPerKey: 2,
+    maxTrackedKeys: 2,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn
+  });
+
+  const holdA = createDeferred();
+  const holdC = createDeferred();
+  const events: string[] = [];
+
+  const a1 = gate.run('k|A', async () => {
+    events.push('A1');
+    await holdA.promise;
+    return 'A1';
+  });
+  const a2 = gate.run('k|A', async () => {
+    events.push('A2');
+    return 'A2';
+  });
+  const a3 = gate.run('k|A', async () => {
+    events.push('A3');
+    return 'A3';
+  });
+  // 4th caller exceeds maxWaitersPerKey=2 -> must bypass immediately without waiting!
+  const aOverflow = gate.run('k|A', async () => {
+    events.push('A-overflow');
+    return 'A-overflow';
+  });
+
+  assert.equal(await aOverflow, 'A-overflow');
+  assert.deepEqual(events, ['A1', 'A-overflow']);
+  assert.equal(gate.getStats().totalWaiters, 2);
+
+  // Fill 2nd global tracked key
+  const c1 = gate.run('k|C', async () => {
+    events.push('C1');
+    await holdC.promise;
+    return 'C1';
+  });
+  assert.equal(gate.getStats().activeKeys, 2);
+
+  // 3rd distinct key exceeds maxTrackedKeys=2 -> bypasses without adding a key
+  const dBypass = gate.run('k|D', async () => {
+    events.push('D-bypass');
+    return 'D-bypass';
+  });
+  assert.equal(await dBypass, 'D-bypass');
+  assert.equal(gate.getStats().activeKeys, 2);
+
+  holdA.resolve();
+  holdC.resolve();
+  assert.deepEqual(await Promise.all([a1, a2, a3, c1]), ['A1', 'A2', 'A3', 'C1']);
+  assert.deepEqual(gate.getStats(), { activeKeys: 0, totalWaiters: 0, pendingTimers: 0 });
+  assert.equal(timers.size(), 0);
+});
+
+test('Paper admission gate timeout bypass removes waiter, never double-runs, and cleans up idle bucket', async () => {
+  const timers = createFakeTimers();
+  const gate = createPaperAdmissionGate({
+    maxWaitMs: 2_000,
+    maxWaitersPerKey: 32,
+    maxTrackedKeys: 256,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn
+  });
+
+  const holdActive = createDeferred();
+  let activeRuns = 0;
+  let timedOutWaiterRuns = 0;
+  let freshWaiterRuns = 0;
+
+  const pActive = gate.run('k|timeout-test', async () => {
+    activeRuns += 1;
+    await holdActive.promise;
+    return 'active';
+  });
+
+  const pTimedOut = gate.run('k|timeout-test', async () => {
+    timedOutWaiterRuns += 1;
+    return 'timed-out-bypass';
+  });
+
+  assert.equal(gate.getStats().totalWaiters, 1);
+  assert.equal(gate.getStats().pendingTimers, 1);
+
+  // Trigger the 2s wait timeout while pActive is still holding the slot
+  timers.fireAll();
+  assert.equal(await pTimedOut, 'timed-out-bypass');
+  assert.equal(timedOutWaiterRuns, 1);
+  assert.equal(gate.getStats().totalWaiters, 0);
+  assert.equal(gate.getStats().pendingTimers, 0);
+
+  // Enqueue a fresh waiter after timeout, then release active holder
+  const pFresh = gate.run('k|timeout-test', async () => {
+    freshWaiterRuns += 1;
+    return 'fresh';
+  });
+  holdActive.resolve();
+  assert.equal(await pActive, 'active');
+  assert.equal(await pFresh, 'fresh');
+
+  assert.equal(activeRuns, 1);
+  assert.equal(timedOutWaiterRuns, 1);
+  assert.equal(freshWaiterRuns, 1);
+  assert.deepEqual(gate.getStats(), { activeKeys: 0, totalWaiters: 0, pendingTimers: 0 });
+  assert.equal(timers.size(), 0);
+});
+
+test('Start and submit share same paper admission gate across separate store instances and scope by project/db', async () => {
+  const fullTest = makeFullTest();
+  const { sanitizedTest, answerKeyDoc } = splitTestForPrivateAnswerKeys(fullTest);
+  const { adapter, state } = makeInMemoryExamStore({
+    tests: { [fullTest.id]: sanitizedTest },
+    answerKeys: { [fullTest.id]: answerKeyDoc }
+  });
+
+  const scope = `gate-test-${Date.now()}`;
+  const order: string[] = [];
+  const holdSubmit = createDeferred();
+  const submitEntered = createDeferred();
+
+  // Separate ExamStoreAdapter instances sharing the same scopeKey + testId
+  const submitStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    scopeKey: scope,
+    async runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T> {
+      order.push('submit-enter');
+      submitEntered.resolve();
+      await holdSubmit.promise;
+      return adapter.runTransaction(fn);
+    }
+  };
+  const startStore: ExamStoreAdapter = {
+    mode: 'admin_sdk',
+    scopeKey: scope,
+    async runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T> {
+      order.push('start-enter');
+      return adapter.runTransaction(fn);
+    }
+  };
+
+  // Different scopeKey must be isolated
+  assert.notEqual(
+    resolvePaperAdmissionScopeKey(submitStore, fullTest.id),
+    resolvePaperAdmissionScopeKey({ ...submitStore, scopeKey: 'other-project|(default)' }, fullTest.id)
+  );
+  assert.equal(
+    resolvePaperAdmissionScopeKey(submitStore, fullTest.id),
+    resolvePaperAdmissionScopeKey(startStore, fullTest.id)
+  );
+
+  // Start student-101 first so they have an active session
+  const startMs = 1_700_000_000_000;
+  await executeStartOfficialExam({
+    callerToken: studentToken,
+    examStore: adapter,
+    testId: fullTest.id,
+    nowMs: startMs
+  });
+
+  // Launch submit for student-101 (holds gate), then start for student-202 on separate store instance
+  const submitPromise = executeSubmitOfficialExam({
+    callerToken: studentToken,
+    examStore: submitStore,
+    testId: fullTest.id,
+    nowMs: startMs + 30_000, // server receipt timestamp captured before any queueing
+    body: { answers: { q1: 'B', q2: 'A', q3: 'C' } }
+  });
+  await submitEntered.promise;
+
+  const startOtherPromise = executeStartOfficialExam({
+    callerToken: otherStudentToken,
+    examStore: startStore,
+    testId: fullTest.id,
+    nowMs: startMs + 31_000
+  });
+
+  // Wait a microtask to confirm start-enter has NOT bypassed submit while queued
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.deepEqual(order, ['submit-enter']);
+
+  holdSubmit.resolve();
+  const [submitRes, startOtherRes] = await Promise.all([submitPromise, startOtherPromise]);
+  assert.deepEqual(order, ['submit-enter', 'start-enter']);
+  assert.equal(submitRes.attempt.obtainedMarks, 7);
+  assert.equal(submitRes.attempt.timeTakenSeconds, 30);
+  assert.equal(startOtherRes.session.studentId, otherStudentToken.uid);
+  assert.equal(state.profiles[studentToken.uid].lifetimePoints, 70);
 });
 
 

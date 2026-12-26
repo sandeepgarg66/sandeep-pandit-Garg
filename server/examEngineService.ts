@@ -79,6 +79,8 @@ export interface AttemptStandingPageResult {
 
 export interface ExamStoreAdapter {
   readonly mode: 'admin_sdk';
+  /** Optional project/database scope identifier for process-local admission smoothing. */
+  readonly scopeKey?: string;
   runTransaction<T>(fn: (tx: ExamTransactionContext) => Promise<T>): Promise<T>;
   countAttemptsForTest?(testId: string): Promise<{
     testTotal: number;
@@ -243,6 +245,189 @@ const TX_ABORT_RETRY_MAX_JITTER_MS = 180;
 const TX_ABORT_BUSY_MESSAGE =
   'The examination service is temporarily busy. Your answers are preserved locally; please retry shortly.';
 
+const PAPER_GATE_MAX_WAIT_MS = 2_000;
+const PAPER_GATE_MAX_WAITERS_PER_KEY = 32;
+const PAPER_GATE_MAX_TRACKED_KEYS = 256;
+
+interface PaperGateWaiter {
+  settled: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  resolve: (acquired: boolean) => void;
+}
+
+interface PaperGateBucket {
+  active: boolean;
+  waiters: PaperGateWaiter[];
+}
+
+export interface PaperAdmissionGateOptions {
+  maxWaitMs?: number;
+  maxWaitersPerKey?: number;
+  maxTrackedKeys?: number;
+  setTimeoutFn?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeoutFn?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface PaperAdmissionGate {
+  run<T>(key: string, fn: () => Promise<T>): Promise<T>;
+  getStats(): {
+    activeKeys: number;
+    totalWaiters: number;
+    pendingTimers: number;
+  };
+}
+
+/**
+ * Process-local FIFO admission smoother for same-paper exam mutations.
+ * This is strictly a contention smoother — NEVER a correctness lock.
+ * Overflow (per-key waiter cap or global key cap) and wait timeouts (>= 2s)
+ * bypass immediately to the real atomic Firestore transaction.
+ */
+export function createPaperAdmissionGate(options?: PaperAdmissionGateOptions): PaperAdmissionGate {
+  const maxWaitMs = options?.maxWaitMs ?? PAPER_GATE_MAX_WAIT_MS;
+  const maxWaitersPerKey = options?.maxWaitersPerKey ?? PAPER_GATE_MAX_WAITERS_PER_KEY;
+  const maxTrackedKeys = options?.maxTrackedKeys ?? PAPER_GATE_MAX_TRACKED_KEYS;
+  const setTimeoutFn = options?.setTimeoutFn ?? ((cb, ms) => setTimeout(cb, ms));
+  const clearTimeoutFn = options?.clearTimeoutFn ?? (timer => clearTimeout(timer));
+
+  const buckets = new Map<string, PaperGateBucket>();
+  let pendingTimers = 0;
+
+  const clearWaiterTimer = (waiter: PaperGateWaiter): void => {
+    if (waiter.timer !== null) {
+      const timer = waiter.timer;
+      waiter.timer = null;
+      pendingTimers = Math.max(0, pendingTimers - 1);
+      clearTimeoutFn(timer);
+    }
+  };
+
+  const releaseBucket = (key: string, bucket: PaperGateBucket): void => {
+    while (bucket.waiters.length > 0) {
+      const next = bucket.waiters.shift()!;
+      if (next.settled) {
+        continue;
+      }
+      next.settled = true;
+      clearWaiterTimer(next);
+      // Direct handoff: bucket.active stays true for the next FIFO waiter.
+      next.resolve(true);
+      return;
+    }
+    bucket.active = false;
+    if (buckets.get(key) === bucket) {
+      buckets.delete(key);
+    }
+  };
+
+  return {
+    async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        if (buckets.size >= maxTrackedKeys) {
+          // Global key cap reached: fall through immediately without tracking.
+          return fn();
+        }
+        bucket = { active: true, waiters: [] };
+        buckets.set(key, bucket);
+        try {
+          return await fn();
+        } finally {
+          releaseBucket(key, bucket);
+        }
+      }
+
+      if (!bucket.active) {
+        bucket.active = true;
+        try {
+          return await fn();
+        } finally {
+          releaseBucket(key, bucket);
+        }
+      }
+
+      if (bucket.waiters.length >= maxWaitersPerKey) {
+        // Per-key waiter cap reached: overflow falls through immediately.
+        return fn();
+      }
+
+      const activeBucket = bucket;
+      const acquired = await new Promise<boolean>(resolve => {
+        const waiter: PaperGateWaiter = {
+          settled: false,
+          timer: null,
+          resolve
+        };
+        pendingTimers += 1;
+        waiter.timer = setTimeoutFn(() => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          waiter.timer = null;
+          pendingTimers = Math.max(0, pendingTimers - 1);
+          const idx = activeBucket.waiters.indexOf(waiter);
+          if (idx !== -1) {
+            activeBucket.waiters.splice(idx, 1);
+          }
+          resolve(false);
+        }, maxWaitMs);
+        activeBucket.waiters.push(waiter);
+      });
+
+      if (!acquired) {
+        // Timed out before entering Firestore: fall through without holding slot.
+        return fn();
+      }
+
+      try {
+        return await fn();
+      } finally {
+        releaseBucket(key, activeBucket);
+      }
+    },
+    getStats() {
+      let totalWaiters = 0;
+      for (const bucket of buckets.values()) {
+        totalWaiters += bucket.waiters.length;
+      }
+      return {
+        activeKeys: buckets.size,
+        totalWaiters,
+        pendingTimers
+      };
+    }
+  };
+}
+
+const defaultPaperAdmissionGate = createPaperAdmissionGate();
+
+export function resolvePaperAdmissionScopeKey(store: ExamStoreAdapter, testId: string): string {
+  if (typeof store.scopeKey === 'string' && store.scopeKey.trim()) {
+    return `${store.scopeKey.trim().slice(0, 200)}|${testId}`;
+  }
+  const record = store as unknown as {
+    projectId?: unknown;
+    databaseId?: unknown;
+    db?: { projectId?: unknown; databaseId?: unknown } | null;
+  };
+  const projectRaw =
+    typeof record.projectId === 'string' && record.projectId.trim()
+      ? record.projectId.trim()
+      : typeof record.db?.projectId === 'string' && record.db.projectId.trim()
+      ? record.db.projectId.trim()
+      : typeof process.env.GOOGLE_CLOUD_PROJECT === 'string' && process.env.GOOGLE_CLOUD_PROJECT.trim()
+      ? process.env.GOOGLE_CLOUD_PROJECT.trim()
+      : typeof process.env.GCLOUD_PROJECT === 'string' && process.env.GCLOUD_PROJECT.trim()
+      ? process.env.GCLOUD_PROJECT.trim()
+      : 'default';
+  const dbRaw =
+    typeof record.databaseId === 'string' && record.databaseId.trim()
+      ? record.databaseId.trim()
+      : typeof record.db?.databaseId === 'string' && record.db.databaseId.trim()
+      ? record.db.databaseId.trim()
+      : '(default)';
+  return `${projectRaw.slice(0, 128)}|${dbRaw.slice(0, 128)}|${testId}`;
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -348,7 +533,10 @@ export async function executeStartOfficialExam(params: {
   const attemptId = buildDeterministicAttemptIdPure(testId, uid);
   const sessionId = buildDeterministicExamSessionId(testId, uid);
 
-  return runExamTransactionWithConflictMapping(store, async tx => {
+  const paperGateKey = resolvePaperAdmissionScopeKey(store, testId);
+
+  return defaultPaperAdmissionGate.run(paperGateKey, () =>
+    runExamTransactionWithConflictMapping(store, async tx => {
     const [userDoc, testDoc, answerKeyDoc, existingAttemptById, existingAttemptQuery, existingSession] =
       await Promise.all([
         tx.getUser(uid),
@@ -416,7 +604,8 @@ export async function executeStartOfficialExam(params: {
         serverDeadlineMs: sessionToReturn.serverDeadlineMs
       }
     };
-  }, { safeToRetry: true });
+  }, { safeToRetry: true })
+  );
 }
 
 export interface ExamProfileSummary {
@@ -457,7 +646,10 @@ export async function executeSubmitOfficialExam(params: {
   const attemptId = buildDeterministicAttemptIdPure(testId, uid);
   const sessionId = buildDeterministicExamSessionId(testId, uid);
 
-  return runExamTransactionWithConflictMapping(store, async tx => {
+  const paperGateKey = resolvePaperAdmissionScopeKey(store, testId);
+
+  return defaultPaperAdmissionGate.run(paperGateKey, () =>
+    runExamTransactionWithConflictMapping(store, async tx => {
     const [
       userDoc,
       testDoc,
@@ -630,7 +822,8 @@ export async function executeSubmitOfficialExam(params: {
         currentWeeklyPoints: updatedWeeklyPoints
       }
     };
-  }, { safeToRetry: true });
+  }, { safeToRetry: true })
+  );
 }
 
 export async function executeGetSubmittedExamReview(params: {
