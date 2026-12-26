@@ -28,6 +28,7 @@ import {
   buildExamAttemptKey,
   createExamIdleTimeoutController
 } from '../../lib/examIdleTimeout';
+import { shouldFreezeExamAnswers } from '../../lib/examLifecycleResilience';
 
 export const ExaminationScreen: React.FC = () => {
   const {
@@ -51,6 +52,7 @@ export const ExaminationScreen: React.FC = () => {
 
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [isMobilePaletteOpen, setIsMobilePaletteOpen] = useState(false);
+  const submitErrorAlertRef = useRef<HTMLDivElement | null>(null);
 
   const submitTestRef = useRef(submitTest);
   submitTestRef.current = submitTest;
@@ -58,6 +60,12 @@ export const ExaminationScreen: React.FC = () => {
   isSubmittingRef.current = isSubmittingExam;
   const sessionTimeoutMinutesRef = useRef(platformSettings.sessionTimeoutMinutes);
   sessionTimeoutMinutesRef.current = platformSettings.sessionTimeoutMinutes;
+
+  useEffect(() => {
+    if (examSubmitError && !isSubmittingExam) {
+      submitErrorAlertRef.current?.focus({ preventScroll: false });
+    }
+  }, [examSubmitError, isSubmittingExam]);
 
   const attemptKey = buildExamAttemptKey({
     status: activeExam.status,
@@ -94,6 +102,12 @@ export const ExaminationScreen: React.FC = () => {
   const currentAnswer = activeExam.answers[currentQ.id];
   const isLastQuestion = activeExam.currentQuestionIndex === test.questions.length - 1;
   const isFirstQuestion = activeExam.currentQuestionIndex === 0;
+  const isAnswersFrozen = shouldFreezeExamAnswers({
+    status: activeExam.status,
+    isDemo,
+    isSubmitting: isSubmittingExam,
+    serverDeadlineMs: activeExam.serverDeadlineMs
+  });
 
   // Tally using computeExamSubmitTally (Answered = A–D only, E = Option E unattempted)
   const tally = computeExamSubmitTally(
@@ -194,58 +208,72 @@ export const ExaminationScreen: React.FC = () => {
             <span>{DEMO_SCORE_NOTICE}</span>
           </div>
         )}
-        {isSubmittingExam && (
-          <div
-            role="status"
-            className="max-w-7xl mx-auto mt-2 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-100 flex items-center justify-center gap-2 text-center"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-sky-300 animate-spin shrink-0" />
-            <span>
-              उत्तर आधिकारिक सर्वर पर सबमिट किए जा रहे हैं… कृपया प्रतीक्षा करें (Submitting answers for official grading…)
-            </span>
-          </div>
-        )}
-        {!isSubmittingExam && examSubmitError && (
-          <div
-            role="alert"
-            className="max-w-7xl mx-auto mt-2 rounded-xl border border-rose-500/45 bg-rose-950/80 px-3.5 py-2.5 text-xs text-rose-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-          >
-            <div className="flex items-start gap-2 min-w-0">
-              <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
-              <div className="space-y-0.5 min-w-0">
-                <p className="font-semibold leading-relaxed break-words">
-                  {examSubmitError.message}
-                </p>
-                {examSubmitError.retryable && (
-                  <p className="text-[11px] text-amber-200/90">
-                    आपके चुने गए उत्तर सुरक्षित सहेजे गए हैं। / Your selected answers remain safely saved locally.
+      </header>
+
+      {/* In-flow Status & Error Notices (never bloat sticky header or obscure questions on narrow screens) */}
+      {(isSubmittingExam || (!isSubmittingExam && examSubmitError) || (isAnswersFrozen && !isSubmittingExam)) && (
+        <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 pt-3 space-y-2">
+          {isSubmittingExam && (
+            <div
+              role="status"
+              className="rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-100 flex items-center justify-center gap-2 text-center"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-sky-300 animate-spin shrink-0" />
+              <span>
+                उत्तर आधिकारिक सर्वर पर सबमिट किए जा रहे हैं… कृपया प्रतीक्षा करें (Submitting answers for official grading…)
+              </span>
+            </div>
+          )}
+          {!isSubmittingExam && examSubmitError && (
+            <div
+              id="exam-submit-error-alert"
+              ref={submitErrorAlertRef}
+              tabIndex={-1}
+              role="alert"
+              className="scroll-mt-20 rounded-xl border border-rose-500/45 bg-rose-950/90 px-3.5 py-3 text-xs text-rose-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 focus:outline-none focus:ring-2 focus:ring-rose-400"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <p className="font-semibold leading-relaxed break-words">
+                    {examSubmitError.message}
                   </p>
+                  {examSubmitError.retryable && (
+                    <p className="text-[11px] text-amber-200/90 break-words">
+                      आपके चुने गए उत्तर सुरक्षित सहेजे गए हैं। / Your selected answers remain safely saved locally.
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 self-stretch sm:self-center">
+                {examSubmitError.retryable ? (
+                  <button
+                    type="button"
+                    onClick={() => void submitTest()}
+                    className="w-full sm:w-auto min-h-[40px] px-3.5 py-2 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry Submit / पुनः प्रयास</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={cancelExam}
+                    className="w-full sm:w-auto min-h-[40px] px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs cursor-pointer"
+                  >
+                    Return to Dashboard
+                  </button>
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-              {examSubmitError.retryable ? (
-                <button
-                  type="button"
-                  onClick={() => void submitTest()}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Retry Submit / पुनः प्रयास</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={cancelExam}
-                  className="px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs cursor-pointer"
-                >
-                  Return to Dashboard
-                </button>
-              )}
+          )}
+          {isAnswersFrozen && !isSubmittingExam && (
+            <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2 text-[11px] font-semibold text-amber-100 leading-relaxed">
+              समय समाप्त होने के बाद आपके उत्तर लॉक (freeze) कर दिए गए हैं। सबमिट करने के लिए ऊपर &ldquo;Retry Submit&rdquo; दबाएँ। (Time is up — your answers are locked while submitting.)
             </div>
-          </div>
-        )}
-      </header>
+          )}
+        </div>
+      )}
 
       {/* Main Exam Viewport (Split Layout) */}
       <div className="flex-1 max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 py-4 sm:py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -304,8 +332,10 @@ export const ExaminationScreen: React.FC = () => {
                 return (
                   <button
                     key={optKey}
+                    type="button"
+                    disabled={isAnswersFrozen}
                     onClick={() => selectAnswer(currentQ.id, optKey)}
-                    className={`w-full p-4 rounded-2xl border text-left text-xs sm:text-sm flex items-center justify-between transition cursor-pointer ${
+                    className={`w-full p-4 rounded-2xl border text-left text-xs sm:text-sm flex items-center justify-between transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       isSelected
                         ? 'border-[#FF8C32] bg-[#FF8C32]/15 text-white font-semibold shadow-md shadow-orange-500/10'
                         : 'border-white/10 bg-white/5 hover:border-white/20 text-slate-200'
@@ -331,8 +361,10 @@ export const ExaminationScreen: React.FC = () => {
 
               {/* SPECIAL OPTION E: UNATTEMPTED / NO RESPONSE */}
               <button
+                type="button"
+                disabled={isAnswersFrozen}
                 onClick={() => selectAnswer(currentQ.id, 'E')}
-                className={`w-full p-4 rounded-2xl border text-left text-xs sm:text-sm flex items-center justify-between transition cursor-pointer ${
+                className={`w-full p-4 rounded-2xl border text-left text-xs sm:text-sm flex items-center justify-between transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                   currentAnswer === 'E'
                     ? 'border-amber-400 bg-amber-500/20 text-white font-semibold'
                     : 'border-white/10 bg-slate-900/80 hover:border-white/20 text-slate-300'
@@ -364,8 +396,9 @@ export const ExaminationScreen: React.FC = () => {
             <div className="pt-6 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => clearResponse(currentQ.id)}
-                  disabled={!currentAnswer}
+                  disabled={!currentAnswer || isAnswersFrozen}
                   className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed text-slate-300 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -373,8 +406,10 @@ export const ExaminationScreen: React.FC = () => {
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => markForReview(currentQ.id)}
-                  className="px-3.5 py-2 rounded-xl bg-purple-900/40 hover:bg-purple-900/60 border border-purple-500/30 text-purple-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                  disabled={isAnswersFrozen}
+                  className="px-3.5 py-2 rounded-xl bg-purple-900/40 hover:bg-purple-900/60 disabled:opacity-30 disabled:cursor-not-allowed border border-purple-500/30 text-purple-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <Flag className="w-3.5 h-3.5" />
                   <span>Mark for Review</span>

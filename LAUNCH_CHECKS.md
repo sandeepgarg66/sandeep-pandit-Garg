@@ -12,6 +12,16 @@ Start a local Firestore emulator bound to loopback `127.0.0.1:18758`, then run:
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/launchReadiness.emulator.test.ts
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/largeStanding.emulator.test.ts
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/contactFallback.emulator.test.ts
+FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/launchScale.emulator.test.ts
+FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test scripts/backupRehearsal.emulator.test.ts
+```
+
+Offline non-emulator checks (run without emulator or credentials):
+
+```bash
+node --import tsx --test src/lib/examLifecycleResilience.test.ts
+node --import tsx --test server/examBurstLimiter.test.ts
+node --import tsx --test scripts/backupRehearsal.test.ts
 ```
 
 All emulator tests fail closed unless `FIRESTORE_EMULATOR_HOST=127.0.0.1:18758`, run solely against hardcoded isolated `demo-*` projects with synthetic data, perform no live calls, no emails/webhooks, and never access cloud credentials.
@@ -34,8 +44,9 @@ All emulator tests fail closed unless `FIRESTORE_EMULATOR_HOST=127.0.0.1:18758`,
     - Client-side cache is per browser session (5-min TTL); many simultaneous cold visitors during a huge busy active period still consume Spark reads proportional to active post-reset documents scanned.
     - `recent_fallback` enforces an explicit safety cap (`50 × 20 = 1,000` eligible post-reset rows); if ever hit, `complete: false` triggers a visible partial-snapshot warning rather than silently truncating.
     - `getCountFromServer` bills 1 read per 1,000 matched index entries (minimum 1 read).
-    - Direct `/student/rank` visits do not load global leaderboard docs, so the sidebar/header intentionally shows `—` / **Rank not loaded** until a leaderboard-aware screen loads it.
-  - Lazy-loaded only on `home`, `student-leaderboard`, `student-dashboard`, and `admin-dashboard` (0 leaderboard reads on `about`, `contact`, `privacy-policy`, `student-new-tests`, `student-practice`, `student-previous-rank`, `student-bookmarks`, `student-profile`, `teacher-dashboard`).
+    - Direct `/student/rank` deep links (Phase 40d) keep public leaderboard fetching off (`shouldLoadLeaderboardForSection('student-previous-rank') === false`), while still resolving the authenticated student's cached personal global rank (`fetchPersonalGlobalRankForUser`, including 0-mark official attempts). It shows `—` / **Rank not loaded** only while idle/unavailable or for unauthenticated visitors.
+  - Lazy-loaded only on `home`, `student-leaderboard`, `student-dashboard`, and `admin-dashboard` (0 public leaderboard reads on `about`, `contact`, `privacy-policy`, `student-new-tests`, `student-practice`, `student-previous-rank`, `student-bookmarks`, `student-profile`, `teacher-dashboard`).
+  - Exam API burst limits (Phase 43): separate bounded in-memory per-authenticated-UID buckets (never IP-shared) enforce `start` 15/60s, `submit` 15/60s, `review` 30/60s, and `scorecard` 30/60s before Firestore with `Retry-After`.
 - **Action if quota hits**: Pause new exam launches temporarily, check Firebase Console daily usage metrics, verify no polling loops or repeated manual refreshes, and wait for midnight Pacific reset before resuming.
 
 ## 3. Real-Device QA Checklist
@@ -49,18 +60,48 @@ Verify on real phones (320px, 360px, 390px, 430px) and desktop:
 - [ ] **Last question review**: Desktop **Review Answers** and mobile **Review** open the confirmation modal with **Go Back to Test** and never auto-submit.
 - [ ] **Dashboard CTA**: Shows **Browse Tests** when zero attempts or already submitted; shows **Resume Assessment** only when resuming an active, unsubmitted, non-expired session.
 - [ ] **Previous Ranks**: Displays live provisional ranks (`#1 / 2`, `#2 / 2`) and percentiles (`100%`, `50%`) with zero 500-cap notices, clear Hindi loading/empty/error-retry states, and immediate clearing on account switch.
-- [ ] **Global Rank honesty & zero-mark attempts**: Shows `#N` / **Top 10 global** when in Top 10, exact `#N` / **Global standing** when outside Top 10 (including 0-mark official attempts), `—` / **Rank not loaded** on direct `/student/rank`, and **Unranked** only with zero official attempts.
+- [ ] **Global Rank honesty & zero-mark attempts**: Shows `#N` / **Top 10 global** when in Top 10, exact `#N` / **Global standing** when outside Top 10 (including 0-mark official attempts and cold direct `/student/rank` deep links), and **Unranked** only with zero official attempts.
+- [ ] **Reconnect retry, answer freeze & error layout (Phase 43)**: Simulating disconnect at `0:00` freezes answers, moves the bilingual submit error out of the sticky header (never obscuring questions at 320px), performs at most one automatic reconnect retry strictly inside the 120s grace window for retryable errors, and keeps **Retry Submit** available.
+- [ ] **Pre-start briefing reminder (Phase 43)**: Official briefing displays the Hindi/English reminder that resuming keeps the original server deadline and unsent answers stay device-local in the same browser.
 - [ ] **Public leaderboard disclosure**: Truthful Hindi/English notice stating name, avatar, attempts, accuracy, points, and rank are publicly visible even before login appears before Google sign-in in `AuthModal` and in **Privacy Policy** section 2.
 
 
-## 4. Safe Read-Only Free-Plan Backup & Recovery Procedure
+## 4. Safe Standalone Encrypted Backup & Restore Rehearsal Procedure (Phase 44)
 
-Because Spark has **no billed buckets, no managed scheduled exports, and no PITR**, keep backups strictly read-only and offline:
+Standalone tooling lives under `/scripts/backupRehearsalCli.ts` and `/scripts/backupRehearsalLib.ts` (never bundled into the web app or server build). Archives use authenticated **`AES-256-GCM`** encryption (`scrypt` key derivation, random salt & IV) with **no plaintext exports** and passphrases read **only** from `BACKUP_ARCHIVE_PASSPHRASE` (min 16 chars, never CLI flags, never committed or logged).
 
-1. **Read-only export**: Run a small local operator script using a read-only viewer role (`roles/datastore.viewer`) or copy critical collections in off-peak hours into an encrypted local archive (outside Git, never pasted into chat). Perform **zero** production writes and watch daily read usage so backups stay well under the 50k/day free quota.
-2. **Manifest & digests**: Record document counts and per-attempt canonical SHA-256 digests (`id`, `testId`, `studentId`, `obtainedMarks`, `maxMarks`, `correctCount`, `wrongCount`, `unansweredCount`, `submittedAt`).
-3. **Offline restore rehearsal**: Import the archive **only** into a local Firestore emulator (`127.0.0.1:18758`, `demo-*` project) — **never** into production — and verify counts and SHA-256 digests match 100%.
+> **Important**: No live production export has been run automatically. Because Spark has **no billed buckets, no managed scheduled exports, and no PITR**, keep any operator export strictly read-only, offline, and outside the git repo.
+
+1. **Isolated emulator rehearsal (synthetic `demo-*` only)**:
+   ```bash
+   FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 BACKUP_ARCHIVE_PASSPHRASE='<16+ char secret>' \
+     node --import tsx scripts/backupRehearsalCli.ts --rehearse-emulator \
+     --source-project=demo-sanskar-backup-src --target-project=demo-sanskar-backup-dst \
+     --collections=tests,testAttempts --archive=/tmp/rehearsal.enc
+   ```
+   Requires separate empty `demo-*` target, refuses invalid hosts/non-`demo-*` targets/duplicate restores, and verifies exact typed restoration (`Timestamp`, `GeoPoint`, `Bytes`, subcollections) via canonical SHA-256 digests.
+2. **Offline archive verification**:
+   ```bash
+   BACKUP_ARCHIVE_PASSPHRASE='<16+ char secret>' \
+     node --import tsx scripts/backupRehearsalCli.ts --verify --archive=/outside/repo/backup.enc
+   ```
+3. **Optional operator-initiated read-only production export** (strictly explicit, zero writes/deletes, zero restore):
+   ```bash
+   BACKUP_ARCHIVE_PASSPHRASE='<16+ char secret>' \
+   BACKUP_VIEWER_CREDENTIALS_FILE=/outside/repo/viewer-readonly.json \
+     node --import tsx scripts/backupRehearsalCli.ts --export-readonly-prod \
+     --confirm-project=sanskar-x-narutoquiz --confirm-db='(default)' \
+     --collections=tests,testAnswerKeys,testAttempts \
+     --max-docs=5000 --archive=/outside/repo/backup.enc
+   ```
+   Enforces explicit collection allowlist, hard read cap (`<= 40,000`), off-repo credentials & `.enc` output paths, and paginated read-only queries (`orderBy('__name__')`). Production restore (`--restore-prod` or any non-`demo-*` target) is **unconditionally refused**.
 4. **Immutability**: Never delete, overwrite, or backfill official `testAttempts` scores on production during standing refreshes or recovery drills.
+
+### Residual Manual Checks Before Launch
+- Run all 5 local emulator suites above on a machine with Firestore emulator at `127.0.0.1:18758`.
+- Verify deployed Vercel/Spark environment variables, WIF OIDC settings, and live `firestore.rules` parity.
+- Perform real-device QA on 320px–430px phones (including mobile Safari/in-app browser `localStorage` and Google OAuth).
+- If taking an operator export, provision a dedicated least-privilege `roles/datastore.viewer` credential outside git and monitor Spark's 50k/day read quota.
 
 ## 5. Privacy & Security Verification
 

@@ -4,6 +4,8 @@ import {
   sanitizeStudentFacingError
 } from './studentMetrics.ts';
 
+export const OFFICIAL_SUBMISSION_GRACE_MS = 120_000;
+
 export type ExamApiErrorCode =
   | 'auth_required'
   | 'auth_expired'
@@ -11,6 +13,7 @@ export type ExamApiErrorCode =
   | 'already_submitted'
   | 'deadline_expired'
   | 'server_unavailable'
+  | 'rate_limited'
   | 'network_error'
   | 'timeout'
   | 'forbidden'
@@ -82,8 +85,9 @@ export function classifyExamHttpError(params: {
   rawError?: unknown;
   fallbackMessage?: string;
   operation?: ExamOperationKind;
+  retryAfterSeconds?: number | null;
 }): ExamHttpClassification {
-  const { status, rawError, fallbackMessage, operation = 'submit' } = params;
+  const { status, rawError, fallbackMessage, operation = 'submit', retryAfterSeconds } = params;
   const rawText = typeof rawError === 'string' ? rawError.trim() : '';
   const safeDefault =
     fallbackMessage ||
@@ -118,6 +122,23 @@ export function classifyExamHttpError(params: {
       status: 401,
       code: 'auth_expired',
       message: DEFAULT_AUTH_EXPIRED_MESSAGE,
+      retryable: true,
+      preserveLocalSession: true,
+      reconciledFinality: 'none'
+    };
+  }
+
+  if (status === 429) {
+    const secs =
+      typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? Math.max(1, Math.ceil(retryAfterSeconds))
+        : null;
+    const waitHi = secs ? `${secs} सेकंड` : 'कुछ क्षण';
+    const waitEn = secs ? `${secs} second(s)` : 'a moment';
+    return {
+      status: 429,
+      code: 'rate_limited',
+      message: `बहुत अधिक प्रयास हुए हैं। कृपया ${waitHi} प्रतीक्षा कर पुनः प्रयास करें — आपके उत्तर सुरक्षित हैं। (Too many requests. Please wait ${waitEn} and retry; your local answers are preserved.)`,
       retryable: true,
       preserveLocalSession: true,
       reconciledFinality: 'none'
@@ -372,12 +393,15 @@ export async function executeAuthenticatedExamRequest<T>(params: {
   }
 
   if (!response.ok) {
+    const retryAfterHeader = response.headers?.get?.('Retry-After');
+    const parsedRetryAfter = retryAfterHeader ? Number(retryAfterHeader.trim()) : NaN;
     throw new StructuredExamRequestError(
       classifyExamHttpError({
         status: response.status,
         rawError: data?.error,
         fallbackMessage,
-        operation
+        operation,
+        retryAfterSeconds: Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0 ? parsedRetryAfter : null
       })
     );
   }
@@ -466,4 +490,111 @@ export function resolveSubmitFailureRecovery(
     shouldAttemptSubmittedReconciliation: false,
     requiresReAuth: false
   };
+}
+
+/**
+ * Freezes candidate answer edits while a submission is in flight OR once an official
+ * exam has reached/passed its authoritative server deadline.
+ */
+export function shouldFreezeExamAnswers(params: {
+  status: string;
+  isDemo: boolean;
+  isSubmitting: boolean;
+  serverDeadlineMs: number;
+  nowMs?: number;
+}): boolean {
+  if (params.status !== 'in_progress') return false;
+  if (params.isSubmitting) return true;
+  if (params.isDemo) return false;
+  const deadline = Number(params.serverDeadlineMs);
+  if (!Number.isFinite(deadline) || deadline <= 0) return false;
+  const nowMs = params.nowMs ?? Date.now();
+  return nowMs >= deadline;
+}
+
+export function buildReconnectRetryAttemptKey(params: {
+  uid: string | null | undefined;
+  testId: string | null | undefined;
+  startedAt: string | null | undefined;
+  serverDeadlineMs: number | null | undefined;
+}): string | null {
+  const uid = typeof params.uid === 'string' ? params.uid.trim() : '';
+  const testId = typeof params.testId === 'string' ? params.testId.trim() : '';
+  const startedAt = typeof params.startedAt === 'string' ? params.startedAt.trim() : '';
+  const deadline = Number(params.serverDeadlineMs);
+  if (!uid || !testId || !startedAt || !Number.isFinite(deadline) || deadline <= 0) {
+    return null;
+  }
+  return `${uid}|${testId}|${startedAt}|${deadline}`;
+}
+
+export function isRetryableForReconnectAutoSubmit(
+  error: {
+    code: ExamApiErrorCode;
+    retryable: boolean;
+    requiresReAuth?: boolean;
+  } | null | undefined
+): boolean {
+  if (!error || !error.retryable || error.requiresReAuth === true) return false;
+  return (
+    error.code === 'network_error' ||
+    error.code === 'timeout' ||
+    error.code === 'server_error' ||
+    error.code === 'conflict'
+  );
+}
+
+/**
+ * Pure guard for the SINGLE bounded automatic submit retry when connectivity returns.
+ * - Never auto-submits early (requires nowMs >= serverDeadlineMs).
+ * - Never retries after server grace window (requires nowMs <= serverDeadlineMs + graceMs).
+ * - Runs at most once per active attempt session key even across repeated online/focus events.
+ * - Only retries strictly transient retryable failures for the same authenticated UID.
+ */
+export function shouldAutoRetryOfficialSubmitOnReconnect(params: {
+  status: string;
+  isDemo: boolean;
+  uid: string | null | undefined;
+  currentAuthUid: string | null | undefined;
+  testId: string | null | undefined;
+  startedAt: string | null | undefined;
+  serverDeadlineMs: number;
+  isSubmitting: boolean;
+  examSubmitError: {
+    code: ExamApiErrorCode;
+    retryable: boolean;
+    requiresReAuth?: boolean;
+  } | null | undefined;
+  attemptedReconnectKey: string | null;
+  nowMs?: number;
+  graceMs?: number;
+}): { shouldRetry: boolean; attemptKey: string | null } {
+  if (params.status !== 'in_progress' || params.isDemo || params.isSubmitting) {
+    return { shouldRetry: false, attemptKey: null };
+  }
+  if (!params.uid || !params.currentAuthUid || params.uid !== params.currentAuthUid) {
+    return { shouldRetry: false, attemptKey: null };
+  }
+  const attemptKey = buildReconnectRetryAttemptKey({
+    uid: params.uid,
+    testId: params.testId,
+    startedAt: params.startedAt,
+    serverDeadlineMs: params.serverDeadlineMs
+  });
+  if (!attemptKey) {
+    return { shouldRetry: false, attemptKey: null };
+  }
+  if (params.attemptedReconnectKey === attemptKey) {
+    return { shouldRetry: false, attemptKey };
+  }
+  if (!isRetryableForReconnectAutoSubmit(params.examSubmitError)) {
+    return { shouldRetry: false, attemptKey };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const graceMs = params.graceMs ?? OFFICIAL_SUBMISSION_GRACE_MS;
+  const deadline = Number(params.serverDeadlineMs);
+  if (nowMs < deadline || nowMs > deadline + graceMs) {
+    return { shouldRetry: false, attemptKey };
+  }
+  return { shouldRetry: true, attemptKey };
 }

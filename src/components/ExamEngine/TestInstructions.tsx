@@ -236,6 +236,17 @@ export const TestInstructions: React.FC = () => {
             </div>
           )}
 
+          {!isDemo && (
+            <div className="p-3.5 rounded-xl border border-sky-400/25 bg-sky-500/10 text-xs text-sky-100 space-y-1 leading-relaxed">
+              <p className="font-semibold">
+                महत्वपूर्ण सूचना: बीच में परीक्षा रोकने पर पुनः जुड़ने से मूल सर्वर समय-सीमा (deadline) ही जारी रहेगी — टाइमर रीसेट नहीं होगा। सबमिट न हुए उत्तर केवल इसी डिवाइस के इसी ब्राउज़र में सहेजे जाते हैं; ब्राउज़र डेटा साफ़ करने या दूसरा डिवाइस/ब्राउज़र उपयोग करने पर वे उपलब्ध नहीं होंगे।
+              </p>
+              <p className="text-[11px] text-sky-200/90">
+                Resuming keeps your original server deadline (the timer does not reset). Unsent answers are stored locally on this device in the same browser only.
+              </p>
+            </div>
+          )}
+
           {isResumingSession && (
             <div className="p-3 rounded-xl border border-amber-400/30 bg-amber-500/10 text-xs text-amber-100">
               An active server session is already in progress for this assessment. Your original timer will continue without resetting.

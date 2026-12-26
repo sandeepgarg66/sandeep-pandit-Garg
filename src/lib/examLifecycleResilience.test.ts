@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ExamApiError,
+  OFFICIAL_SUBMISSION_GRACE_MS,
   classifyExamHttpError,
   executeAuthenticatedExamRequest,
   isExamMutationStillValid,
   resolveSubmitFailureRecovery,
+  shouldAutoRetryOfficialSubmitOnReconnect,
   shouldClearLocalSessionOnExamError,
+  shouldFreezeExamAnswers,
   type ExamCallerUser
 } from './examLifecycleResilience.ts';
 import {
@@ -459,5 +462,172 @@ test('syncSessionWithServerMetadata restores saved A-D/E answers on matching ses
     assert.equal(memStorage.getItem('active_session_official-test-1_stu-1'), null);
   } finally {
     (globalThis as { localStorage?: Storage }).localStorage = origStorage;
+  }
+});
+
+test('429 rate_limited preserves answers, honors Retry-After header, and is excluded from reconnect auto-retry', async () => {
+  const user: ExamCallerUser = {
+    uid: 'stu-429',
+    getIdToken: async () => 'tok-429'
+  };
+
+  await assert.rejects(
+    () =>
+      executeAuthenticatedExamRequest({
+        url: '/api/exams/test-1/submit',
+        method: 'POST',
+        body: { answers: { q1: 'A' }, questionStates: {} },
+        expectedUid: 'stu-429',
+        getCurrentUser: () => user,
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ error: 'Too many requests' }), {
+            status: 429,
+            headers: { 'Retry-After': '42' }
+          })) as typeof fetch,
+        operation: 'submit',
+        fallbackMessage: 'Fallback',
+        validatePayload: () => ({ ok: true })
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof ExamApiError);
+      assert.equal(err.code, 'rate_limited');
+      assert.equal(err.status, 429);
+      assert.equal(err.retryable, true);
+      assert.equal(err.preserveLocalSession, true);
+      assert.equal(err.message.includes('42'), true);
+      return true;
+    }
+  );
+});
+
+test('shouldFreezeExamAnswers freezes answers in flight and after official deadline without freezing active demo', () => {
+  const deadlineMs = 1_000_000;
+
+  assert.equal(
+    shouldFreezeExamAnswers({
+      status: 'in_progress',
+      isDemo: false,
+      isSubmitting: false,
+      serverDeadlineMs: deadlineMs,
+      nowMs: deadlineMs - 1
+    }),
+    false
+  );
+  assert.equal(
+    shouldFreezeExamAnswers({
+      status: 'in_progress',
+      isDemo: false,
+      isSubmitting: false,
+      serverDeadlineMs: deadlineMs,
+      nowMs: deadlineMs
+    }),
+    true
+  );
+  assert.equal(
+    shouldFreezeExamAnswers({
+      status: 'in_progress',
+      isDemo: false,
+      isSubmitting: true,
+      serverDeadlineMs: deadlineMs,
+      nowMs: deadlineMs - 10_000
+    }),
+    true
+  );
+  assert.equal(
+    shouldFreezeExamAnswers({
+      status: 'in_progress',
+      isDemo: true,
+      isSubmitting: false,
+      serverDeadlineMs: deadlineMs,
+      nowMs: deadlineMs + 5_000
+    }),
+    false
+  );
+});
+
+test('shouldAutoRetryOfficialSubmitOnReconnect allows exactly one retry inside grace for retryable failures only', () => {
+  const deadlineMs = 5_000_000;
+  const base = {
+    status: 'in_progress',
+    isDemo: false,
+    uid: 'stu-1',
+    currentAuthUid: 'stu-1',
+    testId: 'test-1',
+    startedAt: '2026-12-26T10:00:00.000Z',
+    serverDeadlineMs: deadlineMs,
+    isSubmitting: false,
+    examSubmitError: { code: 'timeout' as const, retryable: true, requiresReAuth: false },
+    attemptedReconnectKey: null
+  };
+
+  // Never auto-submit early before deadline
+  assert.equal(
+    shouldAutoRetryOfficialSubmitOnReconnect({ ...base, nowMs: deadlineMs - 1 }).shouldRetry,
+    false
+  );
+
+  // Inside grace window -> allowed once, returns stable attemptKey
+  const first = shouldAutoRetryOfficialSubmitOnReconnect({
+    ...base,
+    nowMs: deadlineMs + 30_000
+  });
+  assert.equal(first.shouldRetry, true);
+  assert.ok(first.attemptKey);
+
+  // Repeated online events with same attemptKey -> blocked
+  assert.equal(
+    shouldAutoRetryOfficialSubmitOnReconnect({
+      ...base,
+      nowMs: deadlineMs + 40_000,
+      attemptedReconnectKey: first.attemptKey
+    }).shouldRetry,
+    false
+  );
+
+  // Past grace window -> blocked
+  assert.equal(
+    shouldAutoRetryOfficialSubmitOnReconnect({
+      ...base,
+      nowMs: deadlineMs + OFFICIAL_SUBMISSION_GRACE_MS + 1
+    }).shouldRetry,
+    false
+  );
+
+  // In-flight duplicate -> blocked
+  assert.equal(
+    shouldAutoRetryOfficialSubmitOnReconnect({
+      ...base,
+      isSubmitting: true,
+      nowMs: deadlineMs + 10_000
+    }).shouldRetry,
+    false
+  );
+
+  // Account switch -> blocked
+  assert.equal(
+    shouldAutoRetryOfficialSubmitOnReconnect({
+      ...base,
+      currentAuthUid: 'stu-2',
+      nowMs: deadlineMs + 10_000
+    }).shouldRetry,
+    false
+  );
+
+  // Non-retryable / auth / 503 / 429 errors -> blocked
+  for (const err of [
+    { code: 'already_submitted' as const, retryable: false, requiresReAuth: false },
+    { code: 'deadline_expired' as const, retryable: false, requiresReAuth: false },
+    { code: 'auth_expired' as const, retryable: true, requiresReAuth: true },
+    { code: 'server_unavailable' as const, retryable: true, requiresReAuth: false },
+    { code: 'rate_limited' as const, retryable: true, requiresReAuth: false }
+  ]) {
+    assert.equal(
+      shouldAutoRetryOfficialSubmitOnReconnect({
+        ...base,
+        examSubmitError: err,
+        nowMs: deadlineMs + 10_000
+      }).shouldRetry,
+      false
+    );
   }
 });

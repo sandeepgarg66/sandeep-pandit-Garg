@@ -91,7 +91,9 @@ import {
 import {
   isExamMutationStillValid,
   resolveSubmitFailureRecovery,
-  shouldClearLocalSessionOnExamError
+  shouldAutoRetryOfficialSubmitOnReconnect,
+  shouldClearLocalSessionOnExamError,
+  shouldFreezeExamAnswers
 } from '../lib/examLifecycleResilience';
 import {
   isStoredSessionResumable,
@@ -521,6 +523,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const startAttemptIdRef = useRef<number>(0);
   const isSubmittingRef = useRef<boolean>(false);
   const autoSubmitAttemptedRef = useRef<boolean>(false);
+  const reconnectRetryAttemptedKeyRef = useRef<string | null>(null);
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
   const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
   const leaderboardLoadedKeyRef = useRef<string | null>(null);
@@ -589,6 +592,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [examStartError, setExamStartError] = useState<string | null>(null);
   const [isSubmittingExam, setIsSubmittingExam] = useState<boolean>(false);
   const [examSubmitError, setExamSubmitError] = useState<ExamSubmitErrorState | null>(null);
+  const examSubmitErrorRef = useRef<ExamSubmitErrorState | null>(examSubmitError);
+  examSubmitErrorRef.current = examSubmitError;
   const clearExamStartError = useCallback(() => setExamStartError(null), []);
   const clearExamSubmitError = useCallback(() => setExamSubmitError(null), []);
 
@@ -1187,6 +1192,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         submissionAttemptIdRef.current += 1;
         isSubmittingRef.current = false;
         autoSubmitAttemptedRef.current = false;
+        reconnectRetryAttemptedKeyRef.current = null;
         setIsSubmittingExam(false);
         setExamSubmitError(null);
         activeExamTestRef.current = null;
@@ -1491,6 +1497,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         submissionAttemptIdRef.current += 1;
         isSubmittingRef.current = false;
         autoSubmitAttemptedRef.current = false;
+        reconnectRetryAttemptedKeyRef.current = null;
         setIsSubmittingExam(false);
         setExamSubmitError(null);
         activeExamTestRef.current = null;
@@ -1738,15 +1745,39 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
     };
 
+    const handleOnlineReconnect = () => {
+      syncRemaining();
+      const current = activeExamRef.current;
+      const activeTest = activeExamTestRef.current ?? current.test;
+      if (!activeTest) return;
+      const currentUid = auth.currentUser?.uid || '';
+      const decision = shouldAutoRetryOfficialSubmitOnReconnect({
+        status: current.status,
+        isDemo: isDemoTestRecord(activeTest),
+        uid: lastAuthUidRef.current || currentUid,
+        currentAuthUid: currentUid,
+        testId: activeTest.id,
+        startedAt: current.startedAt,
+        serverDeadlineMs: current.serverDeadlineMs,
+        isSubmitting: isSubmittingRef.current,
+        examSubmitError: examSubmitErrorRef.current,
+        attemptedReconnectKey: reconnectRetryAttemptedKeyRef.current
+      });
+      if (decision.shouldRetry && decision.attemptKey) {
+        reconnectRetryAttemptedKeyRef.current = decision.attemptKey;
+        void submitTest();
+      }
+    };
+
     syncRemaining();
     const timer = setInterval(syncRemaining, 1000);
     window.addEventListener('focus', handleVisibilityOrFocus);
-    window.addEventListener('online', handleVisibilityOrFocus);
+    window.addEventListener('online', handleOnlineReconnect);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', handleVisibilityOrFocus);
-      window.removeEventListener('online', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleOnlineReconnect);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [activeExam.status, activeExam.serverDeadlineMs]);
@@ -1909,6 +1940,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         });
 
         autoSubmitAttemptedRef.current = false;
+        reconnectRetryAttemptedKeyRef.current = null;
         setExamSubmitError(null);
         setActiveExam({
           test: sanitizedTest,
@@ -1950,6 +1982,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         });
 
         autoSubmitAttemptedRef.current = false;
+        reconnectRetryAttemptedKeyRef.current = null;
         setExamSubmitError(null);
         setActiveExam({
           test: sanitizedTest,
@@ -1988,6 +2021,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         const remainingSecs = Math.max(0, Math.floor((serverSession.serverDeadlineMs - Date.now()) / 1000));
 
         autoSubmitAttemptedRef.current = false;
+        reconnectRetryAttemptedKeyRef.current = null;
         setExamSubmitError(null);
         setActiveExam({
           test: serverSanitizedTest,
@@ -2021,6 +2055,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const session = initializeExamSession(currentExam.test, uid);
       const remainingSecs = Math.max(0, Math.floor((session.serverDeadlineMs - Date.now()) / 1000));
       autoSubmitAttemptedRef.current = false;
+      reconnectRetryAttemptedKeyRef.current = null;
       setExamStartError(null);
       setExamSubmitError(null);
 
@@ -2068,6 +2103,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       });
       const remainingSecs = Math.max(0, Math.floor((currentExam.serverDeadlineMs - Date.now()) / 1000));
       autoSubmitAttemptedRef.current = false;
+      reconnectRetryAttemptedKeyRef.current = null;
       setExamStartError(null);
       setExamSubmitError(null);
 
@@ -2117,6 +2153,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const remainingSecs = Math.max(0, Math.floor((serverSession.serverDeadlineMs - Date.now()) / 1000));
 
       autoSubmitAttemptedRef.current = false;
+      reconnectRetryAttemptedKeyRef.current = null;
       setExamStartError(null);
       setExamSubmitError(null);
       setActiveExam({
@@ -2142,6 +2179,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const selectAnswer = (questionId: string, option: StudentResponseKey) => {
     setActiveExam(prev => {
+      if (
+        prev.test &&
+        shouldFreezeExamAnswers({
+          status: prev.status,
+          isDemo: isDemoTestRecord(prev.test),
+          isSubmitting: isSubmittingRef.current,
+          serverDeadlineMs: prev.serverDeadlineMs
+        })
+      ) {
+        return prev;
+      }
       const newAnswers = { ...prev.answers, [questionId]: option };
       const currentQState = prev.questionStates[questionId];
       const newQuestionStates = {
@@ -2178,6 +2226,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const clearResponse = (questionId: string) => {
     setActiveExam(prev => {
+      if (
+        prev.test &&
+        shouldFreezeExamAnswers({
+          status: prev.status,
+          isDemo: isDemoTestRecord(prev.test),
+          isSubmitting: isSubmittingRef.current,
+          serverDeadlineMs: prev.serverDeadlineMs
+        })
+      ) {
+        return prev;
+      }
       const newAnswers = { ...prev.answers };
       delete newAnswers[questionId];
 
@@ -2216,6 +2275,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const markForReview = (questionId: string) => {
     setActiveExam(prev => {
+      if (
+        prev.test &&
+        shouldFreezeExamAnswers({
+          status: prev.status,
+          isDemo: isDemoTestRecord(prev.test),
+          isSubmitting: isSubmittingRef.current,
+          serverDeadlineMs: prev.serverDeadlineMs
+        })
+      ) {
+        return prev;
+      }
       const hasAnswer = !!prev.answers[questionId];
       const newQuestionStates = {
         ...prev.questionStates,
@@ -2633,6 +2703,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     submissionAttemptIdRef.current += 1;
     isSubmittingRef.current = false;
     autoSubmitAttemptedRef.current = false;
+    reconnectRetryAttemptedKeyRef.current = null;
     setIsSubmittingExam(false);
     setExamSubmitError(null);
     activeExamTestRef.current = null;

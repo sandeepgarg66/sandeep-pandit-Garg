@@ -28,6 +28,11 @@ import {
 } from './examEngineService.ts';
 import { executeGetTestStanding } from './testStandingService.ts';
 import {
+  createExamBurstLimiter,
+  type ExamBurstEndpoint,
+  type ExamBurstLimiter
+} from './examBurstLimiter.ts';
+import {
   createVerifiedSparkExamStore,
   resolveSparkPreviewMode,
   verifySparkExamStoreReadiness
@@ -38,6 +43,7 @@ export interface ApiAppDependencies {
   createRoleStore?: (callerIdToken: string) => RoleStoreAdapter | Promise<RoleStoreAdapter>;
   createExamStore?: () => ExamStoreAdapter | null | Promise<ExamStoreAdapter | null>;
   isAdminSdkConfigured?: () => boolean | Promise<boolean>;
+  examBurstLimiter?: ExamBurstLimiter;
 }
 
 function defaultCreateExamStore(): Promise<ExamStoreAdapter | null> {
@@ -106,12 +112,43 @@ async function authenticateRequest(
   }
 }
 
+async function authenticateExamToken(
+  req: Request,
+  verifyIdTokenFn: (idToken: string) => Promise<VerifiedCallerToken>
+): Promise<VerifiedCallerToken> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    throw new RoleServiceHttpError(401, 'Unauthorized: Missing Bearer Firebase ID token.');
+  }
+  try {
+    return await verifyIdTokenFn(token);
+  } catch (err) {
+    throw new RoleServiceHttpError(401, sanitizeAuthVerificationError(err));
+  }
+}
+
+function enforceExamBurstLimit(
+  res: Response,
+  limiter: ExamBurstLimiter,
+  endpoint: ExamBurstEndpoint,
+  uid: string
+): boolean {
+  const result = limiter.consume(endpoint, uid);
+  if (result.allowed) return true;
+  res.set('Retry-After', String(result.retryAfterSeconds));
+  res.status(429).json({
+    error: `Too many requests for this action. Please wait ${result.retryAfterSeconds} second(s) and retry.`
+  });
+  return false;
+}
+
 export function createApiApp(deps?: ApiAppDependencies): Express {
   const app = express();
   const verifyIdTokenFn = deps?.verifyIdToken ?? verifyCallerFirebaseIdToken;
   const createRoleStoreFn = deps?.createRoleStore ?? createVerifiedRoleStoreForCaller;
   const createExamStoreFn = deps?.createExamStore ?? defaultCreateExamStore;
   const isAdminSdkConfiguredFn = deps?.isAdminSdkConfigured ?? defaultIsAdminSdkConfigured;
+  const examBurstLimiter = deps?.examBurstLimiter ?? createExamBurstLimiter();
 
   app.use('/api/questions/parse-file', express.json({ limit: '12mb' }));
   app.use(express.json({ limit: '1mb' }));
@@ -253,7 +290,8 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
 
   app.post('/api/exams/:testId/start', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const callerToken = await authenticateExamToken(req, verifyIdTokenFn);
+      if (!enforceExamBurstLimit(res, examBurstLimiter, 'start', callerToken.uid)) return;
       const examStore = await createExamStoreFn();
       const result = await executeStartOfficialExam({
         callerToken,
@@ -268,7 +306,8 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
 
   app.post('/api/exams/:testId/submit', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const callerToken = await authenticateExamToken(req, verifyIdTokenFn);
+      if (!enforceExamBurstLimit(res, examBurstLimiter, 'submit', callerToken.uid)) return;
       const examStore = await createExamStoreFn();
       const result = await executeSubmitOfficialExam({
         callerToken,
@@ -284,7 +323,8 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
 
   app.get('/api/exams/:testId/review', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const callerToken = await authenticateExamToken(req, verifyIdTokenFn);
+      if (!enforceExamBurstLimit(res, examBurstLimiter, 'review', callerToken.uid)) return;
       const examStore = await createExamStoreFn();
       const result = await executeGetSubmittedExamReview({
         callerToken,
@@ -299,7 +339,8 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
 
   app.get('/api/exams/:testId/scorecard', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const callerToken = await authenticateExamToken(req, verifyIdTokenFn);
+      if (!enforceExamBurstLimit(res, examBurstLimiter, 'scorecard', callerToken.uid)) return;
       const examStore = await createExamStoreFn();
       const result = await executeGetSubmittedScorecard({
         callerToken,

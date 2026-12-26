@@ -20,6 +20,7 @@ import {
 } from '../src/lib/testAnswerKeys.ts';
 import { executeStartOfficialExam, executeSubmitOfficialExam } from './examEngineService.ts';
 import { createAdminExamStoreForDb, type VerifiedCallerToken } from './firebaseAdmin.ts';
+import { RoleServiceHttpError } from './roleService.ts';
 import { createTestStandingService } from './testStandingService.ts';
 
 const REQUIRED_EMULATOR_HOST = '127.0.0.1:18758';
@@ -320,7 +321,7 @@ test('500 distinct synthetic students through real exam service: scoring, duplic
           testId,
           nowMs: baseNowMs + 65_000
         }),
-      (err: unknown) => (err as { statusCode?: number }).statusCode === 409
+      (err: unknown) => err instanceof RoleServiceHttpError && err.status === 409
     );
     await assert.rejects(
       () =>
@@ -331,7 +332,7 @@ test('500 distinct synthetic students through real exam service: scoring, duplic
           body: { answers: buildResponses(5, 0), questionStates: {} },
           nowMs: baseNowMs + 70_000
         }),
-      (err: unknown) => (err as { statusCode?: number }).statusCode === 409
+      (err: unknown) => err instanceof RoleServiceHttpError && err.status === 409
     );
 
     const storedSnap = await adminDb
