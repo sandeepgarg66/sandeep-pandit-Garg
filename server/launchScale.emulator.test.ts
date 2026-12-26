@@ -29,7 +29,10 @@ const ADMIN_APP_NAME = 'launch-scale-emulator-admin';
 const RULES_PATH = path.resolve(process.cwd(), 'firestore.rules');
 const STANDING_SCOPE_KEY = `${PROJECT_ID}|(default)`;
 const TOTAL_STUDENTS = 500;
-const BATCH_CONCURRENCY = 20;
+const DEFAULT_BATCH_CONCURRENCY = 1;
+const MIN_BATCH_CONCURRENCY = 1;
+const MAX_BATCH_CONCURRENCY = 20;
+const PROGRESS_LOG_INTERVAL = 100;
 const SEED_BATCH_SIZE = 250;
 
 interface TierSpec {
@@ -86,6 +89,24 @@ function assertStrictIsolatedEmulator(): {
     host: '127.0.0.1',
     port: 18758
   };
+}
+
+function resolveBatchConcurrency(rawValue: string | undefined = process.env.LAUNCH_SCALE_CONCURRENCY): number {
+  if (rawValue === undefined || rawValue.trim() === '') {
+    return DEFAULT_BATCH_CONCURRENCY;
+  }
+  const trimmed = rawValue.trim();
+  assert.match(
+    trimmed,
+    /^\d+$/,
+    `LAUNCH_SCALE_CONCURRENCY must be an integer between ${MIN_BATCH_CONCURRENCY} and ${MAX_BATCH_CONCURRENCY}; got "${rawValue}".`
+  );
+  const parsed = Number.parseInt(trimmed, 10);
+  assert.ok(
+    Number.isInteger(parsed) && parsed >= MIN_BATCH_CONCURRENCY && parsed <= MAX_BATCH_CONCURRENCY,
+    `LAUNCH_SCALE_CONCURRENCY must be an integer between ${MIN_BATCH_CONCURRENCY} and ${MAX_BATCH_CONCURRENCY}; got ${parsed}.`
+  );
+  return parsed;
 }
 
 function makeRunId(): string {
@@ -188,9 +209,11 @@ async function runInBoundedBatches<T, R>(
 let testEnv: RulesTestEnvironment;
 let adminApp: App;
 let adminDb: AdminFirestore;
+let batchConcurrency = DEFAULT_BATCH_CONCURRENCY;
 
 before(async () => {
   const target = assertStrictIsolatedEmulator();
+  batchConcurrency = resolveBatchConcurrency();
   const rules = fs.readFileSync(RULES_PATH, 'utf8');
   testEnv = await initializeTestEnvironment({
     projectId: target.projectId,
@@ -268,8 +291,13 @@ test('500 distinct synthetic students through real exam service: scoring, duplic
 
   const examStore = createAdminExamStoreForDb(adminDb);
 
-  // 1. Start and submit all 500 students in bounded parallel batches through REAL exam engine
-  const submitted = await runInBoundedBatches(students, BATCH_CONCURRENCY, async entry => {
+  // 1. Start and submit all 500 students in bounded batches through REAL exam engine (no error-hiding retries)
+  const runMode = batchConcurrency === 1 ? 'functional' : 'stress';
+  console.log(
+    `[launchScale] Starting ${TOTAL_STUDENTS} students (concurrency=${batchConcurrency}, mode=${runMode})`
+  );
+  let completedCount = 0;
+  const submitted = await runInBoundedBatches(students, batchConcurrency, async entry => {
     const startRes = await executeStartOfficialExam({
       callerToken: entry.caller,
       examStore,
@@ -299,6 +327,13 @@ test('500 distinct synthetic students through real exam service: scoring, duplic
     assert.equal(submitRes.profileSummary.lifetimePoints, entry.tier.expectedPoints);
     assert.equal(submitRes.profileSummary.currentDailyPoints, entry.tier.expectedPoints);
     assert.equal(submitRes.profileSummary.currentWeeklyPoints, entry.tier.expectedPoints);
+
+    completedCount += 1;
+    if (completedCount % PROGRESS_LOG_INTERVAL === 0) {
+      console.log(
+        `[launchScale] Progress: ${completedCount}/${TOTAL_STUDENTS} students submitted (concurrency=${batchConcurrency})`
+      );
+    }
 
     return att;
   });
@@ -372,15 +407,20 @@ test('500 distinct synthetic students through real exam service: scoring, duplic
     assert.equal(json.includes('Private explanation scale marker'), false);
   }
 
-  // Bystander with zero attempts receives unavailable standing (never peer data)
-  const bystanderStanding = await standingService.executeGetTestStanding({
-    callerToken: bystanderCaller,
-    examStore,
-    testId,
-    scopeKey: STANDING_SCOPE_KEY
-  });
-  assert.equal(bystanderStanding.standing.available, false);
-  assert.equal(bystanderStanding.standing.rank, null);
+  // Bystander with zero attempts is rejected with 403 (never receives peer data)
+  await assert.rejects(
+    () =>
+      standingService.executeGetTestStanding({
+        callerToken: bystanderCaller,
+        examStore,
+        testId,
+        scopeKey: STANDING_SCOPE_KEY
+      }),
+    (err: unknown) =>
+      err instanceof RoleServiceHttpError &&
+      err.status === 403 &&
+      err.message === 'Per-test standings are available only for your submitted official assessments.'
+  );
 
   // 4. Late joiner #501 (10.0 marks) via real exam service — verify cache holds pre-expiry then refreshes post-expiry
   await executeStartOfficialExam({

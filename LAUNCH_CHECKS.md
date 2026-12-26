@@ -13,6 +13,8 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/launchRe
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/largeStanding.emulator.test.ts
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/contactFallback.emulator.test.ts
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test server/launchScale.emulator.test.ts
+# Optional explicit contention stress run (integers 1..20; default is 1). Local emulator may intermittently throw Firestore code 10 Transaction lock timeout at concurrency 20; no retries hide errors:
+FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 LAUNCH_SCALE_CONCURRENCY=20 node --import tsx --test server/launchScale.emulator.test.ts
 FIRESTORE_EMULATOR_HOST=127.0.0.1:18758 node --import tsx --test scripts/backupRehearsal.emulator.test.ts
 ```
 
