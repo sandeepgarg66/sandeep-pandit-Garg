@@ -35,7 +35,7 @@ export interface AdminDirectoryStagedResult<TStudent> {
   auditLogs: AdminAuditLog[];
   notifications: NotificationAnnouncement[] | null;
   leaderboardDocs: LeaderboardEntryDoc[];
-  rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>;
+  rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints?: number }>;
   adminSdkConfigured: boolean;
   authMetadata: AuthMetadataRecord;
 }
@@ -91,12 +91,13 @@ export interface RunGuardedAdminDirectoryRefreshParams<TStudent> {
   ) => {
     daily: LeaderboardEntry[];
     weekly: LeaderboardEntry[];
+    monthly?: LeaderboardEntry[];
     global: LeaderboardEntry[];
-    rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>;
+    rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints?: number }>;
   };
   fetchStudents: (args: {
     attempts: TestAttempt[];
-    rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>;
+    rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints?: number }>;
     leaderboardDocs: LeaderboardEntryDoc[];
   }) => Promise<TStudent[]>;
   publish: (staged: AdminDirectoryStagedResult<TStudent>) => void;

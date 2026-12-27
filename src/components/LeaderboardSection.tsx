@@ -16,6 +16,7 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
   const {
     dailyLeaderboard,
     weeklyLeaderboard,
+    monthlyLeaderboard,
     globalLeaderboard,
     leaderboardPeriodStatus,
     leaderboardPeriodError,
@@ -28,7 +29,7 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
     dataErrorType,
     retryLoadData
   } = useQuiz();
-  const [activeTab, setActiveTab] = useState<'daily' | 'weekly' | 'global'>('global');
+  const [activeTab, setActiveTab] = useState<'daily' | 'weekly' | 'monthly' | 'global'>('global');
 
   useEffect(() => {
     void ensureLeaderboardPeriodLoaded(activeTab);
@@ -39,6 +40,8 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
       ? dailyLeaderboard
       : activeTab === 'weekly'
       ? weeklyLeaderboard
+      : activeTab === 'monthly'
+      ? monthlyLeaderboard
       : globalLeaderboard;
   const activePeriodStatus = leaderboardPeriodStatus[activeTab];
   const activePeriodError = leaderboardPeriodError[activeTab];
@@ -90,57 +93,71 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
               Shinobi Leaderboard Arena
             </h2>
             <p className="text-xs text-slate-400 mt-1 break-words leading-relaxed">
-              Independent Top 10 rankings for Daily, Weekly, and Global Lifetime points (cached per period to conserve daily reads). For your exact rank on every test you attempted, open <strong className="text-slate-200">My Previous Ranks</strong>.
+              Independent Top 10 rankings for Daily, Weekly (Mon start), Monthly (1st day) in <strong className="text-slate-200">Asia/Kolkata (IST)</strong>, and Global Lifetime totals. New periods start at zero without deleting historical scores. For your exact rank on every test you attempted, open <strong className="text-slate-200">My Previous Ranks</strong>.
             </p>
           </div>
 
-          {/* Leaderboard Tabs (stacked below xl so heading keeps full readable width) */}
+          {/* Leaderboard Tabs (2x2 on narrow phones, 4-col on sm+, inline on xl+) */}
           <div
             role="tablist"
             aria-label="Leaderboard ranking period"
-            className="grid grid-cols-3 xl:flex bg-slate-900 p-1 rounded-xl border border-white/10 w-full xl:w-auto max-w-full xl:max-w-none shrink-0 gap-1 min-w-0"
+            className="grid grid-cols-2 sm:grid-cols-4 xl:flex bg-slate-900 p-1 rounded-xl border border-white/10 w-full xl:w-auto max-w-full xl:max-w-none shrink-0 gap-1 min-w-0"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'daily'}
               onClick={() => setActiveTab('daily')}
-              className={`min-w-0 px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+              className={`min-w-0 px-2.5 sm:px-3 py-2 sm:py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'daily'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <span className="sm:hidden">Daily</span>
-              <span className="hidden sm:inline">Daily Ranks</span>
+              <span className="lg:hidden">Daily</span>
+              <span className="hidden lg:inline">Daily Ranks</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'weekly'}
               onClick={() => setActiveTab('weekly')}
-              className={`min-w-0 px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+              className={`min-w-0 px-2.5 sm:px-3 py-2 sm:py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'weekly'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <span className="sm:hidden">Weekly</span>
-              <span className="hidden sm:inline">Weekly Ranks</span>
+              <span className="lg:hidden">Weekly</span>
+              <span className="hidden lg:inline">Weekly Ranks</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'monthly'}
+              onClick={() => setActiveTab('monthly')}
+              className={`min-w-0 px-2.5 sm:px-3 py-2 sm:py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+                activeTab === 'monthly'
+                  ? 'bg-[#FF8C32] text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <span className="lg:hidden">Monthly</span>
+              <span className="hidden lg:inline">Monthly Ranks</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'global'}
               onClick={() => setActiveTab('global')}
-              className={`min-w-0 px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+              className={`min-w-0 px-2.5 sm:px-3 py-2 sm:py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'global'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              <span className="sm:hidden">Global</span>
-              <span className="hidden sm:inline">Global Lifetime</span>
+              <span className="lg:hidden">Lifetime</span>
+              <span className="hidden lg:inline">Global Lifetime</span>
             </button>
           </div>
         </div>
@@ -194,7 +211,13 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
                 अभी कोई रैंकिंग डेटा उपलब्ध नहीं है / No leaderboard data available yet
               </h3>
               <p className="text-xs text-slate-400 leading-relaxed max-w-md mx-auto">
-                रैंकिंग केवल सबमिट की गई आधिकारिक परीक्षाओं से बनती है। Rankings are calculated dynamically from genuine candidate test submissions.
+                {activeTab === 'global'
+                  ? 'रैंकिंग केवल सबमिट की गई आधिकारिक परीक्षाओं से बनती है। Rankings are calculated dynamically from genuine candidate test submissions.'
+                  : activeTab === 'monthly'
+                  ? 'यह मासिक अवधि (IST माह की 1 तारीख से) शून्य से शुरू होती है; ऐतिहासिक अंक Global Lifetime में सुरक्षित रहते हैं। This monthly period (Asia/Kolkata, 1st day) starts at zero while lifetime totals remain preserved.'
+                  : activeTab === 'weekly'
+                  ? 'यह साप्ताहिक अवधि (IST सोमवार से) शून्य से शुरू होती है; ऐतिहासिक अंक Global Lifetime में सुरक्षित रहते हैं। This weekly period (Asia/Kolkata, Monday start) starts at zero while lifetime totals remain preserved.'
+                  : 'यह दैनिक अवधि (IST मध्यरात्रि से) शून्य से शुरू होती है; ऐतिहासिक अंक Global Lifetime में सुरक्षित रहते हैं। This daily period (Asia/Kolkata, midnight) starts at zero while lifetime totals remain preserved.'}
               </p>
             </div>
           </div>

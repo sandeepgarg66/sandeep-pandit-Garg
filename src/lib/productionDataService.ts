@@ -477,7 +477,7 @@ export function invalidatePublicLeaderboardCache(period?: LeaderboardPeriod): vo
 export async function fetchLeaderboardPeriodEntries(
   period: LeaderboardPeriod,
   options?: {
-    settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>;
+    settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt' | 'monthlyResetAt'>;
     limitCount?: number;
     pageSize?: number;
     maxPages?: number;
@@ -486,7 +486,7 @@ export async function fetchLeaderboardPeriodEntries(
   }
 ): Promise<LeaderboardPeriodResult> {
   const projectScope = getLeaderboardProjectScope();
-  const resetKey = getLeaderboardPeriodResetKey(period, options?.settings);
+  const resetKey = getLeaderboardPeriodResetKey(period, options?.settings, options?.nowMs);
   const scopeKey = `${projectScope}|${period}|${resetKey}`;
   const orderField = getLeaderboardOrderField(period);
   const timestampField = period === 'global' ? null : getLeaderboardTimestampField(period);
@@ -647,13 +647,14 @@ export async function fetchRealBookmarks(uid: string): Promise<BookmarkedQuestio
  */
 export function computeLeaderboardsFromDocs(
   docs: LeaderboardEntryDoc[],
-  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>,
+  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt' | 'monthlyResetAt'>,
   nowMs: number = Date.now()
 ): {
   daily: LeaderboardEntry[];
   weekly: LeaderboardEntry[];
+  monthly: LeaderboardEntry[];
   global: LeaderboardEntry[];
-  rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>;
+  rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints: number }>;
 } {
   const cutoffs = computeLeaderboardPeriodCutoffs(settings, nowMs);
   const dailyBoard = buildRankedPeriodLeaderboard({
@@ -670,6 +671,13 @@ export function computeLeaderboardsFromDocs(
     nowMs,
     limitCount: LEADERBOARD_PUBLIC_FETCH_LIMIT
   });
+  const monthlyBoard = buildRankedPeriodLeaderboard({
+    docs,
+    period: 'monthly',
+    settings,
+    nowMs,
+    limitCount: LEADERBOARD_PUBLIC_FETCH_LIMIT
+  });
   const globalBoard = buildRankedPeriodLeaderboard({
     docs,
     period: 'global',
@@ -678,7 +686,7 @@ export function computeLeaderboardsFromDocs(
     limitCount: LEADERBOARD_PUBLIC_FETCH_LIMIT
   });
 
-  const rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+  const rankByStudentId: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints: number }> = {};
   for (const raw of docs) {
     if (!raw) continue;
     const normalized = normalizeLeaderboardDocForPeriod(raw, cutoffs);
@@ -687,7 +695,8 @@ export function computeLeaderboardsFromDocs(
       rankByStudentId[normalized.studentId] = {
         globalRank,
         dailyPoints: normalized.dailyPoints,
-        weeklyPoints: normalized.weeklyPoints
+        weeklyPoints: normalized.weeklyPoints,
+        monthlyPoints: normalized.monthlyPoints
       };
     }
   }
@@ -695,6 +704,7 @@ export function computeLeaderboardsFromDocs(
   return {
     daily: dailyBoard.entries,
     weekly: weeklyBoard.entries,
+    monthly: monthlyBoard.entries,
     global: globalBoard.entries,
     rankByStudentId
   };
@@ -705,25 +715,18 @@ export function computeLeaderboardsFromDocs(
  */
 export function computeRealLeaderboards(
   attempts: TestAttempt[],
-  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>
+  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt' | 'monthlyResetAt'>,
+  nowMs: number = Date.now()
 ): {
   daily: LeaderboardEntry[];
   weekly: LeaderboardEntry[];
+  monthly: LeaderboardEntry[];
   global: LeaderboardEntry[];
 } {
-  const now = Date.now();
-  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-  const ONE_WEEK_MS = 7 * ONE_DAY_MS;
-  const parsedDailyReset = settings?.dailyResetAt ? Date.parse(settings.dailyResetAt) : 0;
-  const parsedWeeklyReset = settings?.weeklyResetAt ? Date.parse(settings.weeklyResetAt) : 0;
-  const dailyStart = Math.max(
-    now - ONE_DAY_MS,
-    Number.isFinite(parsedDailyReset) ? parsedDailyReset : 0
-  );
-  const weeklyStart = Math.max(
-    now - ONE_WEEK_MS,
-    Number.isFinite(parsedWeeklyReset) ? parsedWeeklyReset : 0
-  );
+  const cutoffs = computeLeaderboardPeriodCutoffs(settings, nowMs);
+  const dailyStart = cutoffs.dailyCutoff;
+  const weeklyStart = cutoffs.weeklyCutoff;
+  const monthlyStart = cutoffs.monthlyCutoff;
 
   const validAttempts = attempts.filter(
     a => a.category !== ('Private Practice' as any)
@@ -804,6 +807,7 @@ export function computeRealLeaderboards(
   return {
     daily: aggregatePoints(dateMs => dateMs >= dailyStart),
     weekly: aggregatePoints(dateMs => dateMs >= weeklyStart),
+    monthly: aggregatePoints(dateMs => dateMs >= monthlyStart),
     global: aggregatePoints()
   };
 }

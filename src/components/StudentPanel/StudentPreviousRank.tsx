@@ -19,6 +19,7 @@ import {
   shouldCommitStandingResponse,
   type OwnerScopedStandingCacheEntry
 } from '../../lib/testStanding';
+import { parseStudentRankTarget } from '../../lib/routing';
 import { ImmutableScorecardModal } from './ImmutableScorecardModal';
 
 const STANDING_MAX_CONCURRENCY = 2;
@@ -28,6 +29,8 @@ export const StudentPreviousRank: React.FC = () => {
     completedAttempts,
     tests,
     setActiveSection,
+    selectedRankTarget,
+    clearSelectedRankTarget,
     firebaseUser,
     verifiedRole,
     accountStatus,
@@ -38,6 +41,14 @@ export const StudentPreviousRank: React.FC = () => {
     card: ImmutableAttemptScorecard;
     topicHint?: string;
   } | null>(null);
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const focusedTargetKeyRef = useRef<string | null>(null);
+
+  const effectiveRankTarget = useMemo(() => {
+    if (selectedRankTarget) return selectedRankTarget;
+    if (typeof window === 'undefined') return null;
+    return parseStudentRankTarget(window.location.search, window.location.hash);
+  }, [selectedRankTarget]);
 
   const privateScope = useMemo(
     () =>
@@ -316,6 +327,36 @@ export const StudentPreviousRank: React.FC = () => {
     };
   });
 
+  const matchedTargetItem = useMemo(() => {
+    if (!effectiveRankTarget) return null;
+    if (effectiveRankTarget.attemptId) {
+      const byAttempt = realAttemptsList.find(
+        item => item.attemptId === effectiveRankTarget.attemptId && item.testId === effectiveRankTarget.testId
+      );
+      if (byAttempt) return byAttempt;
+    }
+    return realAttemptsList.find(item => item.testId === effectiveRankTarget.testId) || null;
+  }, [effectiveRankTarget, realAttemptsList]);
+
+  useEffect(() => {
+    if (!effectiveRankTarget || !matchedTargetItem) {
+      if (!effectiveRankTarget) {
+        focusedTargetKeyRef.current = null;
+      }
+      return;
+    }
+    const targetKey = `${effectiveRankTarget.testId}|${effectiveRankTarget.attemptId || ''}|${matchedTargetItem.attemptId}`;
+    if (focusedTargetKeyRef.current === targetKey) return;
+    const node = cardRefs.current[matchedTargetItem.attemptId];
+    if (!node) return;
+    focusedTargetKeyRef.current = targetKey;
+    const frame = window.requestAnimationFrame(() => {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      node.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [effectiveRankTarget, matchedTargetItem]);
+
   return (
     <div className="space-y-6 sm:space-y-8 max-w-6xl w-full min-w-0">
       {/* Header */}
@@ -346,6 +387,67 @@ export const StudentPreviousRank: React.FC = () => {
         )}
       </div>
 
+      {/* Focused Deep-Link Context Notice */}
+      {effectiveRankTarget && matchedTargetItem && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-3.5 sm:p-4 rounded-2xl border border-[#FF8C32]/40 bg-[#FF8C32]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0"
+        >
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <span className="text-[10px] uppercase tracking-wider font-bold text-[#FF8C32] block">
+              Selected Assessment Standing / चयनित टेस्ट की रैंक
+            </span>
+            <p className="text-xs text-slate-100 break-words leading-relaxed">
+              Showing live provisional standing for <strong className="text-white">{matchedTargetItem.testName}</strong>.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {matchedTargetItem.scorecard && (
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveScorecard({
+                    card: matchedTargetItem.scorecard!,
+                    topicHint: matchedTargetItem.topicHint
+                  })
+                }
+                className="px-3.5 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              >
+                <Award className="w-3.5 h-3.5 shrink-0" />
+                <span>Open Scorecard</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearSelectedRankTarget}
+              className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-slate-200 font-semibold text-xs cursor-pointer min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+            >
+              Show All
+            </button>
+          </div>
+        </div>
+      )}
+
+      {effectiveRankTarget && !matchedTargetItem && realAttemptsList.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-3.5 sm:p-4 rounded-2xl border border-amber-400/35 bg-amber-950/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0"
+        >
+          <p className="text-xs text-amber-100 break-words leading-relaxed min-w-0 flex-1">
+            यह चयनित टेस्ट आपके सबमिट किए गए आधिकारिक प्रयासों में नहीं मिला। (The linked test was not found in your submitted official attempts.)
+          </p>
+          <button
+            type="button"
+            onClick={clearSelectedRankTarget}
+            className="w-full sm:w-auto px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-xs cursor-pointer shrink-0 min-h-[38px]"
+          >
+            Clear filter
+          </button>
+        </div>
+      )}
+
       {/* Historical Cards Grid or Empty State */}
       {realAttemptsList.length === 0 ? (
         <div className="glass-card p-8 sm:p-14 rounded-3xl border border-white/10 text-center max-w-lg mx-auto space-y-4">
@@ -370,15 +472,32 @@ export const StudentPreviousRank: React.FC = () => {
         </div>
       ) : (
         <div className="space-y-4">
-          {realAttemptsList.map((item) => (
+          {realAttemptsList.map((item) => {
+            const isTargeted = matchedTargetItem?.attemptId === item.attemptId;
+            return (
             <div
               key={item.attemptId}
-              className="glass-card p-4 sm:p-6 rounded-2xl border border-white/10 hover:border-[#FF8C32]/30 transition space-y-4 min-w-0"
+              id={`rank-card-${item.testId}`}
+              ref={el => {
+                cardRefs.current[item.attemptId] = el;
+              }}
+              tabIndex={-1}
+              aria-current={isTargeted ? 'true' : undefined}
+              className={`glass-card p-4 sm:p-6 rounded-2xl border transition space-y-4 min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+                isTargeted
+                  ? 'border-[#FF8C32] ring-2 ring-[#FF8C32]/45 bg-[#FF8C32]/[0.05]'
+                  : 'border-white/10 hover:border-[#FF8C32]/30'
+              }`}
             >
               <div className="flex flex-col gap-3.5 min-w-0 w-full">
                 {/* Full-width test title row so long titles never crowd rank or scorecard */}
                 <div className="space-y-1.5 min-w-0 w-full">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {isTargeted && (
+                      <span className="text-[10px] uppercase font-bold text-slate-950 bg-[#FF8C32] px-2 py-0.5 rounded">
+                        Selected Test
+                      </span>
+                    )}
                     <span className="text-[10px] uppercase font-bold text-[#FF8C32] bg-[#FF8C32]/10 px-2 py-0.5 rounded">
                       {item.category}
                     </span>
@@ -502,7 +621,8 @@ export const StudentPreviousRank: React.FC = () => {
                 </div>
               </div>
             </div>
-          ))}
+          );
+          })}
         </div>
       )}
 

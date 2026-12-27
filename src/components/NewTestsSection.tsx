@@ -16,7 +16,8 @@ import {
   BookOpen,
   Sparkles,
   RefreshCw,
-  AlertTriangle
+  AlertTriangle,
+  Trophy
 } from 'lucide-react';
 import { useQuiz } from '../context/QuizContext';
 import { Test, TestCategory } from '../types/quiz';
@@ -49,6 +50,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
     startTestInstructions,
     hasAttempted,
     setActiveSection,
+    openTestRank,
     selectedTestCategory,
     setSelectedTestCategory,
     getAttemptForTest,
@@ -692,22 +694,24 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
 
                       if (attempted) {
                         return (
-                          <div className="flex items-center gap-2 shrink-0">
-                            <div className="text-right">
-                              <span className="text-[10px] text-slate-400 block">Your Score</span>
-                              <span className="text-xs font-mono font-bold text-emerald-400">
-                                {pastAttempt?.obtainedMarks} / {pastAttempt?.maxMarks ?? displayMaxMarks}
-                              </span>
+                          <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0 w-full sm:w-auto">
+                            <div className="flex items-center justify-between sm:justify-end gap-2">
+                              <div className="text-left sm:text-right">
+                                <span className="text-[10px] text-slate-400 block">Your Score</span>
+                                <span className="text-xs font-mono font-bold text-emerald-400">
+                                  {pastAttempt?.obtainedMarks} / {pastAttempt?.maxMarks ?? displayMaxMarks}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setActiveSection('student-performance')}
+                                className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition flex items-center gap-1 cursor-pointer min-h-[36px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                                title="Review Attempt Result"
+                              >
+                                <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
+                                <span>Scorecard</span>
+                              </button>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => setActiveSection('student-performance')}
-                              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
-                              title="Review Attempt Result"
-                            >
-                              <Eye className="w-3.5 h-3.5 text-[#FF8C32]" />
-                              <span>Scorecard</span>
-                            </button>
                           </div>
                         );
                       }
@@ -746,6 +750,16 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                       );
                     })()}
                   </div>
+                  {attempted && !isDemo && (
+                    <button
+                      type="button"
+                      onClick={() => openTestRank(test.id, pastAttempt?.id)}
+                      className="w-full px-3.5 py-2 rounded-xl bg-[#FF8C32]/12 hover:bg-[#FF8C32]/22 border border-[#FF8C32]/35 text-[#FF8C32] font-bold text-xs transition inline-flex items-center justify-center gap-1.5 cursor-pointer min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                    >
+                      <Trophy className="w-3.5 h-3.5 shrink-0" />
+                      <span>View my test rank</span>
+                    </button>
+                  )}
                   {!attempted && !hasQuestions && (
                     <div className="text-[11px] text-amber-300/90 text-right">
                       Unavailable until questions are added.

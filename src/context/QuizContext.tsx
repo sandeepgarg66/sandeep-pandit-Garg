@@ -97,6 +97,7 @@ import {
 } from '../lib/examLifecycleResilience';
 import {
   isStoredSessionResumable,
+  resolvePostSubmissionNavigation,
   shouldCallStartApiOnBeginExam,
   shouldCreateServerSessionInInstructions
 } from '../lib/examUiFlow';
@@ -115,7 +116,13 @@ import {
   resolveCatalogLoadFailure,
   sanitizeRetainedPublicTests
 } from '../lib/firestoreResilience';
-import { SECTION_TO_PATH, resolveSectionFromLocation } from '../lib/routing';
+import {
+  SECTION_TO_PATH,
+  buildStudentRankPath,
+  parseStudentRankTarget,
+  resolveSectionFromLocation,
+  type StudentRankTarget
+} from '../lib/routing';
 import {
   evaluateCandidateTestEligibility,
   getCandidateBlockReasonMessage,
@@ -228,6 +235,9 @@ interface QuizContextType {
   setCurrentRole: (role: UserRole) => void;
   activeSection: string;
   setActiveSection: (section: string) => void;
+  selectedRankTarget: StudentRankTarget | null;
+  openTestRank: (testId: string, attemptId?: string) => void;
+  clearSelectedRankTarget: () => void;
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   isSearchOpen: boolean;
@@ -249,6 +259,7 @@ interface QuizContextType {
   bookmarks: BookmarkedQuestion[];
   dailyLeaderboard: LeaderboardEntry[];
   weeklyLeaderboard: LeaderboardEntry[];
+  monthlyLeaderboard: LeaderboardEntry[];
   globalLeaderboard: LeaderboardEntry[];
   leaderboardPeriodStatus: Record<LeaderboardPeriod, 'idle' | 'loading' | 'ready' | 'error'>;
   leaderboardPeriodError: Record<LeaderboardPeriod, string | null>;
@@ -257,7 +268,10 @@ interface QuizContextType {
   isCurrentUserInGlobalTop10: boolean;
   ensureLeaderboardPeriodLoaded: (
     period: LeaderboardPeriod,
-    options?: { forceRefresh?: boolean; settingsOverride?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'> }
+    options?: {
+      forceRefresh?: boolean;
+      settingsOverride?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt' | 'monthlyResetAt'>;
+    }
   ) => Promise<void>;
   teachers: TeacherProfile[];
   auditLogs: AdminAuditLog[];
@@ -394,6 +408,11 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [verifiedRole, setVerifiedRole] = useState<UserRole | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [activeSection, setActiveSectionState] = useState<string>(() => resolveSectionFromLocation());
+  const [selectedRankTarget, setSelectedRankTarget] = useState<StudentRankTarget | null>(() => {
+    if (typeof window === 'undefined') return null;
+    if (resolveSectionFromLocation() !== 'student-previous-rank') return null;
+    return parseStudentRankTarget(window.location.search, window.location.hash);
+  });
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [selectedTestCategory, setSelectedTestCategory] = useState<string>('All');
@@ -439,11 +458,18 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, [demoModeAvailable, isDemoMode]);
 
-  const setActiveSection = (section: string) => {
+  const setActiveSection = useCallback((section: string) => {
     setActiveSectionState(section);
+    if (section !== 'student-previous-rank') {
+      setSelectedRankTarget(null);
+    }
     if (typeof window !== 'undefined' && section !== 'exam') {
       const targetPath = SECTION_TO_PATH[section] || '/';
-      if (window.location.pathname !== targetPath || window.location.hash) {
+      if (
+        window.location.pathname !== targetPath ||
+        window.location.search ||
+        window.location.hash
+      ) {
         try {
           window.history.pushState({ section }, '', targetPath);
         } catch {
@@ -452,7 +478,39 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
       window.scrollTo({ top: 0, behavior: 'auto' });
     }
-  };
+  }, []);
+
+  const openTestRank = useCallback((testId: string, attemptId?: string) => {
+    const nextPath = buildStudentRankPath({ testId, attemptId });
+    const parsedTarget = parseStudentRankTarget(nextPath.includes('?') ? nextPath.slice(nextPath.indexOf('?')) : '');
+    setSelectedRankTarget(parsedTarget);
+    setActiveSectionState('student-previous-rank');
+    if (typeof window !== 'undefined') {
+      const currentFull = `${window.location.pathname}${window.location.search}`;
+      if (currentFull !== nextPath || window.location.hash) {
+        try {
+          window.history.pushState({ section: 'student-previous-rank', rankTarget: parsedTarget }, '', nextPath);
+        } catch {
+          // Ignore pushState restrictions in sandboxed environments
+        }
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
+  const clearSelectedRankTarget = useCallback(() => {
+    setSelectedRankTarget(null);
+    if (typeof window !== 'undefined' && resolveSectionFromLocation() === 'student-previous-rank') {
+      const basePath = SECTION_TO_PATH['student-previous-rank'] || '/student/rank';
+      if (window.location.search || window.location.hash) {
+        try {
+          window.history.replaceState({ section: 'student-previous-rank' }, '', basePath);
+        } catch {
+          // Ignore replaceState restrictions in sandboxed environments
+        }
+      }
+    }
+  }, []);
 
   // Strict Role Switcher Guard: prevents client-side escalation above verifiedRole
   const setCurrentRole = (requestedRole: UserRole) => {
@@ -473,7 +531,13 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   useEffect(() => {
     const onPopState = () => {
-      setActiveSectionState(resolveSectionFromLocation());
+      const nextSection = resolveSectionFromLocation();
+      setActiveSectionState(nextSection);
+      if (nextSection === 'student-previous-rank') {
+        setSelectedRankTarget(parseStudentRankTarget(window.location.search, window.location.hash));
+      } else {
+        setSelectedRankTarget(null);
+      }
     };
     window.addEventListener('popstate', onPopState);
     window.addEventListener('hashchange', onPopState);
@@ -497,16 +561,17 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [subjects, setSubjects] = useState<SubjectItem[]>(SUBJECTS_LIST);
   const [dailyLeaderboardState, setDailyLeaderboardState] = useState<LeaderboardEntry[]>([]);
   const [weeklyLeaderboardState, setWeeklyLeaderboardState] = useState<LeaderboardEntry[]>([]);
+  const [monthlyLeaderboardState, setMonthlyLeaderboardState] = useState<LeaderboardEntry[]>([]);
   const [globalLeaderboardState, setGlobalLeaderboardState] = useState<LeaderboardEntry[]>([]);
   const [leaderboardPeriodStatus, setLeaderboardPeriodStatus] = useState<
     Record<LeaderboardPeriod, 'idle' | 'loading' | 'ready' | 'error'>
-  >({ daily: 'idle', weekly: 'idle', global: 'idle' });
+  >({ daily: 'idle', weekly: 'idle', monthly: 'idle', global: 'idle' });
   const [leaderboardPeriodError, setLeaderboardPeriodError] = useState<
     Record<LeaderboardPeriod, string | null>
-  >({ daily: null, weekly: null, global: null });
+  >({ daily: null, weekly: null, monthly: null, global: null });
   const [leaderboardPeriodComplete, setLeaderboardPeriodComplete] = useState<
     Record<LeaderboardPeriod, boolean>
-  >({ daily: true, weekly: true, global: true });
+  >({ daily: true, weekly: true, monthly: true, global: true });
   const [personalGlobalRankStatus, setPersonalGlobalRankStatus] =
     useState<PersonalGlobalRankStatus>('idle');
   const [isCurrentUserInGlobalTop10, setIsCurrentUserInGlobalTop10] = useState<boolean>(false);
@@ -525,7 +590,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const autoSubmitAttemptedRef = useRef<boolean>(false);
   const reconnectRetryAttemptedKeyRef = useRef<string | null>(null);
   const latestLeaderboardDocsRef = useRef<LeaderboardEntryDoc[]>([]);
-  const latestRankMapRef = useRef<Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }>>({});
+  const latestRankMapRef = useRef<
+    Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints?: number }>
+  >({});
   const leaderboardLoadedKeyRef = useRef<string | null>(null);
   const leaderboardPeriodStatusRef = useRef(leaderboardPeriodStatus);
   leaderboardPeriodStatusRef.current = leaderboardPeriodStatus;
@@ -574,9 +641,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     invalidatePublicLeaderboardCache();
     globalRankFetchKeyRef.current = null;
     leaderboardLoadedKeyRef.current = null;
-    setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
-    setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
-    setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
+    setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', monthly: 'idle', global: 'idle' });
+    setLeaderboardPeriodError({ daily: null, weekly: null, monthly: null, global: null });
+    setLeaderboardPeriodComplete({ daily: true, weekly: true, monthly: true, global: true });
     setIsCurrentUserInGlobalTop10(false);
     setPersonalGlobalRankStatus('idle');
     setReloadCounter(c => c + 1);
@@ -793,7 +860,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           leaderboardLoadedKeyRef.current = lbLoadKey;
           latestLeaderboardDocsRef.current = globalLbResult.rawDocs;
           const cutoffs = computeLeaderboardPeriodCutoffs(effectiveSettings);
-          const nextRankMap: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+          const nextRankMap: Record<
+            string,
+            { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints: number }
+          > = {};
           for (const raw of globalLbResult.rawDocs) {
             const norm = normalizeLeaderboardDocForPeriod(raw, cutoffs);
             const gRank = globalLbResult.rankByStudentId[norm.studentId];
@@ -801,7 +871,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               nextRankMap[norm.studentId] = {
                 globalRank: gRank,
                 dailyPoints: norm.dailyPoints,
-                weeklyPoints: norm.weeklyPoints
+                weeklyPoints: norm.weeklyPoints,
+                monthlyPoints: norm.monthlyPoints
               };
             }
           }
@@ -823,7 +894,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                       ...prev,
                       currentGlobalRank: standing.globalRank,
                       currentDailyPoints: standing.dailyPoints,
-                      currentWeeklyPoints: standing.weeklyPoints
+                      currentWeeklyPoints: standing.weeklyPoints,
+                      currentMonthlyPoints: standing.monthlyPoints
                     }
                   : prev
               );
@@ -898,6 +970,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             setGlobalLeaderboardState(fallbackBoards.global);
             setDailyLeaderboardState(prev => (prev.length === 0 ? fallbackBoards.daily : prev));
             setWeeklyLeaderboardState(prev => (prev.length === 0 ? fallbackBoards.weekly : prev));
+            setMonthlyLeaderboardState(prev => (prev.length === 0 ? fallbackBoards.monthly : prev));
           }
         } else if (
           verifiedRole === 'teacher' &&
@@ -980,7 +1053,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       period: LeaderboardPeriod,
       options?: {
         forceRefresh?: boolean;
-        settingsOverride?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>;
+        settingsOverride?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt' | 'monthlyResetAt'>;
       }
     ) => {
       if (!options?.forceRefresh && leaderboardPeriodStatusRef.current[period] === 'ready') {
@@ -1004,11 +1077,16 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setDailyLeaderboardState(res.entries);
         } else if (period === 'weekly') {
           setWeeklyLeaderboardState(res.entries);
+        } else if (period === 'monthly') {
+          setMonthlyLeaderboardState(res.entries);
         } else {
           leaderboardLoadedKeyRef.current = `${effectUid || 'anon'}|${reloadCounter}`;
           latestLeaderboardDocsRef.current = res.rawDocs;
           const cutoffs = computeLeaderboardPeriodCutoffs(effectiveSettings);
-          const nextRankMap: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+          const nextRankMap: Record<
+            string,
+            { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints: number }
+          > = {};
           for (const raw of res.rawDocs) {
             const norm = normalizeLeaderboardDocForPeriod(raw, cutoffs);
             const gRank = res.rankByStudentId[norm.studentId];
@@ -1016,7 +1094,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               nextRankMap[norm.studentId] = {
                 globalRank: gRank,
                 dailyPoints: norm.dailyPoints,
-                weeklyPoints: norm.weeklyPoints
+                weeklyPoints: norm.weeklyPoints,
+                monthlyPoints: norm.monthlyPoints
               };
             }
           }
@@ -1035,7 +1114,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                       ...prev,
                       currentGlobalRank: standing.globalRank,
                       currentDailyPoints: standing.dailyPoints,
-                      currentWeeklyPoints: standing.weeklyPoints
+                      currentWeeklyPoints: standing.weeklyPoints,
+                      currentMonthlyPoints: standing.monthlyPoints
                     }
                   : prev
               );
@@ -1181,9 +1261,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         personalRankEpochRef.current += 1;
         setIsCurrentUserInGlobalTop10(false);
         setPersonalGlobalRankStatus('idle');
-        setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
-        setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
-        setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
+        setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', monthly: 'idle', global: 'idle' });
+        setLeaderboardPeriodError({ daily: null, weekly: null, monthly: null, global: null });
+        setLeaderboardPeriodComplete({ daily: true, weekly: true, monthly: true, global: true });
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -1486,9 +1566,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         personalRankEpochRef.current += 1;
         setIsCurrentUserInGlobalTop10(false);
         setPersonalGlobalRankStatus('idle');
-        setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
-        setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
-        setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
+        setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', monthly: 'idle', global: 'idle' });
+        setLeaderboardPeriodError({ daily: null, weekly: null, monthly: null, global: null });
+        setLeaderboardPeriodComplete({ daily: true, weekly: true, monthly: true, global: true });
         examSessionEpochRef.current += 1;
         startAttemptIdRef.current += 1;
         isStartingExamRef.current = false;
@@ -1696,11 +1776,12 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       invalidatePublicLeaderboardCache();
       setIsCurrentUserInGlobalTop10(false);
       setPersonalGlobalRankStatus('idle');
-      setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', global: 'idle' });
-      setLeaderboardPeriodError({ daily: null, weekly: null, global: null });
-      setLeaderboardPeriodComplete({ daily: true, weekly: true, global: true });
+      setLeaderboardPeriodStatus({ daily: 'idle', weekly: 'idle', monthly: 'idle', global: 'idle' });
+      setLeaderboardPeriodError({ daily: null, weekly: null, monthly: null, global: null });
+      setLeaderboardPeriodComplete({ daily: true, weekly: true, monthly: true, global: true });
       setDailyLeaderboardState([]);
       setWeeklyLeaderboardState([]);
+      setMonthlyLeaderboardState([]);
       setGlobalLeaderboardState([]);
       activeExamTestRef.current = null;
       setActiveExam(createIdleActiveExamState());
@@ -2449,6 +2530,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         lifetimePoints: number;
         currentDailyPoints: number;
         currentWeeklyPoints: number;
+        currentMonthlyPoints?: number;
       };
     }) => {
       const { attemptResult, reviewTest, profileSummary } = params;
@@ -2483,7 +2565,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           leaderboardLoadedKeyRef.current = `${uid}|${reloadCounter}`;
           latestLeaderboardDocsRef.current = res.rawDocs;
           const cutoffs = computeLeaderboardPeriodCutoffs(platformSettingsRef.current);
-          const nextRankMap: Record<string, { globalRank: number; dailyPoints: number; weeklyPoints: number }> = {};
+          const nextRankMap: Record<
+            string,
+            { globalRank: number; dailyPoints: number; weeklyPoints: number; monthlyPoints: number }
+          > = {};
           for (const raw of res.rawDocs) {
             const norm = normalizeLeaderboardDocForPeriod(raw, cutoffs);
             const gRank = res.rankByStudentId[norm.studentId];
@@ -2491,7 +2576,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               nextRankMap[norm.studentId] = {
                 globalRank: gRank,
                 dailyPoints: norm.dailyPoints,
-                weeklyPoints: norm.weeklyPoints
+                weeklyPoints: norm.weeklyPoints,
+                monthlyPoints: norm.monthlyPoints
               };
             }
           }
@@ -2512,7 +2598,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     ...prev,
                     currentGlobalRank: standing.globalRank,
                     currentDailyPoints: standing.dailyPoints,
-                    currentWeeklyPoints: standing.weeklyPoints
+                    currentWeeklyPoints: standing.weeklyPoints,
+                    currentMonthlyPoints: standing.monthlyPoints
                   }
                 : prev
             );
@@ -2537,7 +2624,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           if (!isStillValidCommit()) return;
           setPersonalGlobalRankStatus('error');
         });
-      (['daily', 'weekly'] as const).forEach(period => {
+      (['daily', 'weekly', 'monthly'] as const).forEach(period => {
         if (leaderboardPeriodStatusRef.current[period] === 'ready' || leaderboardPeriodStatusRef.current[period] === 'loading') {
           void ensureLeaderboardPeriodLoaded(period, { forceRefresh: true });
         } else {
@@ -2556,6 +2643,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           profileSummary?.currentDailyPoints ?? prev.currentDailyPoints + pointsEarned;
         const newWeeklyPoints =
           profileSummary?.currentWeeklyPoints ?? prev.currentWeeklyPoints + pointsEarned;
+        const newMonthlyPoints =
+          profileSummary?.currentMonthlyPoints ?? (prev.currentMonthlyPoints ?? 0) + pointsEarned;
         return {
           ...prev,
           totalTestsAttempted: newTotal,
@@ -2564,6 +2653,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           lifetimePoints: newPoints,
           currentDailyPoints: newDailyPoints,
           currentWeeklyPoints: newWeeklyPoints,
+          currentMonthlyPoints: newMonthlyPoints,
           recentTestActivity: [
             {
               testName: reviewTest.title,
@@ -2577,15 +2667,32 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
       });
 
+      const rankNav = resolvePostSubmissionNavigation({
+        isDemo: false,
+        submitted: true,
+        testId: attemptResult.testId,
+        attemptId: attemptResult.id
+      });
       setExamSubmitError(null);
-      activeExamTestRef.current = reviewTest;
-      setActiveExam(prev => ({
-        ...prev,
-        test: reviewTest,
-        status: 'submitted',
-        lastAttemptResult: attemptResult,
-        serverDeadlineMs: 0
-      }));
+      if (rankNav) {
+        examSessionEpochRef.current += 1;
+        activeExamTestRef.current = null;
+        setActiveExam(createIdleActiveExamState());
+        openTestRank(rankNav.target.testId, rankNav.target.attemptId);
+        showActionBanner(
+          'success',
+          'आपकी परीक्षा सफलतापूर्वक सबमिट हो गई है! इस टेस्ट की लाइव रैंक दिखाई जा रही है — नीचे Scorecard बटन भी उपलब्ध है। (Assessment submitted! Showing your live standing for this test; Scorecard remains available below.)'
+        );
+      } else {
+        activeExamTestRef.current = reviewTest;
+        setActiveExam(prev => ({
+          ...prev,
+          test: reviewTest,
+          status: 'submitted',
+          lastAttemptResult: attemptResult,
+          serverDeadlineMs: 0
+        }));
+      }
     };
 
     isSubmittingRef.current = true;
@@ -2654,10 +2761,10 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             activeExamTestRef.current = null;
             setExamSubmitError(null);
             setActiveExam(createIdleActiveExamState());
-            setActiveSection('student-performance');
+            openTestRank(recordedAttempt.testId, recordedAttempt.id);
             showActionBanner(
               'info',
-              'आपकी परीक्षा पहले ही सर्वर पर सबमिट हो चुकी है। आप अपना स्कोरकार्ड प्रदर्शन अनुभाग में देख सकते हैं। (Your attempt was already submitted; view your scorecard in Performance.)'
+              'आपकी परीक्षा पहले ही सर्वर पर सबमिट हो चुकी है — आपकी लाइव रैंक और स्कोरकार्ड यहाँ उपलब्ध हैं। (Your attempt was already submitted; showing your live standing and scorecard.)'
             );
             return true;
           }
@@ -3921,7 +4028,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setAuthMetadataMap(staged.authMetadata);
       }
     });
-    (['daily', 'weekly', 'global'] as const).forEach(period => {
+    (['daily', 'weekly', 'monthly', 'global'] as const).forEach(period => {
       if (leaderboardPeriodStatusRef.current[period] === 'ready') {
         void ensureLeaderboardPeriodLoaded(period, { forceRefresh: true });
       }
@@ -4412,6 +4519,9 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setCurrentRole,
         activeSection,
         setActiveSection,
+        selectedRankTarget,
+        openTestRank,
+        clearSelectedRankTarget,
         searchQuery,
         setSearchQuery,
         isSearchOpen,
@@ -4431,6 +4541,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         bookmarks,
         dailyLeaderboard: dailyLeaderboardState,
         weeklyLeaderboard: weeklyLeaderboardState,
+        monthlyLeaderboard: monthlyLeaderboardState,
         globalLeaderboard: globalLeaderboardState,
         leaderboardPeriodStatus,
         leaderboardPeriodError,

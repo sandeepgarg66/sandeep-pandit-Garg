@@ -16,14 +16,63 @@ export const SECTION_TO_PATH: Record<string, string> = {
   'admin-dashboard': '/admin'
 };
 
+const SAFE_RANK_TARGET_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export interface StudentRankTarget {
+  testId: string;
+  attemptId?: string;
+}
+
+export function sanitizeRankTargetId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SAFE_RANK_TARGET_ID_REGEX.test(trimmed) ? trimmed : null;
+}
+
+export function buildStudentRankPath(target?: StudentRankTarget | null): string {
+  const base = SECTION_TO_PATH['student-previous-rank'] || '/student/rank';
+  const testId = sanitizeRankTargetId(target?.testId);
+  if (!testId) return base;
+  const params = new URLSearchParams({ testId });
+  const attemptId = sanitizeRankTargetId(target?.attemptId);
+  if (attemptId) {
+    params.set('attemptId', attemptId);
+  }
+  return `${base}?${params.toString()}`;
+}
+
+export function parseStudentRankTarget(search = '', hash = ''): StudentRankTarget | null {
+  let queryString = '';
+  if (typeof search === 'string' && search.trim()) {
+    queryString = search.trim().replace(/^\?/, '');
+  } else if (typeof hash === 'string' && hash.includes('?')) {
+    queryString = hash.slice(hash.indexOf('?') + 1);
+  }
+  if (!queryString) return null;
+
+  try {
+    const params = new URLSearchParams(queryString);
+    const testId = sanitizeRankTargetId(params.get('testId'));
+    if (!testId) return null;
+    const attemptId = sanitizeRankTargetId(params.get('attemptId'));
+    return attemptId ? { testId, attemptId } : { testId };
+  } catch {
+    return null;
+  }
+}
+
 export function resolveSectionFromPath(pathname: string, hash = ''): string {
-  const rawHash = String(hash || '')
+  const rawHashFull = String(hash || '')
     .replace(/^#\/?/, '')
+    .trim();
+  const rawHash = rawHashFull
+    .split('?')[0]
     .replace(/\/+$/, '')
     .trim()
     .toLowerCase();
   const rawPath =
     String(pathname || '/')
+      .split('?')[0]
       .replace(/\/+$/, '')
       .trim()
       .toLowerCase() || '/';
@@ -53,16 +102,16 @@ export function resolveSectionFromPath(pathname: string, hash = ''): string {
   ) {
     return 'student-dashboard';
   }
-  if (candidate === '/student/performance' || candidate === 'student-performance') {
+  if (candidate === '/student/performance' || candidate === 'student/performance' || candidate === 'student-performance') {
     return 'student-performance';
   }
-  if (candidate === '/student/rank' || candidate === 'student-previous-rank') {
+  if (candidate === '/student/rank' || candidate === 'student/rank' || candidate === 'student-previous-rank') {
     return 'student-previous-rank';
   }
-  if (candidate === '/student/bookmarks' || candidate === 'student-bookmarks') {
+  if (candidate === '/student/bookmarks' || candidate === 'student/bookmarks' || candidate === 'student-bookmarks') {
     return 'student-bookmarks';
   }
-  if (candidate === '/student/profile' || candidate === 'student-profile') {
+  if (candidate === '/student/profile' || candidate === 'student/profile' || candidate === 'student-profile') {
     return 'student-profile';
   }
   if (

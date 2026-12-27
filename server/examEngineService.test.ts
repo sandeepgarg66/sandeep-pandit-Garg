@@ -1732,5 +1732,72 @@ test('Start and submit share same paper admission gate across separate store ins
   assert.equal(state.profiles[studentToken.uid].lifetimePoints, 70);
 });
 
+test('Phase 49: official submit rolls monthlyPoints at Asia/Kolkata month start while preserving lifetimePoints', async () => {
+  const fullTest = makeFullTest();
+  const { sanitizedTest, answerKeyDoc } = splitTestForPrivateAnswerKeys(fullTest);
+  // Previous submission: 2026-11-30T18:29:00.000Z === 2026-11-30 23:59:00 IST (November!)
+  const prevMonthIso = '2026-11-30T18:29:00.000Z';
+  // New submission: 2026-11-30T18:30:00.000Z === 2026-12-01 00:00:00 IST (December! Same IST week, new day & month!)
+  const decStartMs = Date.parse('2026-11-30T18:30:00.000Z');
+
+  const { adapter, state } = makeInMemoryExamStore({
+    tests: { [fullTest.id]: sanitizedTest },
+    answerKeys: { [fullTest.id]: answerKeyDoc },
+    profiles: {
+      [studentToken.uid]: {
+        uid: studentToken.uid,
+        totalTestsAttempted: 2,
+        totalQuestionsSolved: 4,
+        lifetimePoints: 300,
+        currentDailyPoints: 80,
+        currentWeeklyPoints: 120,
+        currentMonthlyPoints: 250
+      }
+    },
+    leaderboard: {
+      [studentToken.uid]: {
+        id: studentToken.uid,
+        studentId: studentToken.uid,
+        name: 'Aarav Sharma',
+        avatar: '',
+        lifetimePoints: 300,
+        dailyPoints: 80,
+        weeklyPoints: 120,
+        monthlyPoints: 250,
+        lastDailyUpdatedAt: prevMonthIso,
+        lastWeeklyUpdatedAt: prevMonthIso,
+        lastMonthlyUpdatedAt: prevMonthIso,
+        testsAttempted: 2,
+        totalCorrect: 3,
+        totalAttemptedQuestions: 4,
+        updatedAt: prevMonthIso
+      }
+    }
+  });
+
+  await executeStartOfficialExam({
+    callerToken: studentToken,
+    examStore: adapter,
+    testId: fullTest.id,
+    nowMs: decStartMs
+  });
+  const res = await executeSubmitOfficialExam({
+    callerToken: studentToken,
+    examStore: adapter,
+    testId: fullTest.id,
+    nowMs: decStartMs + 20_000,
+    body: { answers: { q1: 'B' } } // +2 marks => +20 points
+  });
+
+  // Daily & Monthly rolled over to fresh period (+20 only); Weekly stayed same IST Mon week (120 + 20 = 140); Lifetime preserved (300 + 20 = 320)!
+  assert.equal(state.leaderboard[studentToken.uid].dailyPoints, 20);
+  assert.equal(state.leaderboard[studentToken.uid].monthlyPoints, 20);
+  assert.equal(state.leaderboard[studentToken.uid].weeklyPoints, 140);
+  assert.equal(state.leaderboard[studentToken.uid].lifetimePoints, 320);
+  assert.equal(state.leaderboard[studentToken.uid].lastMonthlyUpdatedAt, new Date(decStartMs + 20_000).toISOString());
+  assert.equal(res.profileSummary.currentMonthlyPoints, 20);
+  assert.equal(res.profileSummary.lifetimePoints, 320);
+});
+
 
 

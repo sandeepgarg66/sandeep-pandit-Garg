@@ -21,6 +21,7 @@ import {
 } from '../src/lib/testAnswerKeys.ts';
 import { evaluateCandidateTestEligibility } from '../src/lib/testEligibility.ts';
 import { buildImmutableAttemptScorecard } from '../src/lib/privatePracticeState.ts';
+import { computeLeaderboardPeriodCutoffs } from '../src/lib/leaderboardFetch.ts';
 import type { VerifiedCallerToken } from './firebaseAdmin.ts';
 import { RoleServiceHttpError } from './roleService.ts';
 
@@ -615,6 +616,7 @@ export interface ExamProfileSummary {
   lifetimePoints: number;
   currentDailyPoints: number;
   currentWeeklyPoints: number;
+  currentMonthlyPoints?: number;
 }
 
 export async function executeSubmitOfficialExam(params: {
@@ -723,13 +725,10 @@ export async function executeSubmitOfficialExam(params: {
     const pointsEarned = Math.round(attemptResult.obtainedMarks * 10);
     const solvedCount = attemptResult.correctCount + attemptResult.wrongCount;
 
-    const parsedDailyReset = platformSettings?.dailyResetAt ? Date.parse(platformSettings.dailyResetAt) : 0;
-    const validDailyReset = Number.isFinite(parsedDailyReset) ? parsedDailyReset : 0;
-    const parsedWeeklyReset = platformSettings?.weeklyResetAt ? Date.parse(platformSettings.weeklyResetAt) : 0;
-    const validWeeklyReset = Number.isFinite(parsedWeeklyReset) ? parsedWeeklyReset : 0;
-
-    const dailyAnchorMs = Math.max(nowMs - 24 * 60 * 60 * 1000, validDailyReset);
-    const weeklyAnchorMs = Math.max(nowMs - 7 * 24 * 60 * 60 * 1000, validWeeklyReset);
+    const periodCutoffs = computeLeaderboardPeriodCutoffs(platformSettings ?? undefined, nowMs);
+    const dailyAnchorMs = periodCutoffs.dailyCutoff;
+    const weeklyAnchorMs = periodCutoffs.weeklyCutoff;
+    const monthlyAnchorMs = periodCutoffs.monthlyCutoff;
 
     const baseLifetimePoints = Math.max(Number(existingProfile?.lifetimePoints) || 0, 0);
     const baseTotalTests = Math.max(Number(existingProfile?.totalTestsAttempted) || 0, 0);
@@ -739,8 +738,11 @@ export async function executeSubmitOfficialExam(params: {
       typeof existingLb?.lastDailyUpdatedAt === 'string' ? Date.parse(existingLb.lastDailyUpdatedAt) : NaN;
     const prevWeeklyMs =
       typeof existingLb?.lastWeeklyUpdatedAt === 'string' ? Date.parse(existingLb.lastWeeklyUpdatedAt) : NaN;
+    const prevMonthlyMs =
+      typeof existingLb?.lastMonthlyUpdatedAt === 'string' ? Date.parse(existingLb.lastMonthlyUpdatedAt) : NaN;
     const prevDailyValid = Number.isFinite(prevDailyMs) && prevDailyMs >= dailyAnchorMs;
     const prevWeeklyValid = Number.isFinite(prevWeeklyMs) && prevWeeklyMs >= weeklyAnchorMs;
+    const prevMonthlyValid = Number.isFinite(prevMonthlyMs) && prevMonthlyMs >= monthlyAnchorMs;
 
     const prevLbLifetime = Number(existingLb?.lifetimePoints) || 0;
     const prevLbTests = Number(existingLb?.testsAttempted) || 0;
@@ -753,6 +755,7 @@ export async function executeSubmitOfficialExam(params: {
     const newTotalCorrect = prevLbCorrect + attemptResult.correctCount;
     const updatedDailyPoints = (prevDailyValid ? Number(existingLb?.dailyPoints) || 0 : 0) + pointsEarned;
     const updatedWeeklyPoints = (prevWeeklyValid ? Number(existingLb?.weeklyPoints) || 0 : 0) + pointsEarned;
+    const updatedMonthlyPoints = (prevMonthlyValid ? Number(existingLb?.monthlyPoints) || 0 : 0) + pointsEarned;
     const updatedAverageAccuracy =
       newTotalSolved > 0 ? Math.round((newTotalCorrect / newTotalSolved) * 1000) / 10 : 0;
 
@@ -779,7 +782,8 @@ export async function executeSubmitOfficialExam(params: {
         averageAccuracy: updatedAverageAccuracy,
         lifetimePoints: newLifetimePoints,
         currentDailyPoints: updatedDailyPoints,
-        currentWeeklyPoints: updatedWeeklyPoints
+        currentWeeklyPoints: updatedWeeklyPoints,
+        currentMonthlyPoints: updatedMonthlyPoints
       },
       true
     );
@@ -795,8 +799,10 @@ export async function executeSubmitOfficialExam(params: {
       lifetimePoints: newLifetimePoints,
       dailyPoints: updatedDailyPoints,
       weeklyPoints: updatedWeeklyPoints,
+      monthlyPoints: updatedMonthlyPoints,
       lastDailyUpdatedAt: nowIso,
       lastWeeklyUpdatedAt: nowIso,
+      lastMonthlyUpdatedAt: nowIso,
       testsAttempted: newTotalTests,
       totalCorrect: newTotalCorrect,
       totalAttemptedQuestions: newTotalSolved,
@@ -819,7 +825,8 @@ export async function executeSubmitOfficialExam(params: {
         averageAccuracy: updatedAverageAccuracy,
         lifetimePoints: newLifetimePoints,
         currentDailyPoints: updatedDailyPoints,
-        currentWeeklyPoints: updatedWeeklyPoints
+        currentWeeklyPoints: updatedWeeklyPoints,
+        currentMonthlyPoints: updatedMonthlyPoints
       }
     };
   }, { safeToRetry: true })

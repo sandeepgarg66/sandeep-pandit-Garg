@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SECTION_TO_PATH, resolveSectionFromPath, resolvePublicPath } from './routing';
+import {
+  SECTION_TO_PATH,
+  buildStudentRankPath,
+  parseStudentRankTarget,
+  resolveSectionFromPath,
+  resolvePublicPath
+} from './routing';
 
 test('resolveSectionFromPath resolves all public and protected app routes directly', () => {
   assert.equal(resolveSectionFromPath('/'), 'home');
@@ -115,4 +121,36 @@ test('resolvePublicPath converts internal tokens and paths to canonical user-fac
   // Empty / undefined
   assert.equal(resolvePublicPath(''), '/');
   assert.equal(resolvePublicPath(undefined), '/');
+});
+
+test('Phase 49: rank deep-link helpers build, parse, and sanitize stable test/attempt targets', () => {
+  assert.equal(buildStudentRankPath(), '/student/rank');
+  assert.equal(buildStudentRankPath({ testId: 'ras-mock-2026' }), '/student/rank?testId=ras-mock-2026');
+  assert.equal(
+    buildStudentRankPath({ testId: 'ras-mock-2026', attemptId: 'att_ras-mock-2026_u1' }),
+    '/student/rank?testId=ras-mock-2026&attemptId=att_ras-mock-2026_u1'
+  );
+  // Unsafe IDs rejected cleanly
+  assert.equal(buildStudentRankPath({ testId: '../bad/path' }), '/student/rank');
+  assert.equal(
+    buildStudentRankPath({ testId: 'ras-mock-2026', attemptId: 'bad attempt!' }),
+    '/student/rank?testId=ras-mock-2026'
+  );
+
+  // Parsing query strings and hash-query URLs
+  assert.deepEqual(
+    parseStudentRankTarget('?testId=ras-mock-2026&attemptId=att_123'),
+    { testId: 'ras-mock-2026', attemptId: 'att_123' }
+  );
+  assert.deepEqual(
+    parseStudentRankTarget('', '#/student/rank?testId=test_abc'),
+    { testId: 'test_abc' }
+  );
+  assert.equal(parseStudentRankTarget('?testId=../../secret'), null);
+  assert.equal(parseStudentRankTarget('?attemptId=only_attempt'), null);
+  assert.equal(parseStudentRankTarget(''), null);
+
+  // resolveSectionFromPath ignores query strings in pathname and hash
+  assert.equal(resolveSectionFromPath('/student/rank', '#/student/rank?testId=test_abc'), 'student-previous-rank');
+  assert.equal(resolveSectionFromPath('/student/rank?testId=test_abc'), 'student-previous-rank');
 });

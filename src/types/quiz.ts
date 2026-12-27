@@ -176,6 +176,7 @@ export interface StudentProfile {
   lifetimePoints: number;
   currentDailyPoints: number;
   currentWeeklyPoints: number;
+  currentMonthlyPoints?: number;
   currentGlobalRank: number;
   streakDays: number;
   recentTestActivity: {
@@ -308,6 +309,7 @@ export interface PlatformSettings {
   isBannerActive: boolean;
   dailyResetAt?: string;
   weeklyResetAt?: string;
+  monthlyResetAt?: string;
 }
 
 export interface SanitizedExamQuestion {
@@ -342,8 +344,10 @@ export interface LeaderboardEntryDoc {
   lifetimePoints: number;
   dailyPoints: number;
   weeklyPoints: number;
+  monthlyPoints?: number;
   lastDailyUpdatedAt?: string;
   lastWeeklyUpdatedAt?: string;
+  lastMonthlyUpdatedAt?: string;
   testsAttempted: number;
   totalCorrect: number;
   totalAttemptedQuestions: number;

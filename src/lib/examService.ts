@@ -590,6 +590,7 @@ export interface OfficialExamProfileSummary {
   lifetimePoints: number;
   currentDailyPoints: number;
   currentWeeklyPoints: number;
+  currentMonthlyPoints?: number;
 }
 
 export async function submitOfficialExamViaApi(

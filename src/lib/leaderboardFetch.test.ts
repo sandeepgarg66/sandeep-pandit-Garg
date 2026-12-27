@@ -8,12 +8,15 @@ import {
   buildRankedPeriodLeaderboard,
   clampLeaderboardFetchLimit,
   collectEligiblePeriodEntries,
+  computeLeaderboardPeriodCutoffs,
   createCachedLeaderboardLoader,
   formatGlobalRankStatus,
+  getIstCalendarPeriodStarts,
   getLeaderboardOrderField,
   getLeaderboardPeriodResetKey,
   getLeaderboardTimestampField,
   isLeaderboardEntryGlobalEligible,
+  normalizeLeaderboardDocForPeriod,
   shouldFetchPersonalGlobalRank,
   shouldLoadLeaderboardForSection
 } from './leaderboardFetch.ts';
@@ -63,22 +66,36 @@ test('shouldLoadLeaderboardForSection gates non-leaderboard routes to save Spark
   assert.equal(shouldLoadLeaderboardForSection('teacher-dashboard'), false);
 });
 
-test('order fields and reset keys isolate daily, weekly, and global queries', () => {
+test('order fields and reset keys isolate daily, weekly, monthly, and global IST calendar queries', () => {
   assert.equal(getLeaderboardOrderField('daily'), 'dailyPoints');
   assert.equal(getLeaderboardOrderField('weekly'), 'weeklyPoints');
+  assert.equal(getLeaderboardOrderField('monthly'), 'monthlyPoints');
   assert.equal(getLeaderboardOrderField('global'), 'lifetimePoints');
 
-  assert.equal(getLeaderboardPeriodResetKey('daily', {}), 'rolling-24h');
-  assert.equal(getLeaderboardPeriodResetKey('weekly', {}), 'rolling-7d');
-  assert.equal(getLeaderboardPeriodResetKey('global', {}), 'lifetime');
+  assert.equal(getLeaderboardTimestampField('daily'), 'lastDailyUpdatedAt');
+  assert.equal(getLeaderboardTimestampField('weekly'), 'lastWeeklyUpdatedAt');
+  assert.equal(getLeaderboardTimestampField('monthly'), 'lastMonthlyUpdatedAt');
 
+  // 2026-12-24T07:00:00Z = Thursday 2026-12-24 12:30:00 IST (Monday is 2026-12-21)
+  const sampleNowMs = Date.parse('2026-12-24T07:00:00.000Z');
+  assert.equal(getLeaderboardPeriodResetKey('daily', {}, sampleNowMs), 'ist-day:2026-12-24');
+  assert.equal(getLeaderboardPeriodResetKey('weekly', {}, sampleNowMs), 'ist-week:2026-12-21');
+  assert.equal(getLeaderboardPeriodResetKey('monthly', {}, sampleNowMs), 'ist-month:2026-12');
+  assert.equal(getLeaderboardPeriodResetKey('global', {}, sampleNowMs), 'lifetime');
+
+  // Manual reset AFTER IST calendar start appends reset marker to cache key
   assert.equal(
-    getLeaderboardPeriodResetKey('daily', { dailyResetAt: '2026-12-24T05:00:00.000Z' }),
-    '2026-12-24T05:00:00.000Z'
+    getLeaderboardPeriodResetKey('daily', { dailyResetAt: '2026-12-24T05:00:00.000Z' }, sampleNowMs),
+    'ist-day:2026-12-24|2026-12-24T05:00:00.000Z'
+  );
+  // Manual reset BEFORE IST calendar start does NOT roll back the calendar boundary
+  assert.equal(
+    getLeaderboardPeriodResetKey('weekly', { weeklyResetAt: '2026-12-20T00:00:00.000Z' }, sampleNowMs),
+    'ist-week:2026-12-21'
   );
   assert.equal(
-    getLeaderboardPeriodResetKey('weekly', { weeklyResetAt: '2026-12-20T00:00:00.000Z' }),
-    '2026-12-20T00:00:00.000Z'
+    getLeaderboardPeriodResetKey('monthly', { monthlyResetAt: '2026-12-10T00:00:00.000Z' }, sampleNowMs),
+    'ist-month:2026-12|2026-12-10T00:00:00.000Z'
   );
 });
 
@@ -773,3 +790,175 @@ test('Phase 40d: cold /student/rank deep link resolves personal global rank whil
   assert.match(ctxSrc, /isLeaderboardEntryGlobalEligible\(\{/);
   assert.match(ctxSrc, /if \(personalRankEpochRef\.current === rankEpoch\) \{\s*personalRankEpochRef\.current \+= 1;\s*\}/);
 });
+
+test('Phase 49: Asia/Kolkata calendar boundaries roll daily at 18:30Z, weekly on Monday IST, monthly on 1st IST', () => {
+  // 2026-11-30T18:29:59.999Z === 2026-11-30 23:59:59.999 IST (Monday)
+  const justBeforeIstMidnight = getIstCalendarPeriodStarts(Date.parse('2026-11-30T18:29:59.999Z'));
+  assert.equal(justBeforeIstMidnight.dayKey, '2026-11-30');
+  assert.equal(justBeforeIstMidnight.weekKey, '2026-11-30');
+  assert.equal(justBeforeIstMidnight.monthKey, '2026-11');
+
+  // 2026-11-30T18:30:00.000Z === 2026-12-01 00:00:00.000 IST (Tuesday, new day + new month, SAME week!)
+  const exactIstMidnight = getIstCalendarPeriodStarts(Date.parse('2026-11-30T18:30:00.000Z'));
+  assert.equal(exactIstMidnight.dayKey, '2026-12-01');
+  assert.equal(exactIstMidnight.weekKey, '2026-11-30');
+  assert.equal(exactIstMidnight.monthKey, '2026-12');
+  assert.equal(new Date(exactIstMidnight.dayStartMs).toISOString(), '2026-11-30T18:30:00.000Z');
+  assert.equal(new Date(exactIstMidnight.monthStartMs).toISOString(), '2026-11-30T18:30:00.000Z');
+
+  // Sunday late night IST (2026-12-06T18:29:59.999Z = Sun 23:59:59.999 IST) belongs to Monday 2026-11-30 week
+  const sundayLateIst = getIstCalendarPeriodStarts(Date.parse('2026-12-06T18:29:59.999Z'));
+  assert.equal(sundayLateIst.weekKey, '2026-11-30');
+  // One millisecond later is Monday 2026-12-07 00:00:00.000 IST -> new week!
+  const mondayStartIst = getIstCalendarPeriodStarts(Date.parse('2026-12-06T18:30:00.000Z'));
+  assert.equal(mondayStartIst.weekKey, '2026-12-07');
+
+  // Year rollover where Jan 1 is Friday (2027-01-01 IST -> week started Monday 2026-12-28)
+  const newYearIst = getIstCalendarPeriodStarts(Date.parse('2026-12-31T18:30:00.000Z'));
+  assert.equal(newYearIst.dayKey, '2027-01-01');
+  assert.equal(newYearIst.monthKey, '2027-01');
+  assert.equal(newYearIst.weekKey, '2026-12-28');
+
+  // Leap year Feb 29 boundary (2024-02-29T18:29:59Z is Feb 29 IST; 18:30:00Z is Mar 1 IST)
+  assert.equal(getIstCalendarPeriodStarts(Date.parse('2024-02-29T18:29:59.000Z')).monthKey, '2024-02');
+  assert.equal(getIstCalendarPeriodStarts(Date.parse('2024-02-29T18:30:00.000Z')).monthKey, '2024-03');
+});
+
+test('Phase 49: monthly reset starts at zero without deleting historical scores, preserves lifetime totals, and ranks ties (1, 1, 3)', () => {
+  // Now: 2026-12-02 10:00 IST (month start = 2026-11-30T18:30:00.000Z)
+  const nowMs = Date.parse('2026-12-02T04:30:00.000Z');
+  const prevMonthIso = '2026-11-30T18:29:59.000Z';
+  const curMonthIso = '2026-11-30T18:30:00.000Z';
+
+  const docs: LeaderboardEntryDoc[] = [
+    // Legacy doc with NO monthlyPoints / lastMonthlyUpdatedAt (no backfill!)
+    makeDoc({
+      id: 'legacy-veteran',
+      lifetimePoints: 5000,
+      dailyPoints: 0,
+      weeklyPoints: 0,
+      monthlyPoints: undefined,
+      lastMonthlyUpdatedAt: undefined,
+      testsAttempted: 10
+    }),
+    // High November score (must be excluded from December monthly board, kept in lifetime!)
+    makeDoc({
+      id: 'nov-champ',
+      lifetimePoints: 2500,
+      monthlyPoints: 1200,
+      lastMonthlyUpdatedAt: prevMonthIso,
+      testsAttempted: 5
+    }),
+    // December tied winners + third place
+    makeDoc({
+      id: 'dec-tie-a',
+      lifetimePoints: 300,
+      monthlyPoints: 150,
+      lastMonthlyUpdatedAt: curMonthIso,
+      totalCorrect: 10,
+      totalAttemptedQuestions: 10
+    }),
+    makeDoc({
+      id: 'dec-tie-b',
+      lifetimePoints: 200,
+      monthlyPoints: 150,
+      lastMonthlyUpdatedAt: '2026-12-01T12:00:00.000Z',
+      totalCorrect: 8,
+      totalAttemptedQuestions: 10
+    }),
+    makeDoc({
+      id: 'dec-third',
+      lifetimePoints: 100,
+      monthlyPoints: 90,
+      lastMonthlyUpdatedAt: '2026-12-01T15:00:00.000Z'
+    })
+  ];
+
+  const monthlyRanked = buildRankedPeriodLeaderboard({
+    docs,
+    period: 'monthly',
+    nowMs,
+    limitCount: 10
+  });
+  assert.deepEqual(
+    monthlyRanked.entries.map(e => ({ id: e.studentId, rank: e.rank, points: e.points })),
+    [
+      { id: 'dec-tie-a', rank: 1, points: 150 },
+      { id: 'dec-tie-b', rank: 1, points: 150 },
+      { id: 'dec-third', rank: 3, points: 90 }
+    ]
+  );
+  assert.equal(monthlyRanked.rankByStudentId['legacy-veteran'], undefined);
+  assert.equal(monthlyRanked.rankByStudentId['nov-champ'], undefined);
+
+  // Legacy and prior-month docs still keep their true lifetime ranking!
+  const globalRanked = buildRankedPeriodLeaderboard({
+    docs,
+    period: 'global',
+    nowMs,
+    limitCount: 10
+  });
+  assert.deepEqual(
+    globalRanked.entries.map(e => ({ id: e.studentId, rank: e.rank, points: e.points })),
+    [
+      { id: 'legacy-veteran', rank: 1, points: 5000 },
+      { id: 'nov-champ', rank: 2, points: 2500 },
+      { id: 'dec-tie-a', rank: 3, points: 300 },
+      { id: 'dec-tie-b', rank: 4, points: 200 },
+      { id: 'dec-third', rank: 5, points: 100 }
+    ]
+  );
+
+  // Normalization safely yields 0 for stale/missing monthly fields while leaving lifetime intact
+  const cutoffs = computeLeaderboardPeriodCutoffs({}, nowMs);
+  const legacyNorm = normalizeLeaderboardDocForPeriod(docs[0], cutoffs);
+  assert.equal(legacyNorm.monthlyPoints, 0);
+  assert.equal(legacyNorm.monthlyEligible, false);
+  assert.equal(legacyNorm.globalEligible, true);
+  assert.equal(legacyNorm.lifetimePoints, 5000);
+});
+
+test('Phase 49: monthly period uses single-field recent_probe and finds current-month winner despite stale high scores', async () => {
+  const nowMs = Date.parse('2026-12-02T04:30:00.000Z');
+  const staleRows: LeaderboardEntryDoc[] = Array.from({ length: 100 }, (_, idx) =>
+    makeDoc({
+      id: `nov-${idx + 1}`,
+      lifetimePoints: 9000 - idx,
+      monthlyPoints: 4000 - idx,
+      lastMonthlyUpdatedAt: '2026-11-30T18:29:00.000Z'
+    })
+  );
+  const decWinner = makeDoc({
+    id: 'dec-winner',
+    lifetimePoints: 60,
+    monthlyPoints: 60,
+    lastMonthlyUpdatedAt: '2026-12-01T01:00:00.000Z'
+  });
+  const allDocs = [...staleRows, decWinner];
+
+  const result = await collectEligiblePeriodEntries<number, number>({
+    period: 'monthly',
+    targetCount: 10,
+    nowMs,
+    fetchPage: async () => {
+      throw new Error('Monthly recent_probe should finish without scanning stale docs.');
+    },
+    fetchRecentPage: async ({ cutoffIso, pageSize, cursor }) => {
+      const filtered = allDocs
+        .filter(d => (d.lastMonthlyUpdatedAt || '') >= cutoffIso)
+        .sort((a, b) => (b.lastMonthlyUpdatedAt || '').localeCompare(a.lastMonthlyUpdatedAt || ''));
+      const start = cursor ?? 0;
+      const docs = filtered.slice(start, start + pageSize);
+      const next = start + docs.length;
+      return { docs, nextCursor: next < filtered.length ? next : null, hasMore: next < filtered.length };
+    }
+  });
+
+  assert.equal(result.strategy, 'recent_probe');
+  assert.equal(result.complete, true);
+  assert.deepEqual(
+    result.entries.map(e => ({ id: e.studentId, rank: e.rank, points: e.points })),
+    [{ id: 'dec-winner', rank: 1, points: 60 }]
+  );
+});
+

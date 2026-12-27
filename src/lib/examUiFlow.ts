@@ -163,3 +163,40 @@ export function resolveDashboardPrimaryCta(params: {
     disabled: true
   };
 }
+
+export interface PostSubmissionRankNavigation {
+  section: 'student-previous-rank';
+  path: string;
+  target: {
+    testId: string;
+    attemptId?: string;
+  };
+}
+
+/**
+ * Determines whether to auto-navigate to a submitted test's rank view.
+ * - Navigates ONLY after a successful official (non-demo) submission with a valid testId.
+ * - Never navigates on failed submissions or demo tests.
+ */
+export function resolvePostSubmissionNavigation(params: {
+  isDemo: boolean;
+  submitted: boolean;
+  testId?: string | null;
+  attemptId?: string | null;
+}): PostSubmissionRankNavigation | null {
+  if (params.isDemo || !params.submitted) return null;
+  const safeId = /^[a-zA-Z0-9_-]{1,128}$/;
+  const testId = typeof params.testId === 'string' ? params.testId.trim() : '';
+  if (!safeId.test(testId)) return null;
+  const rawAttemptId = typeof params.attemptId === 'string' ? params.attemptId.trim() : '';
+  const attemptId = safeId.test(rawAttemptId) ? rawAttemptId : undefined;
+  const query = new URLSearchParams({ testId });
+  if (attemptId) {
+    query.set('attemptId', attemptId);
+  }
+  return {
+    section: 'student-previous-rank',
+    path: `/student/rank?${query.toString()}`,
+    target: attemptId ? { testId, attemptId } : { testId }
+  };
+}

@@ -10,6 +10,7 @@ import {
   resolveBriefingQuestionCount,
   resolveDashboardPrimaryCta,
   resolveLastQuestionPrimaryAction,
+  resolvePostSubmissionNavigation,
   shouldCallStartApiOnBeginExam,
   shouldCreateServerSessionInInstructions,
   type StoredSessionLike
@@ -268,4 +269,64 @@ test('UI wiring preserves Phase 37 invariants with no misleading labels or auto-
   assert.ok(instructionsSrc.includes('Starting Examination…'));
   assert.ok(instructionsSrc.includes('role="alert"'));
   assert.ok(instructionsSrc.includes('disabled={isStartingExam}'));
+});
+
+test('Phase 49: post-submission navigation targets test rank only on successful official submission', () => {
+  assert.deepEqual(
+    resolvePostSubmissionNavigation({
+      isDemo: false,
+      submitted: true,
+      testId: 'official-test-1',
+      attemptId: 'att-1'
+    }),
+    {
+      section: 'student-previous-rank',
+      path: '/student/rank?testId=official-test-1&attemptId=att-1',
+      target: { testId: 'official-test-1', attemptId: 'att-1' }
+    }
+  );
+  // Failed submission never navigates away
+  assert.equal(
+    resolvePostSubmissionNavigation({
+      isDemo: false,
+      submitted: false,
+      testId: 'official-test-1',
+      attemptId: 'att-1'
+    }),
+    null
+  );
+  // Demo test never navigates to official standing
+  assert.equal(
+    resolvePostSubmissionNavigation({
+      isDemo: true,
+      submitted: true,
+      testId: 'demo-test-1',
+      attemptId: 'att-demo'
+    }),
+    null
+  );
+  // Invalid testId refuses navigation
+  assert.equal(
+    resolvePostSubmissionNavigation({
+      isDemo: false,
+      submitted: true,
+      testId: 'bad/id?x=1'
+    }),
+    null
+  );
+
+  // Wiring checks for View my test rank button & scorecard reachability
+  const root = path.resolve(import.meta.dirname, '..', '..');
+  const newTestsSrc = fs.readFileSync(path.join(root, 'src/components/NewTestsSection.tsx'), 'utf8');
+  const rankSrc = fs.readFileSync(
+    path.join(root, 'src/components/StudentPanel/StudentPreviousRank.tsx'),
+    'utf8'
+  );
+  assert.ok(newTestsSrc.includes('View my test rank'));
+  assert.ok(newTestsSrc.includes('attempted && !isDemo'));
+  assert.ok(newTestsSrc.includes('openTestRank(test.id, pastAttempt?.id)'));
+  assert.ok(rankSrc.includes('fetchOfficialTestStandingViaApi'));
+  assert.ok(rankSrc.includes('Open Scorecard'));
+  assert.ok(rankSrc.includes('tabIndex={-1}'));
+  assert.ok(rankSrc.includes('node.focus({ preventScroll: true })'));
 });

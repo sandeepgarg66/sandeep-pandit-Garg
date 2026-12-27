@@ -1,7 +1,11 @@
 import type { LeaderboardEntry, LeaderboardEntryDoc, PlatformSettings } from '../types/quiz';
 
-export type LeaderboardPeriod = 'daily' | 'weekly' | 'global';
+export type LeaderboardPeriod = 'daily' | 'weekly' | 'monthly' | 'global';
 export type PersonalGlobalRankStatus = 'idle' | 'loading' | 'ready' | 'error';
+export type LeaderboardPeriodSettings = Pick<
+  PlatformSettings,
+  'dailyResetAt' | 'weeklyResetAt' | 'monthlyResetAt'
+>;
 
 export const LEADERBOARD_PUBLIC_FETCH_LIMIT = 10;
 export const LEADERBOARD_MAX_FETCH_LIMIT = 100;
@@ -13,8 +17,62 @@ export const LEADERBOARD_RECENT_FALLBACK_MAX_PAGES = 50;
 export const LEADERBOARD_CACHE_TTL_MS = 5 * 60_000;
 export const LEADERBOARD_CACHE_MAX_ENTRIES = 24;
 
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-const ONE_WEEK_MS = 7 * ONE_DAY_MS;
+// Asia/Kolkata (IST) has a fixed UTC+05:30 offset with no daylight saving time.
+export const IST_TIMEZONE_LABEL = 'Asia/Kolkata';
+export const IST_UTC_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+
+export interface IstCalendarPeriodStarts {
+  dayKey: string;
+  dayStartMs: number;
+  weekKey: string;
+  weekStartMs: number;
+  monthKey: string;
+  monthStartMs: number;
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function formatIstDateKey(utcMs: number): string {
+  const istDate = new Date(utcMs + IST_UTC_OFFSET_MS);
+  return `${istDate.getUTCFullYear()}-${pad2(istDate.getUTCMonth() + 1)}-${pad2(istDate.getUTCDate())}`;
+}
+
+/**
+ * Computes calendar period boundaries in Asia/Kolkata (IST, UTC+05:30):
+ * - Daily: current IST calendar day at 00:00:00.000+05:30
+ * - Weekly: Monday of the current IST week at 00:00:00.000+05:30
+ * - Monthly: 1st day of the current IST month at 00:00:00.000+05:30
+ */
+export function getIstCalendarPeriodStarts(nowMs: number = Date.now()): IstCalendarPeriodStarts {
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const istNow = new Date(safeNowMs + IST_UTC_OFFSET_MS);
+  const year = istNow.getUTCFullYear();
+  const month = istNow.getUTCMonth();
+  const day = istNow.getUTCDate();
+  const dayOfWeek = istNow.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const daysSinceMonday = (dayOfWeek + 6) % 7;
+
+  const dayStartMs = Date.UTC(year, month, day) - IST_UTC_OFFSET_MS;
+  const weekStartMs = Date.UTC(year, month, day - daysSinceMonday) - IST_UTC_OFFSET_MS;
+  const monthStartMs = Date.UTC(year, month, 1) - IST_UTC_OFFSET_MS;
+
+  return {
+    dayKey: formatIstDateKey(dayStartMs),
+    dayStartMs,
+    weekKey: formatIstDateKey(weekStartMs),
+    weekStartMs,
+    monthKey: `${year}-${pad2(month + 1)}`,
+    monthStartMs
+  };
+}
+
+function parseValidResetTimestamp(value?: string): number {
+  if (typeof value !== 'string' || !value.trim()) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
 
 const LEADERBOARD_SECTIONS = new Set<string>([
   'home',
@@ -64,50 +122,59 @@ export function clampLeaderboardFetchLimit(limitCount?: number): number {
 
 export function getLeaderboardOrderField(
   period: LeaderboardPeriod
-): 'dailyPoints' | 'weeklyPoints' | 'lifetimePoints' {
+): 'dailyPoints' | 'weeklyPoints' | 'monthlyPoints' | 'lifetimePoints' {
   if (period === 'daily') return 'dailyPoints';
   if (period === 'weekly') return 'weeklyPoints';
+  if (period === 'monthly') return 'monthlyPoints';
   return 'lifetimePoints';
 }
 
 export function getLeaderboardTimestampField(
   period: Exclude<LeaderboardPeriod, 'global'>
-): 'lastDailyUpdatedAt' | 'lastWeeklyUpdatedAt' {
-  return period === 'daily' ? 'lastDailyUpdatedAt' : 'lastWeeklyUpdatedAt';
+): 'lastDailyUpdatedAt' | 'lastWeeklyUpdatedAt' | 'lastMonthlyUpdatedAt' {
+  if (period === 'daily') return 'lastDailyUpdatedAt';
+  if (period === 'weekly') return 'lastWeeklyUpdatedAt';
+  return 'lastMonthlyUpdatedAt';
 }
 
 export function getLeaderboardPeriodResetKey(
   period: LeaderboardPeriod,
-  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>
+  settings?: LeaderboardPeriodSettings,
+  nowMs: number = Date.now()
 ): string {
+  if (period === 'global') return 'lifetime';
+
+  const istStarts = getIstCalendarPeriodStarts(nowMs);
   if (period === 'daily') {
-    return typeof settings?.dailyResetAt === 'string' && settings.dailyResetAt.trim()
-      ? settings.dailyResetAt.trim()
-      : 'rolling-24h';
+    const base = `ist-day:${istStarts.dayKey}`;
+    const trimmed = typeof settings?.dailyResetAt === 'string' ? settings.dailyResetAt.trim() : '';
+    const parsed = parseValidResetTimestamp(trimmed);
+    return parsed > istStarts.dayStartMs ? `${base}|${trimmed}` : base;
   }
   if (period === 'weekly') {
-    return typeof settings?.weeklyResetAt === 'string' && settings.weeklyResetAt.trim()
-      ? settings.weeklyResetAt.trim()
-      : 'rolling-7d';
+    const base = `ist-week:${istStarts.weekKey}`;
+    const trimmed = typeof settings?.weeklyResetAt === 'string' ? settings.weeklyResetAt.trim() : '';
+    const parsed = parseValidResetTimestamp(trimmed);
+    return parsed > istStarts.weekStartMs ? `${base}|${trimmed}` : base;
   }
-  return 'lifetime';
+  const base = `ist-month:${istStarts.monthKey}`;
+  const trimmed = typeof settings?.monthlyResetAt === 'string' ? settings.monthlyResetAt.trim() : '';
+  const parsed = parseValidResetTimestamp(trimmed);
+  return parsed > istStarts.monthStartMs ? `${base}|${trimmed}` : base;
 }
 
 export function computeLeaderboardPeriodCutoffs(
-  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>,
+  settings?: LeaderboardPeriodSettings,
   nowMs: number = Date.now()
-): { dailyCutoff: number; weeklyCutoff: number } {
-  const parsedDailyReset = settings?.dailyResetAt ? Date.parse(settings.dailyResetAt) : 0;
-  const parsedWeeklyReset = settings?.weeklyResetAt ? Date.parse(settings.weeklyResetAt) : 0;
+): { dailyCutoff: number; weeklyCutoff: number; monthlyCutoff: number } {
+  const istStarts = getIstCalendarPeriodStarts(nowMs);
+  const parsedDailyReset = parseValidResetTimestamp(settings?.dailyResetAt);
+  const parsedWeeklyReset = parseValidResetTimestamp(settings?.weeklyResetAt);
+  const parsedMonthlyReset = parseValidResetTimestamp(settings?.monthlyResetAt);
   return {
-    dailyCutoff: Math.max(
-      nowMs - ONE_DAY_MS,
-      Number.isFinite(parsedDailyReset) ? parsedDailyReset : 0
-    ),
-    weeklyCutoff: Math.max(
-      nowMs - ONE_WEEK_MS,
-      Number.isFinite(parsedWeeklyReset) ? parsedWeeklyReset : 0
-    )
+    dailyCutoff: Math.max(istStarts.dayStartMs, parsedDailyReset),
+    weeklyCutoff: Math.max(istStarts.weekStartMs, parsedWeeklyReset),
+    monthlyCutoff: Math.max(istStarts.monthStartMs, parsedMonthlyReset)
   };
 }
 
@@ -128,7 +195,7 @@ export function deriveLeaderboardBadge(rank: number): LeaderboardEntry['badge'] 
 
 export function normalizeLeaderboardDocForPeriod(
   doc: LeaderboardEntryDoc,
-  cutoffs: { dailyCutoff: number; weeklyCutoff: number }
+  cutoffs: { dailyCutoff: number; weeklyCutoff: number; monthlyCutoff: number }
 ): {
   studentId: string;
   name: string;
@@ -136,8 +203,10 @@ export function normalizeLeaderboardDocForPeriod(
   lifetimePoints: number;
   dailyPoints: number;
   weeklyPoints: number;
+  monthlyPoints: number;
   dailyEligible: boolean;
   weeklyEligible: boolean;
+  monthlyEligible: boolean;
   globalEligible: boolean;
   accuracy: number;
   testsAttempted: number;
@@ -150,14 +219,19 @@ export function normalizeLeaderboardDocForPeriod(
     typeof doc.lastDailyUpdatedAt === 'string' ? Date.parse(doc.lastDailyUpdatedAt) : NaN;
   const weeklyUpdatedMs =
     typeof doc.lastWeeklyUpdatedAt === 'string' ? Date.parse(doc.lastWeeklyUpdatedAt) : NaN;
+  const monthlyUpdatedMs =
+    typeof doc.lastMonthlyUpdatedAt === 'string' ? Date.parse(doc.lastMonthlyUpdatedAt) : NaN;
   const lifetimePoints = Number(doc.lifetimePoints) || 0;
   const rawDailyPoints = Number(doc.dailyPoints) || 0;
   const rawWeeklyPoints = Number(doc.weeklyPoints) || 0;
+  const rawMonthlyPoints = Number(doc.monthlyPoints) || 0;
   const dailyValid = Number.isFinite(dailyUpdatedMs) && dailyUpdatedMs >= cutoffs.dailyCutoff;
   const weeklyValid = Number.isFinite(weeklyUpdatedMs) && weeklyUpdatedMs >= cutoffs.weeklyCutoff;
+  const monthlyValid = Number.isFinite(monthlyUpdatedMs) && monthlyUpdatedMs >= cutoffs.monthlyCutoff;
   const testsAttempted = Number(doc.testsAttempted) || 0;
   const dailyPoints = dailyValid ? rawDailyPoints : 0;
   const weeklyPoints = weeklyValid ? rawWeeklyPoints : 0;
+  const monthlyPoints = monthlyValid ? rawMonthlyPoints : 0;
 
   return {
     studentId: doc.studentId || doc.id,
@@ -168,8 +242,10 @@ export function normalizeLeaderboardDocForPeriod(
     lifetimePoints,
     dailyPoints,
     weeklyPoints,
+    monthlyPoints,
     dailyEligible: dailyValid && rawDailyPoints > 0,
     weeklyEligible: weeklyValid && rawWeeklyPoints > 0,
+    monthlyEligible: monthlyValid && rawMonthlyPoints > 0,
     globalEligible: isLeaderboardEntryGlobalEligible({ testsAttempted, lifetimePoints }),
     accuracy,
     testsAttempted
@@ -183,7 +259,7 @@ export function normalizeLeaderboardDocForPeriod(
 export function buildRankedPeriodLeaderboard(params: {
   docs: LeaderboardEntryDoc[];
   period: LeaderboardPeriod;
-  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>;
+  settings?: LeaderboardPeriodSettings;
   nowMs?: number;
   limitCount?: number;
 }): {
@@ -204,6 +280,8 @@ export function buildRankedPeriodLeaderboard(params: {
         ? normalized.dailyEligible
         : params.period === 'weekly'
         ? normalized.weeklyEligible
+        : params.period === 'monthly'
+        ? normalized.monthlyEligible
         : normalized.globalEligible;
     if (!isEligible) continue;
     byStudent.set(normalized.studentId, normalized);
@@ -272,7 +350,7 @@ export async function collectEligiblePeriodEntries<TCursor, TRecentCursor = TCur
   maxPointsPages?: number;
   maxStaleRows?: number;
   maxRecentFallbackPages?: number;
-  settings?: Pick<PlatformSettings, 'dailyResetAt' | 'weeklyResetAt'>;
+  settings?: LeaderboardPeriodSettings;
   nowMs?: number;
   fetchPage: (args: {
     pageSize: number;
@@ -340,6 +418,8 @@ export async function collectEligiblePeriodEntries<TCursor, TRecentCursor = TCur
         ? normalized.dailyEligible
         : params.period === 'weekly'
         ? normalized.weeklyEligible
+        : params.period === 'monthly'
+        ? normalized.monthlyEligible
         : normalized.globalEligible;
     return { id, eligible, score: normalized[scoreKey] };
   };
@@ -406,8 +486,13 @@ export async function collectEligiblePeriodEntries<TCursor, TRecentCursor = TCur
     };
   }
 
-  // --- DAILY / WEEKLY Step A: Fast recent-timestamp probe (limit = targetCount + 1) ---
-  const cutoffMs = params.period === 'daily' ? cutoffs.dailyCutoff : cutoffs.weeklyCutoff;
+  // --- DAILY / WEEKLY / MONTHLY Step A: Fast recent-timestamp probe (limit = targetCount + 1) ---
+  const cutoffMs =
+    params.period === 'daily'
+      ? cutoffs.dailyCutoff
+      : params.period === 'weekly'
+      ? cutoffs.weeklyCutoff
+      : cutoffs.monthlyCutoff;
   const cutoffIso = new Date(cutoffMs).toISOString();
   const recentById = new Map<string, LeaderboardEntryDoc>();
   let recentCursor: TRecentCursor | null = null;
