@@ -161,8 +161,8 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
   });
 
   return (
-    <section className="py-10 sm:py-14 bg-[#111827]/40 border-t border-white/5 w-full max-w-full overflow-hidden">
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 space-y-6 sm:space-y-8 w-full">
+    <section className="py-10 sm:py-14 bg-[#111827]/40 border-t border-white/5 w-full max-w-full min-w-0 overflow-x-clip">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 space-y-6 sm:space-y-8 w-full min-w-0">
         {/* Section Heading & Action Header */}
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
@@ -231,19 +231,19 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
           <div
             role="status"
             aria-label="Official Examination Service Status"
-            className="p-4 sm:p-5 rounded-2xl border border-amber-500/35 bg-amber-950/20 text-amber-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5"
+            className="p-4 sm:p-5 rounded-2xl border border-amber-500/35 bg-amber-950/20 text-amber-100 flex flex-col xl:flex-row xl:items-center justify-between gap-3.5 min-w-0"
           >
-            <div className="space-y-1 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                <span className="font-bold text-white">
+            <div className="space-y-1 text-xs min-w-0 flex-1">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span className="font-bold text-white break-words">
                   आधिकारिक परीक्षा सेवा अस्थायी रूप से अनुपलब्ध है / Official Examination Service Unavailable
                 </span>
               </div>
-              <p className="text-[11px] text-amber-100/90 leading-relaxed">
+              <p className="text-[11px] text-amber-100/90 leading-relaxed break-words">
                 आधिकारिक परीक्षा शुरू करना और स्कोरिंग अभी अस्थायी रूप से बंद है। आप तब तक अभ्यास केंद्र (Practice Hub) में प्रश्न हल कर सकते हैं और पुराने स्कोरकार्ड देख सकते हैं।
               </p>
-              <p className="text-[11px] text-amber-200/75">
+              <p className="text-[11px] text-amber-200/75 break-words">
                 Official test start &amp; grading are temporarily offline. Practice Hub drills and past scorecards remain usable.
               </p>
             </div>
@@ -320,10 +320,10 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
 
         {/* Search & Multi-Filter Controls */}
         {showFilters && (
-          <div className="glass-panel p-4 sm:p-5 rounded-2xl border border-white/10 space-y-4 w-full">
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 w-full">
+          <div className="glass-panel p-4 sm:p-5 rounded-2xl border border-white/10 space-y-4 w-full min-w-0">
+            <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-12 gap-3 w-full min-w-0">
               {/* Search Bar */}
-              <div className="md:col-span-5 relative w-full">
+              <div className="lg:col-span-2 xl:col-span-5 relative w-full min-w-0">
                 <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
@@ -333,12 +333,12 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                     setCurrentPage(1);
                   }}
                   placeholder="Search by test name, topic, or subject..."
-                  className="w-full pl-10 pr-4 py-2 bg-slate-900 border border-white/10 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-[#FF8C32] transition"
+                  className="w-full min-w-0 pl-10 pr-4 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-[#FF8C32] transition min-h-[40px]"
                 />
               </div>
 
               {/* Subject Selector */}
-              <div className="md:col-span-4 w-full">
+              <div className="lg:col-span-1 xl:col-span-3 w-full min-w-0">
                 <select
                   aria-label="Filter tests by subject"
                   value={selectedSubject}
@@ -346,7 +346,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                     setSelectedSubject(e.target.value);
                     setCurrentPage(1);
                   }}
-                  className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-[#FF8C32] transition"
+                  className="w-full min-w-0 px-3 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-[#FF8C32] transition min-h-[40px]"
                 >
                   <option value="All">All Subjects ({subjects.length - 1})</option>
                   {subjects
@@ -359,16 +359,22 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                 </select>
               </div>
 
-              {/* Availability Filter */}
-              <div className="md:col-span-3 flex bg-slate-900 p-1 rounded-xl border border-white/10 text-xs w-full">
+              {/* Availability Filter (stacked full-width on mobile/tablet to prevent button overlap) */}
+              <div
+                role="group"
+                aria-label="Filter tests by availability"
+                className="lg:col-span-1 xl:col-span-4 grid grid-cols-3 gap-1 bg-slate-900 p-1 rounded-xl border border-white/10 text-xs w-full min-w-0"
+              >
                 {(['All', 'Available', 'Attempted'] as const).map((mode) => (
                   <button
                     key={mode}
+                    type="button"
+                    aria-pressed={availabilityFilter === mode}
                     onClick={() => {
                       setAvailabilityFilter(mode);
                       setCurrentPage(1);
                     }}
-                    className={`flex-1 py-1 text-center rounded-lg font-medium transition cursor-pointer text-[11px] ${
+                    className={`min-w-0 px-1.5 sm:px-2.5 py-1.5 text-center rounded-lg font-medium transition cursor-pointer text-[11px] sm:text-xs whitespace-nowrap min-h-[34px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                       availabilityFilter === mode
                         ? 'bg-[#FF8C32] text-slate-950 font-bold'
                         : 'text-slate-400 hover:text-white'
@@ -381,7 +387,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
             </div>
 
             {/* Test Category Pills */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-2 scrollbar-none pt-1 border-t border-white/5 w-full max-w-full">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-2 scrollbar-none pt-1 border-t border-white/5 w-full max-w-full min-w-0">
               <span className="text-[11px] text-slate-400 font-semibold uppercase tracking-wider shrink-0 mr-1">
                 Category:
               </span>
@@ -407,7 +413,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
 
         {/* Loading, Error, Empty, or Tests Cards Grid */}
         {catalogState.status === 'loading' ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6 w-full" aria-label="Loading assessments">
+          <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-6 w-full min-w-0" aria-label="Loading assessments">
             {[1, 2, 3].map(idx => (
               <div
                 key={idx}
@@ -525,7 +531,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6 w-full">
+          <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-6 w-full min-w-0">
             {displayTests.map((test) => {
               const isDemo = isDemoTestRecord(test);
               const attempted = !isDemo && hasAttempted(test.id);
@@ -543,7 +549,7 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
               return (
                 <div
                   key={test.id}
-                  className={`glass-card rounded-2xl p-6 flex flex-col justify-between transition group relative overflow-hidden ${
+                  className={`glass-card rounded-2xl p-4 sm:p-6 flex flex-col justify-between transition group relative overflow-hidden min-w-0 ${
                     isDemo
                       ? 'border-amber-400/35 hover:border-amber-400/70'
                       : 'hover:border-[#FF8C32]/40'
@@ -591,8 +597,8 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
                     )}
                   </div>
 
-                  <div>
-                    <h3 className="font-heading text-lg font-bold text-white group-hover:text-[#FF8C32] transition line-clamp-2">
+                  <div className="min-w-0">
+                    <h3 className="font-heading text-base sm:text-lg font-bold text-white group-hover:text-[#FF8C32] transition break-words line-clamp-2">
                       {meta.title}
                     </h3>
                     {isDemo ? (
@@ -670,8 +676,8 @@ export const NewTestsSection: React.FC<NewTestsSectionProps> = ({ limit, showFil
 
                 {/* Footer Action Card Area */}
                 <div className="pt-4 mt-4 border-t border-white/10 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="text-[11px] text-slate-400 min-w-0 truncate max-w-[60%]">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+                    <div className="text-[11px] text-slate-400 min-w-0 flex-1 break-words">
                       Faculty: <span className="text-slate-300 font-semibold">{meta.faculty}</span>
                     </div>
 

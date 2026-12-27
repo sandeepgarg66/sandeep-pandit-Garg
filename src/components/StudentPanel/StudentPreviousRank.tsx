@@ -319,13 +319,13 @@ export const StudentPreviousRank: React.FC = () => {
   return (
     <div className="space-y-6 sm:space-y-8 max-w-6xl w-full min-w-0">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 min-w-0">
-        <div className="min-w-0">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3 min-w-0 w-full">
+        <div className="min-w-0 w-full lg:flex-1">
           <div className="text-[11px] sm:text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
             <History className="w-3.5 h-3.5 shrink-0" />
             <span>Live Provisional Standing Ledger</span>
           </div>
-          <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white break-words leading-tight">
+          <h2 className="font-heading text-xl sm:text-2xl lg:text-3xl font-extrabold text-white break-words leading-tight">
             My Previous Ranks & Percentiles
           </h2>
           <p className="text-xs text-slate-400 mt-1 break-words leading-relaxed">
@@ -338,7 +338,7 @@ export const StudentPreviousRank: React.FC = () => {
             type="button"
             disabled={isRefreshingAll}
             onClick={() => void handleRefreshAll()}
-            className="w-full sm:w-auto px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed border border-white/10 text-slate-200 font-semibold text-xs inline-flex items-center justify-center gap-2 shrink-0 min-h-[40px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition"
+            className="w-full lg:w-auto px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed border border-white/10 text-slate-200 font-semibold text-xs inline-flex items-center justify-center gap-2 shrink-0 min-h-[40px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] transition"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-[#FF8C32] ${isRefreshingAll ? 'animate-spin' : ''}`} />
             <span>{isRefreshingAll ? 'रीफ़्रेश हो रहा है…' : 'Refresh / रीफ़्रेश करें'}</span>
@@ -375,9 +375,10 @@ export const StudentPreviousRank: React.FC = () => {
               key={item.attemptId}
               className="glass-card p-4 sm:p-6 rounded-2xl border border-white/10 hover:border-[#FF8C32]/30 transition space-y-4 min-w-0"
             >
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 min-w-0">
-                <div className="space-y-1 min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-col gap-3.5 min-w-0 w-full">
+                {/* Full-width test title row so long titles never crowd rank or scorecard */}
+                <div className="space-y-1.5 min-w-0 w-full">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="text-[10px] uppercase font-bold text-[#FF8C32] bg-[#FF8C32]/10 px-2 py-0.5 rounded">
                       {item.category}
                     </span>
@@ -388,19 +389,19 @@ export const StudentPreviousRank: React.FC = () => {
                       </span>
                     )}
                   </div>
-                  <h3 className="font-heading font-bold text-sm sm:text-lg text-white break-words whitespace-normal min-w-0 leading-snug">
+                  <h3 className="font-heading font-bold text-base sm:text-lg text-white break-words whitespace-normal min-w-0 w-full leading-snug">
                     {item.testName}
                   </h3>
                 </div>
 
-                {/* Rank Callout + Scorecard Action */}
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 shrink-0 w-full sm:w-auto">
-                  <div className="flex items-center gap-3 bg-slate-900/90 px-3.5 py-2.5 rounded-xl border border-white/10 min-w-0">
+                {/* Rank Callout + Scorecard Action stacked neatly below title */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 sm:gap-3 w-full min-w-0">
+                  <div className="flex items-center gap-3 bg-slate-900/90 px-3.5 py-2.5 rounded-xl border border-white/10 min-w-0 sm:flex-1">
                     <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
                       <Trophy className="w-4 h-4 sm:w-5 sm:h-5" />
                     </div>
-                    <div className="min-w-0">
-                      <span className="text-[10px] text-slate-400 uppercase font-semibold block">
+                    <div className="min-w-0 flex-1">
+                      <span className="text-[10px] text-slate-400 uppercase font-semibold block break-words">
                         Test Standing (Provisional)
                       </span>
                       <div className="font-mono text-sm sm:text-base font-extrabold text-white break-words">
@@ -431,7 +432,7 @@ export const StudentPreviousRank: React.FC = () => {
                       onClick={() =>
                         setActiveScorecard({ card: item.scorecard!, topicHint: item.topicHint })
                       }
-                      className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition min-h-[42px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
+                      className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition shrink-0 min-h-[42px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
                     >
                       <Award className="w-4 h-4 shrink-0" />
                       <span>Scorecard</span>
@@ -468,7 +469,7 @@ export const StudentPreviousRank: React.FC = () => {
               )}
 
               {/* Metrics Breakdown Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 pt-3 border-t border-white/5 text-xs">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 pt-3 border-t border-white/5 text-xs min-w-0">
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
                   <span className="text-[10px] text-slate-400 uppercase block font-semibold">Your Score</span>
                   <span className="font-mono font-bold text-white text-sm break-words">

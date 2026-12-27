@@ -80,13 +80,13 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
       }`}
     >
       <div className={embedded ? 'max-w-6xl w-full min-w-0' : 'max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 w-full min-w-0'}>
-        <div className="flex flex-col sm:flex-row items-start sm:items-end justify-between gap-4 mb-6 sm:mb-8 min-w-0">
-          <div className="min-w-0 w-full sm:w-auto">
+        <div className="flex flex-col xl:flex-row items-start xl:items-end justify-between gap-4 mb-6 sm:mb-8 min-w-0 w-full">
+          <div className="min-w-0 w-full xl:flex-1">
             <div className="text-[11px] sm:text-xs uppercase tracking-wider text-[#FF8C32] font-semibold mb-1 flex items-center gap-1.5">
               <Trophy className="w-3.5 h-3.5 shrink-0" />
               <span>Competitive Rankings</span>
             </div>
-            <h2 className="font-heading text-xl sm:text-3xl font-extrabold text-white break-words leading-tight">
+            <h2 className="font-heading text-xl sm:text-2xl lg:text-3xl font-extrabold text-white break-words leading-tight">
               Shinobi Leaderboard Arena
             </h2>
             <p className="text-xs text-slate-400 mt-1 break-words leading-relaxed">
@@ -94,18 +94,18 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
             </p>
           </div>
 
-          {/* Leaderboard Tabs */}
+          {/* Leaderboard Tabs (stacked below xl so heading keeps full readable width) */}
           <div
             role="tablist"
             aria-label="Leaderboard ranking period"
-            className="grid grid-cols-3 sm:flex bg-slate-900 p-1 rounded-xl border border-white/10 w-full sm:w-auto shrink-0 gap-1"
+            className="grid grid-cols-3 xl:flex bg-slate-900 p-1 rounded-xl border border-white/10 w-full xl:w-auto max-w-full xl:max-w-none shrink-0 gap-1 min-w-0"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'daily'}
               onClick={() => setActiveTab('daily')}
-              className={`px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+              className={`min-w-0 px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'daily'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -119,7 +119,7 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
               role="tab"
               aria-selected={activeTab === 'weekly'}
               onClick={() => setActiveTab('weekly')}
-              className={`px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+              className={`min-w-0 px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'weekly'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -133,7 +133,7 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
               role="tab"
               aria-selected={activeTab === 'global'}
               onClick={() => setActiveTab('global')}
-              className={`px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
+              className={`min-w-0 px-2 sm:px-3.5 py-2 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer text-center min-h-[38px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32] ${
                 activeTab === 'global'
                   ? 'bg-[#FF8C32] text-slate-950 font-bold'
                   : 'text-slate-400 hover:text-white'
@@ -212,20 +212,20 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
               </div>
             )}
             {/* Podium Top 3 Spotlight */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-8 min-w-0">
               {currentList.slice(0, 3).map((student, idx) => {
                 const podiumOrder =
                   idx === 0
-                    ? 'order-1 md:order-2 md:-translate-y-2'
+                    ? 'order-1 lg:order-2 lg:-translate-y-2'
                     : idx === 1
-                    ? 'order-2 md:order-1'
-                    : 'order-3 md:order-3';
+                    ? 'order-2 lg:order-1'
+                    : 'order-3 lg:order-3';
                 const isFirst = student.rank === 1;
 
                 return (
                   <div
                     key={student.studentId}
-                    className={`glass-card p-6 rounded-2xl border flex flex-col items-center text-center relative overflow-hidden ${podiumOrder} ${
+                    className={`glass-card p-5 sm:p-6 rounded-2xl border flex flex-col items-center text-center relative overflow-hidden min-w-0 ${podiumOrder} ${
                       isFirst ? 'border-amber-400/50 shadow-lg shadow-amber-500/10' : 'border-white/10'
                     }`}
                   >
@@ -251,7 +251,7 @@ export const LeaderboardSection: React.FC<LeaderboardSectionProps> = ({ embedded
                       </span>
                     </div>
 
-                    <h3 className="font-heading font-bold text-base text-white mt-1">
+                    <h3 className="font-heading font-bold text-base text-white mt-1 break-words w-full min-w-0">
                       {student.name}
                     </h3>
                     <span
