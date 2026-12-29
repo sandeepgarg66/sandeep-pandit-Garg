@@ -25,7 +25,7 @@ export const SPARK_SUBJECT_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt';
 export const SPARK_FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 export const SPARK_UNIVERSE_DOMAIN = 'googleapis.com';
 
-export const SPARK_READINESS_PROBE_TIMEOUT_MS = 3_500;
+export const SPARK_READINESS_PROBE_TIMEOUT_MS = 6_000;
 export const SPARK_READINESS_SUCCESS_TTL_MS = 60_000;
 export const SPARK_READINESS_FAILURE_TTL_MS = 15_000;
 

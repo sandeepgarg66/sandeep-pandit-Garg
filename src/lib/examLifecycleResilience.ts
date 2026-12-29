@@ -250,6 +250,27 @@ function isLikelyTokenNetworkError(err: unknown): boolean {
   );
 }
 
+export const DEFAULT_START_TIMEOUT_MS = 20_000;
+export const DEFAULT_SUBMIT_TIMEOUT_MS = 20_000;
+export const DEFAULT_EXAM_READ_TIMEOUT_MS = 15_000;
+export const MAX_START_RECOVERY_RETRIES = 1;
+export const DEFAULT_START_RECOVERY_DELAY_MS = 350;
+export const DEFAULT_START_RECOVERY_MAX_TOTAL_MS = 35_000;
+
+export function getDefaultExamRequestTimeoutMs(operation: ExamOperationKind): number {
+  if (operation === 'submit') return DEFAULT_SUBMIT_TIMEOUT_MS;
+  if (operation === 'start') return DEFAULT_START_TIMEOUT_MS;
+  return DEFAULT_EXAM_READ_TIMEOUT_MS;
+}
+
+/**
+ * Only strictly transient statuses where server-side /start is idempotent on deterministic sessionId
+ * are eligible for bounded same-session start recovery. Never retries 401/403/404/409/429/500/502.
+ */
+export function isTransientStartRecoveryStatus(status: number): boolean {
+  return status === 0 || status === 408 || status === 503;
+}
+
 export async function executeAuthenticatedExamRequest<T>(params: {
   url: string;
   method: 'GET' | 'POST';
@@ -258,6 +279,11 @@ export async function executeAuthenticatedExamRequest<T>(params: {
   getCurrentUser: () => ExamCallerUser | null | undefined;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  maxStartRetries?: number;
+  retryDelayMs?: number;
+  maxRecoveryTotalMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
   operation: ExamOperationKind;
   fallbackMessage: string;
   validatePayload: (data: unknown) => T | null;
@@ -269,11 +295,22 @@ export async function executeAuthenticatedExamRequest<T>(params: {
     expectedUid,
     getCurrentUser,
     fetchImpl = fetch,
-    timeoutMs = params.operation === 'submit' ? 20_000 : 15_000,
     operation,
+    timeoutMs = getDefaultExamRequestTimeoutMs(operation),
+    retryDelayMs = DEFAULT_START_RECOVERY_DELAY_MS,
+    maxRecoveryTotalMs = DEFAULT_START_RECOVERY_MAX_TOTAL_MS,
+    sleepFn = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)),
+    nowFn = () => Date.now(),
     fallbackMessage,
     validatePayload
   } = params;
+
+  // Bounded recovery is strictly restricted to idempotent /start; NEVER blindly retry /submit or reads.
+  const allowedStartRetries =
+    operation === 'start'
+      ? Math.max(0, Math.min(MAX_START_RECOVERY_RETRIES, Math.floor(params.maxStartRetries ?? MAX_START_RECOVERY_RETRIES)))
+      : 0;
+  const startedAtMs = nowFn();
 
   const assertActiveExpectedUser = (): ExamCallerUser => {
     const user = getCurrentUser();
@@ -320,7 +357,8 @@ export async function executeAuthenticatedExamRequest<T>(params: {
   };
 
   const sendWithTimeout = async (
-    token: string
+    token: string,
+    attemptTimeoutMs: number
   ): Promise<{ response: Response; data: Record<string, unknown> }> => {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let timedOut = false;
@@ -328,7 +366,7 @@ export async function executeAuthenticatedExamRequest<T>(params: {
       ? setTimeout(() => {
           timedOut = true;
           controller.abort();
-        }, timeoutMs)
+        }, Math.max(1, attemptTimeoutMs))
       : undefined;
 
     try {
@@ -365,30 +403,87 @@ export async function executeAuthenticatedExamRequest<T>(params: {
     }
   };
 
-  const initialUser = assertActiveExpectedUser();
-  const initialToken = await obtainToken(initialUser, false);
-  let { response, data } = await sendWithTimeout(initialToken);
+  let transientRetriesUsed = 0;
+  let authRefreshUsed = false;
+  let response: Response;
+  let data: Record<string, unknown>;
 
-  if (response.status === 401) {
-    const retryUser = assertActiveExpectedUser();
-    const refreshedToken = await obtainToken(retryUser, true);
-    const retried = await sendWithTimeout(refreshedToken);
-    response = retried.response;
-    data = retried.data;
-  }
+  while (true) {
+    const activeUser = assertActiveExpectedUser();
+    const forceRefreshNow = false;
+    const remainingBudgetMs = maxRecoveryTotalMs - (nowFn() - startedAtMs);
+    const attemptTimeoutMs =
+      operation === 'start' && transientRetriesUsed > 0
+        ? Math.min(timeoutMs, Math.max(1, remainingBudgetMs))
+        : timeoutMs;
 
-  // Ensure account did not switch while the HTTP call was in flight
-  if (expectedUid) {
-    const currentAfter = getCurrentUser();
-    if (!currentAfter || currentAfter.uid !== expectedUid) {
-      throw new StructuredExamRequestError({
-        status: 401,
-        code: 'auth_mismatch',
-        message: DEFAULT_AUTH_MISMATCH_MESSAGE,
-        retryable: false,
-        preserveLocalSession: true,
-        reconciledFinality: 'none'
-      });
+    try {
+      const token = await obtainToken(activeUser, forceRefreshNow);
+      let attemptResult = await sendWithTimeout(token, attemptTimeoutMs);
+      response = attemptResult.response;
+      data = attemptResult.data;
+
+      if (response.status === 401 && !authRefreshUsed) {
+        authRefreshUsed = true;
+        const retryUser = assertActiveExpectedUser();
+        const refreshedToken = await obtainToken(retryUser, true);
+        attemptResult = await sendWithTimeout(refreshedToken, attemptTimeoutMs);
+        response = attemptResult.response;
+        data = attemptResult.data;
+      }
+
+      // Ensure account did not switch while the HTTP call was in flight
+      if (expectedUid) {
+        const currentAfter = getCurrentUser();
+        if (!currentAfter || currentAfter.uid !== expectedUid) {
+          throw new StructuredExamRequestError({
+            status: 401,
+            code: 'auth_mismatch',
+            message: DEFAULT_AUTH_MISMATCH_MESSAGE,
+            retryable: false,
+            preserveLocalSession: true,
+            reconciledFinality: 'none'
+          });
+        }
+      }
+
+      if (
+        !response.ok &&
+        operation === 'start' &&
+        transientRetriesUsed < allowedStartRetries &&
+        isTransientStartRecoveryStatus(response.status)
+      ) {
+        const elapsedMs = nowFn() - startedAtMs;
+        if (elapsedMs + retryDelayMs < maxRecoveryTotalMs) {
+          assertActiveExpectedUser();
+          transientRetriesUsed += 1;
+          await sleepFn(Math.max(0, retryDelayMs));
+          assertActiveExpectedUser();
+          if (nowFn() - startedAtMs < maxRecoveryTotalMs) {
+            continue;
+          }
+        }
+      }
+      break;
+    } catch (err) {
+      if (
+        err instanceof StructuredExamRequestError &&
+        operation === 'start' &&
+        transientRetriesUsed < allowedStartRetries &&
+        isTransientStartRecoveryStatus(err.status)
+      ) {
+        const elapsedMs = nowFn() - startedAtMs;
+        if (elapsedMs + retryDelayMs < maxRecoveryTotalMs) {
+          assertActiveExpectedUser();
+          transientRetriesUsed += 1;
+          await sleepFn(Math.max(0, retryDelayMs));
+          assertActiveExpectedUser();
+          if (nowFn() - startedAtMs < maxRecoveryTotalMs) {
+            continue;
+          }
+        }
+      }
+      throw err;
     }
   }
 

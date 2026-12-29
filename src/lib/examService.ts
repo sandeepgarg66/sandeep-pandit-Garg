@@ -521,8 +521,10 @@ export function clearExamSession(
   safeStorageRemove(sessionKey);
 }
 
+export const OFFICIAL_EXAM_READINESS_FRESH_TTL_MS = 30_000;
+
 export async function fetchOfficialExamServerReadiness(
-  timeoutMs: number = 4000
+  timeoutMs: number = 8000
 ): Promise<OfficialExamReadinessResult> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;

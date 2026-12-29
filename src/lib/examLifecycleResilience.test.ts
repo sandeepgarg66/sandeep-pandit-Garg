@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_EXAM_READ_TIMEOUT_MS,
+  DEFAULT_START_TIMEOUT_MS,
+  DEFAULT_SUBMIT_TIMEOUT_MS,
   ExamApiError,
   OFFICIAL_SUBMISSION_GRACE_MS,
   classifyExamHttpError,
   executeAuthenticatedExamRequest,
+  getDefaultExamRequestTimeoutMs,
   isExamMutationStillValid,
+  isTransientStartRecoveryStatus,
   resolveSubmitFailureRecovery,
   shouldAutoRetryOfficialSubmitOnReconnect,
   shouldClearLocalSessionOnExamError,
@@ -621,13 +626,315 @@ test('shouldAutoRetryOfficialSubmitOnReconnect allows exactly one retry inside g
     { code: 'server_unavailable' as const, retryable: true, requiresReAuth: false },
     { code: 'rate_limited' as const, retryable: true, requiresReAuth: false }
   ]) {
-    assert.equal(
-      shouldAutoRetryOfficialSubmitOnReconnect({
-        ...base,
-        examSubmitError: err,
-        nowMs: deadlineMs + 10_000
-      }).shouldRetry,
-      false
-    );
+      assert.equal(
+        shouldAutoRetryOfficialSubmitOnReconnect({
+          ...base,
+          examSubmitError: err,
+          nowMs: deadlineMs + 10_000
+        }).shouldRetry,
+        false
+      );
+    }
+  });
+
+test('Phase 50: default request budgets and strict transient /start recovery allowlist', () => {
+  assert.equal(getDefaultExamRequestTimeoutMs('start'), DEFAULT_START_TIMEOUT_MS);
+  assert.equal(DEFAULT_START_TIMEOUT_MS, 20_000);
+  assert.equal(getDefaultExamRequestTimeoutMs('submit'), DEFAULT_SUBMIT_TIMEOUT_MS);
+  assert.equal(DEFAULT_SUBMIT_TIMEOUT_MS, 20_000);
+  assert.equal(getDefaultExamRequestTimeoutMs('review'), DEFAULT_EXAM_READ_TIMEOUT_MS);
+  assert.equal(getDefaultExamRequestTimeoutMs('scorecard'), DEFAULT_EXAM_READ_TIMEOUT_MS);
+  assert.equal(getDefaultExamRequestTimeoutMs('standing'), DEFAULT_EXAM_READ_TIMEOUT_MS);
+
+  for (const okRetry of [0, 408, 503]) {
+    assert.equal(isTransientStartRecoveryStatus(okRetry), true);
+  }
+  for (const blocked of [400, 401, 403, 404, 409, 413, 422, 429, 500, 502]) {
+    assert.equal(isTransientStartRecoveryStatus(blocked), false);
   }
 });
+
+test('Phase 50: slow first /start timeout recovers exact same session with original deadline without duplicate attempt', async () => {
+  const user: ExamCallerUser = {
+    uid: 'stu-slow-1',
+    getIdToken: async () => 'tok-slow-1'
+  };
+  const committedSession = {
+    sessionId: 'official-1_stu-slow-1',
+    testId: 'official-1',
+    studentId: 'stu-slow-1',
+    startedAt: '2026-12-29T09:00:00.000Z',
+    serverDeadlineMs: 1_800_000_000_000
+  };
+  let calls = 0;
+  let serverCreates = 0;
+  let serverSession: typeof committedSession | null = null;
+  const sleeps: number[] = [];
+
+  const result = await executeAuthenticatedExamRequest({
+    url: '/api/exams/official-1/start',
+    method: 'POST',
+    expectedUid: 'stu-slow-1',
+    getCurrentUser: () => user,
+    timeoutMs: 25,
+    retryDelayMs: 10,
+    maxRecoveryTotalMs: 5_000,
+    sleepFn: async ms => {
+      sleeps.push(ms);
+    },
+    fetchImpl: ((_url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        // Simulate server committing the deterministic session right as client hits timeout abort
+        serverCreates += 1;
+        serverSession = committedSession;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }
+      // Recovery call hits idempotent /start and receives the exact same committed session verbatim
+      return Promise.resolve(
+        new Response(JSON.stringify({ test: { id: 'official-1' }, session: serverSession }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    }) as typeof fetch,
+    operation: 'start',
+    fallbackMessage: 'Start failed',
+    validatePayload: raw => raw as { test: { id: string }; session: typeof committedSession }
+  });
+
+  assert.equal(calls, 2);
+  assert.equal(serverCreates, 1);
+  assert.deepEqual(sleeps, [10]);
+  assert.deepEqual(result.session, committedSession);
+});
+
+test('Phase 50: transient 503 and network error on /start recover once; repeated failure stops after 2 calls', async () => {
+  const user: ExamCallerUser = {
+    uid: 'stu-503',
+    getIdToken: async () => 'tok-503'
+  };
+  const session = {
+    sessionId: 't1_stu-503',
+    testId: 't1',
+    studentId: 'stu-503',
+    startedAt: '2026-12-29T09:00:00.000Z',
+    serverDeadlineMs: 1_800_000_000_000
+  };
+
+  // 503 -> 200 recovers on single retry
+  let calls503 = 0;
+  const okAfter503 = await executeAuthenticatedExamRequest({
+    url: '/api/exams/t1/start',
+    method: 'POST',
+    expectedUid: 'stu-503',
+    getCurrentUser: () => user,
+    retryDelayMs: 0,
+    sleepFn: async () => {},
+    fetchImpl: (async () => {
+      calls503 += 1;
+      if (calls503 === 1) {
+        return new Response(JSON.stringify({ error: 'Temporarily busy' }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ test: { id: 't1' }, session }), { status: 200 });
+    }) as typeof fetch,
+    operation: 'start',
+    fallbackMessage: 'Start failed',
+    validatePayload: raw => raw as { session: typeof session }
+  });
+  assert.equal(calls503, 2);
+  assert.deepEqual(okAfter503.session, session);
+
+  // Network drop -> 200 recovers on single retry
+  let callsNet = 0;
+  const okAfterNet = await executeAuthenticatedExamRequest({
+    url: '/api/exams/t1/start',
+    method: 'POST',
+    expectedUid: 'stu-503',
+    getCurrentUser: () => user,
+    retryDelayMs: 0,
+    sleepFn: async () => {},
+    fetchImpl: (async () => {
+      callsNet += 1;
+      if (callsNet === 1) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(JSON.stringify({ test: { id: 't1' }, session }), { status: 200 });
+    }) as typeof fetch,
+    operation: 'start',
+    fallbackMessage: 'Start failed',
+    validatePayload: raw => raw as { session: typeof session }
+  });
+  assert.equal(callsNet, 2);
+  assert.deepEqual(okAfterNet.session, session);
+
+  // Repeated 503 stops after exactly 2 total calls (even if caller asks for maxStartRetries: 5)
+  let callsRepeated = 0;
+  await assert.rejects(
+    () =>
+      executeAuthenticatedExamRequest({
+        url: '/api/exams/t1/start',
+        method: 'POST',
+        expectedUid: 'stu-503',
+        getCurrentUser: () => user,
+        maxStartRetries: 5,
+        retryDelayMs: 0,
+        sleepFn: async () => {},
+        fetchImpl: (async () => {
+          callsRepeated += 1;
+          return new Response(JSON.stringify({ error: 'Service unavailable' }), { status: 503 });
+        }) as typeof fetch,
+        operation: 'start',
+        fallbackMessage: 'Start failed',
+        validatePayload: raw => raw
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof ExamApiError);
+      assert.equal(err.code, 'server_unavailable');
+      assert.equal(err.retryable, true);
+      assert.equal(err.preserveLocalSession, true);
+      return true;
+    }
+  );
+  assert.equal(callsRepeated, 2);
+});
+
+test('Phase 50: exhausted recovery budget prevents extra /start retry and non-retryable statuses fail immediately', async () => {
+  const user: ExamCallerUser = {
+    uid: 'stu-budget',
+    getIdToken: async () => 'tok-budget'
+  };
+
+  // Wall-clock budget exhausted -> no retry
+  let budgetCalls = 0;
+  let fakeNow = 1_000;
+  await assert.rejects(
+    () =>
+      executeAuthenticatedExamRequest({
+        url: '/api/exams/t1/start',
+        method: 'POST',
+        expectedUid: 'stu-budget',
+        getCurrentUser: () => user,
+        retryDelayMs: 500,
+        maxRecoveryTotalMs: 1_000,
+        nowFn: () => fakeNow,
+        sleepFn: async () => {},
+        fetchImpl: (async () => {
+          budgetCalls += 1;
+          fakeNow += 800; // 800 + 500 >= 1000 budget
+          return new Response(JSON.stringify({ error: 'Busy' }), { status: 503 });
+        }) as typeof fetch,
+        operation: 'start',
+        fallbackMessage: 'Start failed',
+        validatePayload: raw => raw
+      }),
+    (err: unknown) => err instanceof ExamApiError && err.code === 'server_unavailable'
+  );
+  assert.equal(budgetCalls, 1);
+
+  // Non-retryable /start errors NEVER retry
+  for (const status of [400, 403, 404, 409, 429, 500]) {
+    let calls = 0;
+    await assert.rejects(() =>
+      executeAuthenticatedExamRequest({
+        url: '/api/exams/t1/start',
+        method: 'POST',
+        expectedUid: 'stu-budget',
+        getCurrentUser: () => user,
+        retryDelayMs: 0,
+        sleepFn: async () => {},
+        fetchImpl: (async () => {
+          calls += 1;
+          return new Response(JSON.stringify({ error: `HTTP ${status}` }), { status });
+        }) as typeof fetch,
+        operation: 'start',
+        fallbackMessage: 'Start failed',
+        validatePayload: raw => raw
+      })
+    );
+    assert.equal(calls, 1, `Expected zero retry for /start status ${status}`);
+  }
+});
+
+test('Phase 50: /submit NEVER blindly retries on timeout, network error, or 503', async () => {
+  const user: ExamCallerUser = {
+    uid: 'stu-no-blind-submit',
+    getIdToken: async () => 'tok-sub'
+  };
+
+  for (const kind of ['timeout', 'network', '503'] as const) {
+    let calls = 0;
+    await assert.rejects(() =>
+      executeAuthenticatedExamRequest({
+        url: '/api/exams/t1/submit',
+        method: 'POST',
+        body: { answers: { q1: 'A' }, questionStates: { q1: 'answered' } },
+        expectedUid: 'stu-no-blind-submit',
+        getCurrentUser: () => user,
+        maxStartRetries: 1, // ignored for submit
+        timeoutMs: 25,
+        retryDelayMs: 0,
+        sleepFn: async () => {},
+        fetchImpl: ((_url, init) => {
+          calls += 1;
+          if (kind === 'network') {
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          if (kind === '503') {
+            return Promise.resolve(new Response(JSON.stringify({ error: 'Unavailable' }), { status: 503 }));
+          }
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const abortErr = new Error('The operation was aborted.');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            });
+          });
+        }) as typeof fetch,
+        operation: 'submit',
+        fallbackMessage: 'Submit failed',
+        validatePayload: raw => raw
+      })
+    );
+    assert.equal(calls, 1, `Expected zero blind retry for /submit on ${kind}`);
+  }
+});
+
+test('Phase 50: account switch or logout during /start recovery delay aborts before sending second request', async () => {
+  let activeUser: ExamCallerUser | null = {
+    uid: 'stu-a',
+    getIdToken: async () => 'tok-a'
+  };
+  let calls = 0;
+
+  await assert.rejects(
+    () =>
+      executeAuthenticatedExamRequest({
+        url: '/api/exams/t1/start',
+        method: 'POST',
+        expectedUid: 'stu-a',
+        getCurrentUser: () => activeUser,
+        retryDelayMs: 10,
+        sleepFn: async () => {
+          // Account changes while waiting to recover
+          activeUser = { uid: 'stu-b', getIdToken: async () => 'tok-b' };
+        },
+        fetchImpl: (async () => {
+          calls += 1;
+          return new Response(JSON.stringify({ error: 'Busy' }), { status: 503 });
+        }) as typeof fetch,
+        operation: 'start',
+        fallbackMessage: 'Start failed',
+        validatePayload: raw => raw
+      }),
+    (err: unknown) => err instanceof ExamApiError && err.code === 'auth_mismatch'
+  );
+  assert.equal(calls, 1);
+});
+

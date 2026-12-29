@@ -80,6 +80,7 @@ import {
   clearExamSession,
   evaluateTestAttempt,
   fetchCandidateSubmissions,
+  OFFICIAL_EXAM_READINESS_FRESH_TTL_MS,
   fetchOfficialExamReviewViaApi,
   fetchOfficialExamServerReadiness,
   readStoredActiveExamSession,
@@ -227,7 +228,7 @@ interface QuizContextType {
   dataErrorType: CatalogErrorKind;
   isCatalogFromCache: boolean;
   officialExamServerStatus: OfficialExamServerStatus;
-  retryExamServerCheck: () => Promise<'ready' | 'unavailable'>;
+  retryExamServerCheck: (options?: { reuseFreshReady?: boolean }) => Promise<'ready' | 'unavailable'>;
   retryLoadData: () => void;
   actionBanner: ActionBannerState | null;
   showActionBanner: (type: ActionBannerState['type'], message: string) => void;
@@ -607,6 +608,8 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const lastAuthTokenKeyRef = useRef<string | null>(null);
   const adminDirectoryRefreshEpochRef = useRef<number>(0);
   const healthCheckEpochRef = useRef<number>(0);
+  const lastReadyCheckRef = useRef<{ status: 'ready' | 'unavailable'; checkedAtMs: number } | null>(null);
+  const inFlightHealthCheckRef = useRef<Promise<'ready' | 'unavailable'> | null>(null);
   const examSessionEpochRef = useRef<number>(0);
   const submissionAttemptIdRef = useRef<number>(0);
 
@@ -622,16 +625,48 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     useState<OfficialExamServerStatus>('checking');
   const [adminSdkConfigured, setAdminSdkConfigured] = useState<boolean>(false);
 
-  const retryExamServerCheck = useCallback(async (): Promise<'ready' | 'unavailable'> => {
-    const checkEpoch = ++healthCheckEpochRef.current;
-    setOfficialExamServerStatus('checking');
-    const readiness = await fetchOfficialExamServerReadiness();
-    if (healthCheckEpochRef.current === checkEpoch) {
-      setOfficialExamServerStatus(readiness.status);
-      setAdminSdkConfigured(readiness.status === 'ready');
-    }
-    return readiness.status;
-  }, []);
+  const retryExamServerCheck = useCallback(
+    async (options?: { reuseFreshReady?: boolean }): Promise<'ready' | 'unavailable'> => {
+      if (options?.reuseFreshReady) {
+        const cached = lastReadyCheckRef.current;
+        if (
+          cached &&
+          cached.status === 'ready' &&
+          Date.now() - cached.checkedAtMs < OFFICIAL_EXAM_READINESS_FRESH_TTL_MS
+        ) {
+          return 'ready';
+        }
+        if (inFlightHealthCheckRef.current) {
+          return inFlightHealthCheckRef.current;
+        }
+      }
+
+      const checkEpoch = ++healthCheckEpochRef.current;
+      setOfficialExamServerStatus('checking');
+      const checkPromise = (async (): Promise<'ready' | 'unavailable'> => {
+        const readiness = await fetchOfficialExamServerReadiness();
+        if (healthCheckEpochRef.current === checkEpoch) {
+          lastReadyCheckRef.current = {
+            status: readiness.status,
+            checkedAtMs: readiness.checkedAtMs
+          };
+          setOfficialExamServerStatus(readiness.status);
+          setAdminSdkConfigured(readiness.status === 'ready');
+        }
+        return readiness.status;
+      })();
+
+      inFlightHealthCheckRef.current = checkPromise;
+      try {
+        return await checkPromise;
+      } finally {
+        if (inFlightHealthCheckRef.current === checkPromise) {
+          inFlightHealthCheckRef.current = null;
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     void retryExamServerCheck();
@@ -1920,6 +1955,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     if (error instanceof ExamApiError && error.code === 'server_unavailable') {
+      lastReadyCheckRef.current = null;
       setOfficialExamServerStatus('unavailable');
       setAdminSdkConfigured(false);
     }
@@ -1987,7 +2023,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     try {
       if (!isDemo) {
-        const serverReadiness = await retryExamServerCheck();
+        const serverReadiness = await retryExamServerCheck({ reuseFreshReady: true });
         if (authEpochRef.current !== requestAuthEpoch) {
           return;
         }
@@ -2728,6 +2764,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const recovery = resolveSubmitFailureRecovery(error, fallbackMessage);
 
       if (recovery.shouldMarkServerUnavailable) {
+        lastReadyCheckRef.current = null;
         setOfficialExamServerStatus('unavailable');
         setAdminSdkConfigured(false);
       }

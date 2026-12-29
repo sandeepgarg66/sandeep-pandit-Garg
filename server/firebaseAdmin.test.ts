@@ -6,6 +6,7 @@ import {
   _resetAdminSdkStateForTests,
   createAdminExamStore,
   createRoleStoreForCaller,
+  fetchGoogleSecureTokenCerts,
   getAdminCredentialSource,
   getAdminFirestoreDb,
   isAdminSdkConfigured,
@@ -538,5 +539,51 @@ test('managed ADC IAM denial logs once at info level without error keywords and 
     console.warn = origWarn;
   }
 });
+
+test('Phase 50: fetchGoogleSecureTokenCerts coalesces concurrent cold fetches and recovers after timeout', async () => {
+  _resetAdminSdkStateForTests();
+  let fetchCalls = 0;
+
+  const slowFetch = (async () => {
+    fetchCalls += 1;
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return new Response(JSON.stringify({ kid1: 'PEM_CERT_1' }), {
+      status: 200,
+      headers: { 'cache-control': 'public, max-age=3600', 'content-type': 'application/json' }
+    });
+  }) as typeof fetch;
+
+  const [c1, c2, c3] = await Promise.all([
+    fetchGoogleSecureTokenCerts({ fetchImpl: slowFetch, timeoutMs: 500 }),
+    fetchGoogleSecureTokenCerts({ fetchImpl: slowFetch, timeoutMs: 500 }),
+    fetchGoogleSecureTokenCerts({ fetchImpl: slowFetch, timeoutMs: 500 })
+  ]);
+  assert.equal(fetchCalls, 1);
+  assert.deepEqual(c1, { kid1: 'PEM_CERT_1' });
+  assert.deepEqual(c2, { kid1: 'PEM_CERT_1' });
+  assert.deepEqual(c3, { kid1: 'PEM_CERT_1' });
+
+  // Cached hit avoids another network request
+  const c4 = await fetchGoogleSecureTokenCerts({ fetchImpl: slowFetch, timeoutMs: 500 });
+  assert.equal(fetchCalls, 1);
+  assert.deepEqual(c4, { kid1: 'PEM_CERT_1' });
+
+  // Hung fetch aborts cleanly on timeout and clears in-flight state for subsequent recovery
+  _resetAdminSdkStateForTests();
+  const hungFetch = ((_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    })) as typeof fetch;
+
+  await assert.rejects(() => fetchGoogleSecureTokenCerts({ fetchImpl: hungFetch, timeoutMs: 25 }));
+  const recovered = await fetchGoogleSecureTokenCerts({ fetchImpl: slowFetch, timeoutMs: 500 });
+  assert.deepEqual(recovered, { kid1: 'PEM_CERT_1' });
+  assert.equal(fetchCalls, 2);
+});
+
 
 

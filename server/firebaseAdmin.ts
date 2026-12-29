@@ -122,7 +122,7 @@ const MANAGED_ADMIN_APP_NAME = 'sanskar-managed-admin';
 const ADC_VERIFIED_TTL_MS = 60_000;
 const ADC_FAILED_TTL_MS = 15_000;
 const ADC_IAM_UNAVAILABLE_TTL_MS = 300_000;
-const ADC_PROBE_TIMEOUT_MS = 3_500;
+const ADC_PROBE_TIMEOUT_MS = 6_000;
 
 export function isVercelRuntime(env: Record<string, string | undefined> = process.env): boolean {
   return Boolean(env.VERCEL || env.VERCEL_ENV || env.VERCEL_URL);
@@ -197,6 +197,9 @@ export function _resetAdminSdkStateForTests(): void {
   adminAuth = null;
   adminAuthPromise = null;
   adminDb = null;
+  cachedCerts = {};
+  certsExpiresAtMs = 0;
+  certsFetchInFlight = null;
   const appToDelete = adminApp;
   adminApp = null;
   if (appToDelete) {
@@ -565,25 +568,55 @@ export function getAdminFirestoreDb(): Firestore | null {
 // ---------------------------------------------------------------------------
 // Cryptographic Firebase ID Token Verification (Google Public x509 Certs)
 // ---------------------------------------------------------------------------
+const GOOGLE_CERTS_FETCH_TIMEOUT_MS = 6_000;
 let cachedCerts: Record<string, string> = {};
 let certsExpiresAtMs = 0;
+let certsFetchInFlight: Promise<Record<string, string>> | null = null;
 
-async function fetchGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+export async function fetchGoogleSecureTokenCerts(options?: {
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<Record<string, string>> {
   if (Date.now() < certsExpiresAtMs && Object.keys(cachedCerts).length > 0) {
     return cachedCerts;
   }
-  const resp = await fetch(
-    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
-  );
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch Google Firebase public keys (${resp.status})`);
+  if (certsFetchInFlight) {
+    return certsFetchInFlight;
   }
-  const cacheControl = resp.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
-  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
-  cachedCerts = (await resp.json()) as Record<string, string>;
-  certsExpiresAtMs = Date.now() + Math.max(60, maxAgeSec) * 1000;
-  return cachedCerts;
+
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? GOOGLE_CERTS_FETCH_TIMEOUT_MS;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+
+  const fetchPromise = (async () => {
+    try {
+      const resp = await fetchImpl(
+        'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+        { signal: controller?.signal }
+      );
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch Google Firebase public keys (${resp.status})`);
+      }
+      const cacheControl = resp.headers.get('cache-control') || '';
+      const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
+      const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+      cachedCerts = (await resp.json()) as Record<string, string>;
+      certsExpiresAtMs = Date.now() + Math.max(60, maxAgeSec) * 1000;
+      return cachedCerts;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  })();
+
+  certsFetchInFlight = fetchPromise;
+  try {
+    return await fetchPromise;
+  } finally {
+    if (certsFetchInFlight === fetchPromise) {
+      certsFetchInFlight = null;
+    }
+  }
 }
 
 function decodeBase64Url(input: string): Buffer {

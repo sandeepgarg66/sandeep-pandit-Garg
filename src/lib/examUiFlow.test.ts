@@ -330,3 +330,13 @@ test('Phase 49: post-submission navigation targets test rank only on successful 
   assert.ok(rankSrc.includes('tabIndex={-1}'));
   assert.ok(rankSrc.includes('node.focus({ preventScroll: true })'));
 });
+
+test('Phase 50: startTestInstructions reuses fresh readiness check and clears cache on server_unavailable', () => {
+  const root = path.resolve(import.meta.dirname, '..', '..');
+  const ctxSrc = fs.readFileSync(path.join(root, 'src/context/QuizContext.tsx'), 'utf8');
+  assert.ok(ctxSrc.includes('retryExamServerCheck({ reuseFreshReady: true })'));
+  assert.ok(ctxSrc.includes('inFlightHealthCheckRef'));
+  assert.ok(ctxSrc.includes('OFFICIAL_EXAM_READINESS_FRESH_TTL_MS'));
+  assert.ok(ctxSrc.includes('lastReadyCheckRef.current = null'));
+});
+
