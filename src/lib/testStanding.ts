@@ -27,12 +27,57 @@ export interface OfficialTestStanding {
   reason?: StandingUnavailableReason;
 }
 
+export interface OfficialTestStandingsEntry {
+  rank: number;
+  label: string;
+  obtainedMarks: number;
+  maxMarks: number;
+  scorePercentage: number | null;
+  percentile: number;
+  isSelf: boolean;
+}
+
+export interface OfficialTestStandingsPage {
+  testId: string;
+  page: number;
+  pageSize: number;
+  totalParticipants: number;
+  totalPages: number;
+  provisional: true;
+  computedAt: string;
+  displayMode: 'anonymous';
+  entries: OfficialTestStandingsEntry[];
+}
+
+export const STANDINGS_DEFAULT_PAGE_SIZE = 20;
+export const STANDINGS_MAX_PAGE_SIZE = 50;
+
 export function roundStandingMarks(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
 export function roundPercentile(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+/**
+ * Computes score percentage (obtainedMarks / maxMarks * 100) while strictly
+ * preserving legitimate zero scores (0 / 5 => 0) and returning null when maxMarks <= 0
+ * or inputs are missing/non-finite. Distinct from accuracy and percentile.
+ */
+export function computeScorePercentage(
+  obtainedMarks: unknown,
+  maxMarks: unknown
+): number | null {
+  if (typeof obtainedMarks !== 'number' || typeof maxMarks !== 'number') return null;
+  if (!Number.isFinite(obtainedMarks) || !Number.isFinite(maxMarks)) return null;
+  if (obtainedMarks < 0 || maxMarks <= 0) return null;
+  return roundPercentile((obtainedMarks / maxMarks) * 100);
+}
+
+export function formatScorePercentage(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  return `${Math.max(0, roundPercentile(value))}%`;
 }
 
 export function isValidStandingTestId(testId: unknown): testId is string {
@@ -211,6 +256,102 @@ export function formatStandingPercentile(percentile: number | null | undefined):
   }
   const safe = Math.min(100, Math.max(0, roundPercentile(percentile)));
   return `${safe}%`;
+}
+
+/**
+ * Builds a paginated, strictly anonymous same-test standings slice from deduplicated
+ * single-test official scores. Uses competition rank (1, 1, 3) and inclusive percentile.
+ * Never exposes student IDs, emails, document IDs, answers, or private profile fields.
+ */
+export function buildAnonymousTestStandingsPage(params: {
+  testId: string;
+  scoreByStudent: ReadonlyMap<string, number>;
+  callerUid: string;
+  callerObtainedMarks: number;
+  maxMarks: number;
+  page?: number;
+  pageSize?: number;
+  computedAtMs: number;
+}): OfficialTestStandingsPage {
+  const safePageSize = Math.min(
+    STANDINGS_MAX_PAGE_SIZE,
+    Math.max(1, Math.floor(Number(params.pageSize) || STANDINGS_DEFAULT_PAGE_SIZE))
+  );
+  const safeMaxMarks =
+    typeof params.maxMarks === 'number' && Number.isFinite(params.maxMarks) && params.maxMarks > 0
+      ? roundStandingMarks(params.maxMarks)
+      : 0;
+  const callerScore = roundStandingMarks(
+    Math.max(0, Number.isFinite(params.callerObtainedMarks) ? params.callerObtainedMarks : 0)
+  );
+
+  const merged = new Map<string, number>(params.scoreByStudent);
+  if (params.callerUid) {
+    merged.set(params.callerUid, callerScore);
+  }
+
+  const totalParticipants = merged.size;
+  const totalPages = Math.max(1, Math.ceil(totalParticipants / safePageSize));
+  const safePage = Math.min(
+    totalPages,
+    Math.max(1, Math.floor(Number(params.page) || 1))
+  );
+
+  // Sort strictly by score DESC; on exact ties place the caller's own row first
+  // so pagination order never depends on or reveals underlying UIDs.
+  const sortedRows = Array.from(merged.entries())
+    .map(([uid, score]) => ({
+      isSelf: Boolean(params.callerUid) && uid === params.callerUid,
+      obtainedMarks: roundStandingMarks(Math.max(0, score))
+    }))
+    .sort((a, b) => {
+      if (b.obtainedMarks !== a.obtainedMarks) {
+        return b.obtainedMarks - a.obtainedMarks;
+      }
+      if (a.isSelf !== b.isSelf) {
+        return a.isSelf ? -1 : 1;
+      }
+      return 0;
+    });
+
+  const allEntries: OfficialTestStandingsEntry[] = [];
+  let strictlyHigherCount = 0;
+
+  for (let i = 0; i < sortedRows.length; i++) {
+    const row = sortedRows[i];
+    if (i > 0 && row.obtainedMarks < sortedRows[i - 1].obtainedMarks) {
+      strictlyHigherCount = i;
+    }
+    const rank = 1 + strictlyHigherCount;
+    const atOrBelow = Math.max(0, totalParticipants - strictlyHigherCount);
+    const percentile =
+      totalParticipants > 0 ? roundPercentile((100 * atOrBelow) / totalParticipants) : 0;
+
+    allEntries.push({
+      rank,
+      label: row.isSelf ? 'You' : `Candidate #${i + 1}`,
+      obtainedMarks: row.obtainedMarks,
+      maxMarks: safeMaxMarks,
+      scorePercentage: computeScorePercentage(row.obtainedMarks, safeMaxMarks),
+      percentile,
+      isSelf: row.isSelf
+    });
+  }
+
+  const start = (safePage - 1) * safePageSize;
+  const entries = allEntries.slice(start, start + safePageSize);
+
+  return {
+    testId: params.testId,
+    page: safePage,
+    pageSize: safePageSize,
+    totalParticipants,
+    totalPages,
+    provisional: true,
+    computedAt: new Date(params.computedAtMs).toISOString(),
+    displayMode: 'anonymous',
+    entries
+  };
 }
 
 export interface OwnerScopedStandingCacheEntry {

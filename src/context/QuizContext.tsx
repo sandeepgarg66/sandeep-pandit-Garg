@@ -173,6 +173,7 @@ import {
   summarizeTestMarkingScheme,
   validatePositiveMarks
 } from '../lib/questionMarks';
+import { examFullscreenController } from '../lib/examFullscreen';
 import {
   ALL_CANDIDATE_CHUNK_IDS,
   MAX_INLINE_PUBLIC_QUESTIONS,
@@ -2709,6 +2710,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         testId: attemptResult.testId,
         attemptId: attemptResult.id
       });
+      examFullscreenController.exitIfEntered();
       setExamSubmitError(null);
       if (rankNav) {
         examSessionEpochRef.current += 1;
@@ -2796,6 +2798,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             ]);
             examSessionEpochRef.current += 1;
             activeExamTestRef.current = null;
+            examFullscreenController.exitIfEntered();
             setExamSubmitError(null);
             setActiveExam(createIdleActiveExamState());
             openTestRank(recordedAttempt.testId, recordedAttempt.id);
@@ -2851,9 +2854,26 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setIsSubmittingExam(false);
     setExamSubmitError(null);
     activeExamTestRef.current = null;
+    examFullscreenController.exitIfEntered();
     setActiveExam(createIdleActiveExamState());
     setActiveSection('home');
   };
+
+  // Track Esc/browser fullscreen exits and automatically exit exam-owned fullscreen
+  // whenever the candidate leaves the active exam screen (route exit, submit, demo finish, logout, suspension).
+  useEffect(() => {
+    return examFullscreenController.attachListener();
+  }, []);
+
+  useEffect(() => {
+    const keepFullscreen =
+      activeSection === 'exam' &&
+      (activeExam.status === 'in_progress' ||
+        (activeExam.status === 'instructions' && isStartingExam));
+    if (!keepFullscreen) {
+      examFullscreenController.exitIfEntered();
+    }
+  }, [activeSection, activeExam.status, isStartingExam]);
 
   const startReview = () => {
     setActiveExam(prev => ({ ...prev, status: 'review' }));

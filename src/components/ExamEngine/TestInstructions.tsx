@@ -2,9 +2,8 @@ import React, { useState } from 'react';
 import { ShieldAlert, Clock, CheckCircle2, AlertTriangle, ArrowLeft, Play, Flame, RefreshCw, BookOpen } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
 import {
-  calculateTestTotalMarks,
-  DEFAULT_QUESTION_MARKS,
-  summarizeTestMarkingScheme
+  buildDetailedMarkingScheme,
+  DEFAULT_QUESTION_MARKS
 } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
@@ -13,6 +12,7 @@ import {
   hasAcknowledgedServerSession,
   resolveBriefingQuestionCount
 } from '../../lib/examUiFlow';
+import { examFullscreenController } from '../../lib/examFullscreen';
 
 export const TestInstructions: React.FC = () => {
   const {
@@ -39,14 +39,13 @@ export const TestInstructions: React.FC = () => {
       serverDeadlineMs: activeExam.serverDeadlineMs
     });
   const totalQuestionCount = resolveBriefingQuestionCount(test);
-  const totalMaxMarks = calculateTestTotalMarks(test.questions, test.maxMarks);
-  const markingScheme = summarizeTestMarkingScheme(
-    test.questions,
-    test.marksPerCorrect || DEFAULT_QUESTION_MARKS
-  );
-  const positiveMarkLabel = markingScheme.isUniform
-    ? `+${markingScheme.minMark}`
-    : `+${markingScheme.minMark} to +${markingScheme.maxMark}`;
+  const markingScheme = buildDetailedMarkingScheme(test.questions, {
+    fallbackPerQuestion: test.marksPerCorrect || DEFAULT_QUESTION_MARKS,
+    fallbackMaxMarks: test.maxMarks,
+    negativeMarkingEnabled: test.negativeMarkingEnabled,
+    negativeMarks: test.negativeMarks
+  });
+  const totalMaxMarks = markingScheme.totalMarks;
   const canStartNow = canBeginExamClick({
     agreed,
     isDemo,
@@ -96,7 +95,7 @@ export const TestInstructions: React.FC = () => {
         </div>
 
         {/* Test Specifications Summary Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
           <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Total Questions</span>
             <span className="font-mono text-base font-extrabold text-white">
@@ -111,19 +110,81 @@ export const TestInstructions: React.FC = () => {
             </span>
           </div>
 
-          <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
+          <div className="col-span-2 sm:col-span-1 p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
             <span className="text-[10px] text-slate-400 uppercase font-semibold block">Maximum Marks</span>
             <span className="font-mono text-base font-extrabold text-emerald-400">
               {totalMaxMarks} Marks
             </span>
           </div>
+        </div>
 
-          <div className="p-4 rounded-xl bg-white/5 border border-white/5 space-y-0.5">
-            <span className="text-[10px] text-slate-400 uppercase font-semibold block">Marking Scheme</span>
-            <span className="font-mono text-xs font-bold text-slate-200 block">
-              {positiveMarkLabel} / {test.negativeMarkingEnabled ? `-${test.negativeMarks}` : '0'}
+        {/* Authoritative Paper Marking Scheme */}
+        <div
+          className="p-4 sm:p-5 rounded-2xl bg-slate-900/95 border border-emerald-500/30 space-y-3"
+          aria-label="Paper marking scheme"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+              Marking Scheme / अंक योजना
+            </span>
+            <span className="text-xs font-mono font-bold text-slate-200">
+              Total Max: <span className="text-emerald-400">{totalMaxMarks} Marks</span>
             </span>
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 space-y-1 min-w-0">
+              <span className="text-[10px] uppercase tracking-wider text-emerald-300 font-semibold block">
+                Correct Answer
+              </span>
+              <span className="font-mono text-sm sm:text-base font-extrabold text-emerald-400 block break-words">
+                {markingScheme.positiveDisplay}
+              </span>
+              <span className="text-[11px] text-slate-300 block">
+                {markingScheme.isUniform
+                  ? `${markingScheme.minMark === 1 ? '1 mark' : `${markingScheme.minMark} marks`} per question`
+                  : 'Mixed marks by question weight'}
+              </span>
+            </div>
+
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 space-y-1 min-w-0">
+              <span className="text-[10px] uppercase tracking-wider text-rose-300 font-semibold block">
+                Wrong Answer
+              </span>
+              <span className="font-mono text-sm sm:text-base font-extrabold text-rose-400 block break-words">
+                {markingScheme.negativeDisplay}
+              </span>
+              <span className="text-[11px] text-slate-300 block">
+                {markingScheme.negativeMarkingEnabled
+                  ? `Deducted per incorrect answer`
+                  : 'No negative marking'}
+              </span>
+            </div>
+
+            <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1 min-w-0">
+              <span className="text-[10px] uppercase tracking-wider text-slate-300 font-semibold block">
+                Option E / Blank
+              </span>
+              <span className="font-mono text-sm sm:text-base font-extrabold text-slate-100 block">
+                0
+              </span>
+              <span className="text-[11px] text-slate-300 block">
+                Zero marks, no penalty
+              </span>
+            </div>
+          </div>
+
+          {!markingScheme.isUniform && markingScheme.tiers.length > 0 && (
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              This paper uses variable question marks:{' '}
+              <strong className="text-white font-mono">
+                {markingScheme.tiers
+                  .map(t => `${t.count} question${t.count === 1 ? '' : 's'} worth +${t.marks}`)
+                  .join(' • ')}
+              </strong>
+              .
+            </p>
+          )}
         </div>
 
         {/* Important Examination Rules */}
@@ -274,7 +335,11 @@ export const TestInstructions: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => void beginExamination()}
+              onClick={() => {
+                // Request fullscreen synchronously inside the user gesture; gracefully ignored if blocked/unsupported.
+                examFullscreenController.enterOnGesture();
+                void beginExamination();
+              }}
               disabled={!canStartNow}
               className="w-full sm:w-auto px-8 py-3 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:from-[#FF8C32] hover:to-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-lg shadow-orange-500/20 transition flex items-center justify-center gap-2 cursor-pointer"
             >

@@ -339,6 +339,11 @@ export function reconcileActivePracticeSelection(params: {
  * Never includes `answers`, `questionStates`, questions, answer keys, or explanations, and never
  * leaks attempts belonging to another student or a suspended account.
  */
+function toFiniteNonNegative(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : 0;
+}
+
 export function buildImmutableAttemptScorecard(
   attempt: TestAttempt | null | undefined,
   viewerUid: string | null | undefined,
@@ -355,13 +360,13 @@ export function buildImmutableAttemptScorecard(
     subject: attempt.subject,
     studentId: attempt.studentId,
     studentName: attempt.studentName,
-    correctCount: Number(attempt.correctCount) || 0,
-    wrongCount: Number(attempt.wrongCount) || 0,
-    unansweredCount: Number(attempt.unansweredCount) || 0,
-    obtainedMarks: Number(attempt.obtainedMarks) || 0,
-    maxMarks: Number(attempt.maxMarks) || 0,
-    accuracy: Number(attempt.accuracy) || 0,
-    timeTakenSeconds: Number(attempt.timeTakenSeconds) || 0,
+    correctCount: toFiniteNonNegative(attempt.correctCount),
+    wrongCount: toFiniteNonNegative(attempt.wrongCount),
+    unansweredCount: toFiniteNonNegative(attempt.unansweredCount),
+    obtainedMarks: toFiniteNonNegative(attempt.obtainedMarks),
+    maxMarks: toFiniteNonNegative(attempt.maxMarks),
+    accuracy: toFiniteNonNegative(attempt.accuracy),
+    timeTakenSeconds: toFiniteNonNegative(attempt.timeTakenSeconds),
     startedAt: attempt.startedAt,
     submittedAt: attempt.submittedAt,
     ...(typeof attempt.rank === 'number' && attempt.rank > 0 ? { rank: attempt.rank } : {}),

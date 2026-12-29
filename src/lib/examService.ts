@@ -36,7 +36,10 @@ import {
   executeAuthenticatedExamRequest,
   type ExamApiErrorCode
 } from './examLifecycleResilience';
-import type { OfficialTestStanding } from './testStanding';
+import type {
+  OfficialTestStanding,
+  OfficialTestStandingsPage
+} from './testStanding';
 
 const ATTEMPTS_COLLECTION = 'testAttempts';
 
@@ -710,6 +713,49 @@ export async function fetchOfficialTestStandingViaApi(
         return null;
       }
       return standing as OfficialTestStanding;
+    }
+  });
+}
+
+/**
+ * Retrieves paginated, strictly anonymous same-test standings for all eligible
+ * submitted candidates on a single official assessment already submitted by the caller.
+ * Exposes only safe score/rank fields — no emails, IDs, answers, or private data.
+ */
+export async function fetchOfficialTestStandingsPageViaApi(
+  testId: string,
+  options?: { page?: number; pageSize?: number; expectedUid?: string }
+): Promise<OfficialTestStandingsPage> {
+  const params = new URLSearchParams();
+  if (typeof options?.page === 'number' && Number.isFinite(options.page) && options.page > 0) {
+    params.set('page', String(Math.floor(options.page)));
+  }
+  if (typeof options?.pageSize === 'number' && Number.isFinite(options.pageSize) && options.pageSize > 0) {
+    params.set('pageSize', String(Math.floor(options.pageSize)));
+  }
+  const query = params.toString();
+  const url = `/api/exams/${encodeURIComponent(testId)}/standings${query ? `?${query}` : ''}`;
+
+  return executeAuthenticatedExamRequest({
+    url,
+    method: 'GET',
+    expectedUid: options?.expectedUid,
+    getCurrentUser: () => auth.currentUser,
+    operation: 'standing',
+    fallbackMessage: 'इस टेस्ट की रैंक सूची अभी लोड नहीं हो सकी। (Unable to load test standings right now.)',
+    validatePayload: raw => {
+      const obj = raw as { standings?: unknown } | null;
+      const page = obj?.standings as Partial<OfficialTestStandingsPage> | undefined;
+      if (
+        !page ||
+        typeof page.testId !== 'string' ||
+        page.provisional !== true ||
+        page.displayMode !== 'anonymous' ||
+        !Array.isArray(page.entries)
+      ) {
+        return null;
+      }
+      return page as OfficialTestStandingsPage;
     }
   });
 }

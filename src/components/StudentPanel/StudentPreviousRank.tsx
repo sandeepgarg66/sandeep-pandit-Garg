@@ -13,7 +13,9 @@ import {
 } from '../../lib/privatePracticeState';
 import { fetchOfficialTestStandingViaApi } from '../../lib/examService';
 import {
+  computeScorePercentage,
   createEmptyStandingCache,
+  formatScorePercentage,
   formatStandingPercentile,
   resolveVisibleStandingsForOwner,
   shouldCommitStandingResponse,
@@ -21,6 +23,7 @@ import {
 } from '../../lib/testStanding';
 import { parseStudentRankTarget } from '../../lib/routing';
 import { ImmutableScorecardModal } from './ImmutableScorecardModal';
+import { SelectedTestStandingsTable } from './SelectedTestStandingsTable';
 
 const STANDING_MAX_CONCURRENCY = 2;
 
@@ -40,7 +43,12 @@ export const StudentPreviousRank: React.FC = () => {
   const [activeScorecard, setActiveScorecard] = useState<{
     card: ImmutableAttemptScorecard;
     topicHint?: string;
+    percentile?: number | null;
   } | null>(null);
+  const [verifiedScorecardsByTest, setVerifiedScorecardsByTest] = useState<
+    Record<string, ImmutableAttemptScorecard>
+  >({});
+  const [expandedStandingsTestId, setExpandedStandingsTestId] = useState<string | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const focusedTargetKeyRef = useRef<string | null>(null);
 
@@ -92,10 +100,12 @@ export const StudentPreviousRank: React.FC = () => {
   activeOwnerRef.current = privateScope.ownerKey;
   allowedTestIdsRef.current = allowedTestIds;
 
-  // Reset standing cache immediately whenever owner changes (zero cross-account leak)
+  // Reset standing & verified scorecard cache immediately whenever owner changes (zero cross-account leak)
   useEffect(() => {
     requestEpochRef.current += 1;
     setStandingCache(createEmptyStandingCache(privateScope.ownerKey));
+    setVerifiedScorecardsByTest({});
+    setExpandedStandingsTestId(null);
     setIsRefreshingAll(false);
   }, [privateScope.ownerKey]);
 
@@ -283,11 +293,17 @@ export const StudentPreviousRank: React.FC = () => {
       standing.totalParticipants > 0;
 
     const matchedTopic = tests.find((t) => t.id === att.testId)?.topic;
-    const baseScorecard = buildImmutableAttemptScorecard(
-      att,
-      privateScope.ownerKey,
-      accountStatus === 'Suspended'
-    );
+    const verifiedServerCard =
+      verifiedScorecardsByTest[att.testId]?.studentId === privateScope.ownerKey
+        ? verifiedScorecardsByTest[att.testId]
+        : null;
+    const baseScorecard =
+      verifiedServerCard ||
+      buildImmutableAttemptScorecard(
+        att,
+        privateScope.ownerKey,
+        accountStatus === 'Suspended'
+      );
     const scorecard =
       baseScorecard && hasStandingRank && hasStandingParticipants
         ? {
@@ -296,6 +312,21 @@ export const StudentPreviousRank: React.FC = () => {
             totalParticipants: standing!.totalParticipants!
           }
         : baseScorecard;
+
+    const obtainedMarks =
+      scorecard && typeof scorecard.obtainedMarks === 'number' && Number.isFinite(scorecard.obtainedMarks)
+        ? scorecard.obtainedMarks
+        : att.obtainedMarks;
+    const maxMarks =
+      scorecard && typeof scorecard.maxMarks === 'number' && Number.isFinite(scorecard.maxMarks)
+        ? scorecard.maxMarks
+        : att.maxMarks;
+    const accuracy =
+      scorecard && typeof scorecard.accuracy === 'number' && Number.isFinite(scorecard.accuracy)
+        ? scorecard.accuracy
+        : att.accuracy;
+    const scorePercentage = computeScorePercentage(obtainedMarks, maxMarks);
+    const rawPercentile = hasStandingRank ? standing!.percentile : null;
 
     return {
       attemptId: att.id,
@@ -309,15 +340,17 @@ export const StudentPreviousRank: React.FC = () => {
       scorecard,
       rank: hasStandingRank ? standing!.rank! : null,
       totalParticipants: hasStandingParticipants ? standing!.totalParticipants! : null,
+      percentile: rawPercentile,
       percentileLabel: hasStandingRank
         ? formatStandingPercentile(standing!.percentile)
         : null,
       isLoadingStanding,
       standingError,
       standingUnavailable,
-      obtainedMarks: att.obtainedMarks,
-      highestMarks: att.maxMarks,
-      accuracy: att.accuracy,
+      obtainedMarks,
+      highestMarks: maxMarks,
+      scorePercentage,
+      accuracy,
       testDate: new Date(att.submittedAt).toLocaleDateString('en-GB', {
         day: '2-digit',
         month: 'short',
@@ -409,7 +442,8 @@ export const StudentPreviousRank: React.FC = () => {
                 onClick={() =>
                   setActiveScorecard({
                     card: matchedTargetItem.scorecard!,
-                    topicHint: matchedTargetItem.topicHint
+                    topicHint: matchedTargetItem.topicHint,
+                    percentile: matchedTargetItem.percentile
                   })
                 }
                 className="px-3.5 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer min-h-[38px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -549,7 +583,11 @@ export const StudentPreviousRank: React.FC = () => {
                     <button
                       type="button"
                       onClick={() =>
-                        setActiveScorecard({ card: item.scorecard!, topicHint: item.topicHint })
+                        setActiveScorecard({
+                          card: item.scorecard!,
+                          topicHint: item.topicHint,
+                          percentile: item.percentile
+                        })
                       }
                       className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition shrink-0 min-h-[42px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF8C32]"
                     >
@@ -587,24 +625,26 @@ export const StudentPreviousRank: React.FC = () => {
                 </div>
               )}
 
-              {/* Metrics Breakdown Grid */}
+              {/* Metrics Breakdown Grid: distinctly separates Score, Score %, Accuracy, and Percentile */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 pt-3 border-t border-white/5 text-xs min-w-0">
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
                   <span className="text-[10px] text-slate-400 uppercase block font-semibold">Your Score</span>
                   <span className="font-mono font-bold text-white text-sm break-words">
-                    {item.obtainedMarks} Marks
+                    {item.obtainedMarks} / {item.highestMarks}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Maximum Marks</span>
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Score %</span>
                   <span className="font-mono font-bold text-emerald-400 text-sm break-words">
-                    {item.highestMarks} Marks
+                    {formatScorePercentage(item.scorePercentage)}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
                   <span className="text-[10px] text-slate-400 uppercase block font-semibold">Accuracy</span>
                   <span className="font-mono font-bold text-sky-400 text-sm break-words">
-                    {item.accuracy}%
+                    {typeof item.accuracy === 'number' && Number.isFinite(item.accuracy)
+                      ? `${item.accuracy}%`
+                      : '—'}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
@@ -620,6 +660,26 @@ export const StudentPreviousRank: React.FC = () => {
                   </span>
                 </div>
               </div>
+
+              {/* Paginated Same-Test Anonymous Standings */}
+              {isTargeted || expandedStandingsTestId === item.testId ? (
+                <SelectedTestStandingsTable
+                  testId={item.testId}
+                  ownerKey={privateScope.ownerKey}
+                  canFetch={privateScope.canAccessPrivateRecords && allowedTestIds.has(item.testId)}
+                  isServerReady={officialExamServerStatus === 'ready'}
+                />
+              ) : (
+                <div className="pt-2 border-t border-white/5">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedStandingsTestId(item.testId)}
+                    className="w-full sm:w-auto px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 font-semibold text-xs cursor-pointer transition min-h-[38px]"
+                  >
+                    View Same-Test Standings
+                  </button>
+                </div>
+              )}
             </div>
           );
           })}
@@ -633,6 +693,14 @@ export const StudentPreviousRank: React.FC = () => {
             : null
         }
         topicHint={activeScorecard?.topicHint}
+        percentile={activeScorecard?.percentile}
+        onServerCardVerified={verified => {
+          if (verified.studentId !== privateScope.ownerKey) return;
+          setVerifiedScorecardsByTest(prev => ({
+            ...prev,
+            [verified.testId]: verified
+          }));
+        }}
         onClose={() => setActiveScorecard(null)}
       />
     </div>

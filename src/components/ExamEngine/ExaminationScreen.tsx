@@ -19,7 +19,6 @@ import {
 import { useQuiz } from '../../context/QuizContext';
 import { QuestionState, StudentResponseKey } from '../../types/quiz';
 import { SubmitConfirmationModal } from './SubmitConfirmationModal';
-import { DEFAULT_QUESTION_MARKS, resolveQuestionMarks } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
 import { resolveLastQuestionPrimaryAction } from '../../lib/examUiFlow';
@@ -98,7 +97,6 @@ export const ExaminationScreen: React.FC = () => {
   const isDemo = isDemoTestRecord(test);
   const currentQ = test.questions[activeExam.currentQuestionIndex];
   if (!currentQ) return null;
-  const currentQMarks = resolveQuestionMarks(currentQ.marks, DEFAULT_QUESTION_MARKS);
   const currentAnswer = activeExam.answers[currentQ.id];
   const isLastQuestion = activeExam.currentQuestionIndex === test.questions.length - 1;
   const isFirstQuestion = activeExam.currentQuestionIndex === 0;
@@ -291,10 +289,7 @@ export const ExaminationScreen: React.FC = () => {
                 </span>
               </div>
 
-              <div className="flex items-center gap-3">
-                <span className="text-[11px] font-mono text-emerald-400 font-semibold">
-                  +{currentQMarks} / {test.negativeMarkingEnabled ? `-${test.negativeMarks}` : '0'} Marks
-                </span>
+              <div className="flex items-center gap-3 shrink-0">
                 {!isDemo && (
                   <button
                     onClick={() => toggleBookmark(currentQ)}

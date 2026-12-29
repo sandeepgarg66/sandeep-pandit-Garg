@@ -1,12 +1,14 @@
 import { buildDeterministicAttemptIdPure } from '../src/lib/testAnswerKeys.ts';
 import {
+  buildAnonymousTestStandingsPage,
   computeStandingFromCounts,
   computeStandingFromDedupedScores,
   deduplicateOfficialAttemptScores,
   marksToStandingCents,
   parseStandingKeyForTest,
   roundStandingMarks,
-  type OfficialTestStanding
+  type OfficialTestStanding,
+  type OfficialTestStandingsPage
 } from '../src/lib/testStanding.ts';
 import type { AttemptStandingQueryRow, ExamStoreAdapter } from './examEngineService.ts';
 import type { VerifiedCallerToken } from './firebaseAdmin.ts';
@@ -76,6 +78,17 @@ export interface TestStandingService {
   }): Promise<{
     success: true;
     standing: OfficialTestStanding;
+  }>;
+  executeGetTestStandingsPage(params: {
+    callerToken: VerifiedCallerToken;
+    examStore: ExamStoreAdapter | null | undefined;
+    testId: string;
+    scopeKey: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{
+    success: true;
+    standings: OfficialTestStandingsPage;
   }>;
   resetForTesting(): void;
 }
@@ -779,6 +792,109 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
     };
   }
 
+  async function loadVerifiedAttemptForStanding(params: {
+    store: ExamStoreAdapter;
+    testId: string;
+    uid: string;
+  }) {
+    const attemptId = buildDeterministicAttemptIdPure(params.testId, params.uid);
+    return params.store.runTransaction(async tx => {
+      const [userDoc, existingAttemptById, existingAttemptQuery] = await Promise.all([
+        tx.getUser(params.uid),
+        tx.getAttemptById(attemptId),
+        tx.findExistingAttemptForStudent(params.testId, params.uid)
+      ]);
+
+      if (userDoc?.accountStatus === 'Suspended') {
+        throw new RoleServiceHttpError(403, 'Account is suspended.');
+      }
+
+      const attempt = existingAttemptById || existingAttemptQuery;
+      if (!attempt || attempt.studentId !== params.uid || attempt.isDemo === true) {
+        throw new RoleServiceHttpError(
+          403,
+          'Per-test standings are available only for your submitted official assessments.'
+        );
+      }
+
+      const obtainedMarks = Number(attempt.obtainedMarks);
+      if (!Number.isFinite(obtainedMarks) || obtainedMarks < 0) {
+        throw new RoleServiceHttpError(422, 'Attempt score record is incomplete or invalid.');
+      }
+
+      const roundedMarks = roundStandingMarks(obtainedMarks);
+      const callerCents = marksToStandingCents(roundedMarks);
+      if (callerCents === null) {
+        throw new RoleServiceHttpError(422, 'Attempt score record is out of supported range.');
+      }
+
+      const keyCents = parseStandingKeyForTest(attempt.standingKey, params.testId);
+      const callerHasStandingKey = keyCents !== null && keyCents === callerCents;
+
+      return {
+        obtainedMarks: roundedMarks,
+        maxMarks: roundStandingMarks(Math.max(0, Number(attempt.maxMarks) || 0)),
+        callerCents,
+        callerHasStandingKey
+      };
+    });
+  }
+
+  async function loadDedupedScoresForTest(params: {
+    store: ExamStoreAdapter;
+    scope: string;
+    testId: string;
+    nowMs: number;
+  }): Promise<CachedFallbackCohort> {
+    const cacheKey = `${params.scope}|${params.testId}`;
+    const existing = fallbackCohortCache.get(cacheKey);
+    if (existing && params.nowMs - existing.computedAtMs < cacheTtlMs) {
+      return existing;
+    }
+
+    const rawRows: AttemptStandingQueryRow[] = [];
+    if (typeof params.store.listAttemptStandingProjectionPage === 'function') {
+      let cursor: unknown = undefined;
+      for (let page = 0; page < MAX_LEGACY_SCAN_PAGES; page++) {
+        const res = await params.store.listAttemptStandingProjectionPage({
+          testId: params.testId,
+          pageSize: legacyPageSize,
+          ...(cursor !== undefined ? { startAfterCursor: cursor } : {})
+        });
+        const pageRows = Array.isArray(res?.rows) ? res.rows : [];
+        rawRows.push(...pageRows);
+        if (!res?.hasMore || !res.nextCursor || pageRows.length === 0) break;
+        cursor = res.nextCursor;
+      }
+    } else if (typeof params.store.listAttemptScoresForTest === 'function') {
+      const rows = await params.store.listAttemptScoresForTest(params.testId);
+      if (Array.isArray(rows)) rawRows.push(...rows);
+    } else {
+      throw new RoleServiceHttpError(
+        503,
+        'Official standing service is temporarily unavailable. Please try again later.'
+      );
+    }
+
+    // Defense-in-depth: exclude demo rows and any row whose standingKey encodes a different testId.
+    const sameTestRows = rawRows.filter(row => {
+      if (!row || row.isDemo === true) return false;
+      if (typeof row.standingKey === 'string' && row.standingKey.trim().length > 0) {
+        return parseStandingKeyForTest(row.standingKey, params.testId) !== null;
+      }
+      return true;
+    });
+
+    const scoreByStudent = deduplicateOfficialAttemptScores(sameTestRows);
+    pruneTtlMap(fallbackCohortCache, params.nowMs, cacheTtlMs, LEGACY_PROJECTION_CACHE_MAX_ENTRIES);
+    const cohort: CachedFallbackCohort = {
+      scoreByStudent,
+      computedAtMs: params.nowMs
+    };
+    fallbackCohortCache.set(cacheKey, cohort);
+    return cohort;
+  }
+
   async function executeGetTestStanding(params: {
     callerToken: VerifiedCallerToken;
     examStore: ExamStoreAdapter | null | undefined;
@@ -798,47 +914,7 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
     const nowMs = nowFn();
     enforceRateLimit(uid, nowMs);
 
-    const attemptId = buildDeterministicAttemptIdPure(testId, uid);
-    const verifiedAttempt = await store.runTransaction(async tx => {
-      const [userDoc, existingAttemptById, existingAttemptQuery] = await Promise.all([
-        tx.getUser(uid),
-        tx.getAttemptById(attemptId),
-        tx.findExistingAttemptForStudent(testId, uid)
-      ]);
-
-      if (userDoc?.accountStatus === 'Suspended') {
-        throw new RoleServiceHttpError(403, 'Account is suspended.');
-      }
-
-      const attempt = existingAttemptById || existingAttemptQuery;
-      if (!attempt || attempt.studentId !== uid || attempt.isDemo === true) {
-        throw new RoleServiceHttpError(
-          403,
-          'Per-test standings are available only for your submitted official assessments.'
-        );
-      }
-
-      const obtainedMarks = Number(attempt.obtainedMarks);
-      if (!Number.isFinite(obtainedMarks) || obtainedMarks < 0) {
-        throw new RoleServiceHttpError(422, 'Attempt score record is incomplete or invalid.');
-      }
-
-      const roundedMarks = roundStandingMarks(obtainedMarks);
-      const callerCents = marksToStandingCents(roundedMarks);
-      if (callerCents === null) {
-        throw new RoleServiceHttpError(422, 'Attempt score record is out of supported range.');
-      }
-
-      const keyCents = parseStandingKeyForTest(attempt.standingKey, testId);
-      const callerHasStandingKey = keyCents !== null && keyCents === callerCents;
-
-      return {
-        obtainedMarks: roundedMarks,
-        maxMarks: roundStandingMarks(Math.max(0, Number(attempt.maxMarks) || 0)),
-        callerCents,
-        callerHasStandingKey
-      };
-    });
+    const verifiedAttempt = await loadVerifiedAttemptForStanding({ store, testId, uid });
 
     const scope = typeof params.scopeKey === 'string' && params.scopeKey.trim()
       ? params.scopeKey.trim()
@@ -876,8 +952,56 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
     };
   }
 
+  async function executeGetTestStandingsPage(params: {
+    callerToken: VerifiedCallerToken;
+    examStore: ExamStoreAdapter | null | undefined;
+    testId: string;
+    scopeKey: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{
+    success: true;
+    standings: OfficialTestStandingsPage;
+  }> {
+    const store = requireStandingStore(params.examStore);
+    const testId = assertValidTestId(params.testId);
+    const uid = params.callerToken.uid;
+    if (!uid) {
+      throw new RoleServiceHttpError(401, 'Unauthorized: Missing verified user identifier.');
+    }
+
+    const nowMs = nowFn();
+    enforceRateLimit(uid, nowMs);
+
+    // Enforce the exact same authenticated, non-suspended, submitted-official-attempt scope.
+    const verifiedAttempt = await loadVerifiedAttemptForStanding({ store, testId, uid });
+
+    const scope = typeof params.scopeKey === 'string' && params.scopeKey.trim()
+      ? params.scopeKey.trim()
+      : 'default';
+
+    const cohort = await loadDedupedScoresForTest({ store, scope, testId, nowMs });
+
+    const standings = buildAnonymousTestStandingsPage({
+      testId,
+      scoreByStudent: cohort.scoreByStudent,
+      callerUid: uid,
+      callerObtainedMarks: verifiedAttempt.obtainedMarks,
+      maxMarks: verifiedAttempt.maxMarks,
+      page: params.page,
+      pageSize: params.pageSize,
+      computedAtMs: cohort.computedAtMs
+    });
+
+    return {
+      success: true,
+      standings
+    };
+  }
+
   return {
     executeGetTestStanding,
+    executeGetTestStandingsPage,
     resetForTesting() {
       testCountCache.clear();
       inFlightCounts.clear();
@@ -894,3 +1018,4 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
 const defaultTestStandingService = createTestStandingService();
 
 export const executeGetTestStanding = defaultTestStandingService.executeGetTestStanding;
+export const executeGetTestStandingsPage = defaultTestStandingService.executeGetTestStandingsPage;

@@ -13,6 +13,7 @@ import {
 import { useQuiz } from '../context/QuizContext';
 import { isEmailPasswordAuthEnabled } from '../lib/authConfig';
 import { SafeAvatar } from './Common/SafeAvatar';
+import { STUDENT_WORKSPACE_NAV_ITEMS } from './StudentPanel/studentNavItems';
 
 export const Navbar: React.FC = () => {
   const {
@@ -262,7 +263,7 @@ export const Navbar: React.FC = () => {
                 </button>
                 <button
                   onClick={logout}
-                  className="p-1.5 text-slate-400 hover:text-rose-300 hover:bg-rose-950/30 rounded-lg transition cursor-pointer"
+                  className="hidden md:inline-flex p-1.5 text-slate-400 hover:text-rose-300 hover:bg-rose-950/30 rounded-lg transition cursor-pointer items-center justify-center"
                   title="Sign Out"
                   aria-label="Sign Out"
                 >
@@ -329,31 +330,20 @@ export const Navbar: React.FC = () => {
             {/* User Profile / Auth Action Strip */}
             <div className="p-4 bg-slate-900/60 border-b border-white/5">
               {firebaseUser ? (
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <SafeAvatar
-                      src={firebaseUser.photoURL}
-                      alt={userDisplayName}
-                      className="w-10 h-10 rounded-xl border border-[#FF8C32] object-cover shrink-0"
-                      fallbackClassName="w-10 h-10 rounded-xl bg-[#FF8C32]/20 border border-[#FF8C32] text-[#FF8C32] text-sm font-extrabold flex items-center justify-center shrink-0 select-none"
-                    />
-                    <div className="min-w-0">
-                      <div className="font-bold text-white text-xs truncate">{userDisplayName}</div>
-                      <div className="text-[10px] text-slate-400 font-mono truncate">{firebaseUser.email}</div>
-                      <div className="text-[10px] text-[#FF8C32] uppercase font-bold mt-0.5">
-                        Role: {verifiedRole || 'Pending Verification'}
-                      </div>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <SafeAvatar
+                    src={firebaseUser.photoURL}
+                    alt={userDisplayName}
+                    className="w-10 h-10 rounded-xl border border-[#FF8C32] object-cover shrink-0"
+                    fallbackClassName="w-10 h-10 rounded-xl bg-[#FF8C32]/20 border border-[#FF8C32] text-[#FF8C32] text-sm font-extrabold flex items-center justify-center shrink-0 select-none"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-bold text-white text-xs truncate">{userDisplayName}</div>
+                    <div className="text-[10px] text-slate-400 font-mono truncate">{firebaseUser.email}</div>
+                    <div className="text-[10px] text-[#FF8C32] uppercase font-bold mt-0.5">
+                      Role: {verifiedRole || 'Pending Verification'}
                     </div>
                   </div>
-                  <button
-                    onClick={() => {
-                      logout();
-                      setMobileMenuOpen(false);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-rose-950/40 text-rose-300 text-xs font-semibold shrink-0 cursor-pointer"
-                  >
-                    Logout
-                  </button>
                 </div>
               ) : (
                 <button
@@ -422,6 +412,43 @@ export const Navbar: React.FC = () => {
                 </div>
               </div>
 
+              {/* Consolidated Student Workspace Links inside the single mobile menu (< md) */}
+              {firebaseUser && verifiedRole && (
+                <div className="md:hidden pt-2 border-t border-white/5">
+                  <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block mb-2">
+                    Student Workspace
+                  </span>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {STUDENT_WORKSPACE_NAV_ITEMS.map(item => {
+                      const Icon = item.icon;
+                      const isActive = activeSection === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            if (item.id === 'student-new-tests') {
+                              setSelectedTestCategory('All');
+                            }
+                            setCurrentRole('student');
+                            setActiveSection(item.id);
+                            setMobileMenuOpen(false);
+                          }}
+                          className={`w-full p-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 transition cursor-pointer ${
+                            isActive
+                              ? 'bg-[#FF8C32] text-slate-950 font-bold shadow'
+                              : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white'
+                          }`}
+                        >
+                          <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-slate-950' : 'text-[#FF8C32]'}`} />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Role-Gated Workspace Panels (Only shown to verified roles!) */}
               {firebaseUser && verifiedRole && (
                 <div className="pt-2 border-t border-white/5">
@@ -482,6 +509,23 @@ export const Navbar: React.FC = () => {
                       </button>
                     )}
                   </div>
+                </div>
+              )}
+
+              {/* Sign Out inside the single consolidated mobile menu */}
+              {firebaseUser && (
+                <div className="pt-2 border-t border-white/5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void logout();
+                    }}
+                    className="w-full min-h-[42px] p-2.5 rounded-xl bg-rose-950/40 hover:bg-rose-950/60 border border-rose-500/30 text-rose-200 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4" />
+                    <span>Sign Out</span>
+                  </button>
                 </div>
               )}
             </div>

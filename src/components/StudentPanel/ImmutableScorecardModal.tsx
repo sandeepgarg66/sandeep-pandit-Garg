@@ -1,12 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Award, CheckCircle2, Clock, Lock, ShieldCheck, Trophy, X, XCircle, MinusCircle } from 'lucide-react';
 import type { ImmutableAttemptScorecard } from '../../types/quiz';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { fetchOfficialAttemptScorecardViaApi } from '../../lib/examService';
+import {
+  computeScorePercentage,
+  formatScorePercentage,
+  formatStandingPercentile
+} from '../../lib/testStanding';
 
 interface ImmutableScorecardModalProps {
   scorecard: ImmutableAttemptScorecard | null;
   topicHint?: string;
+  percentile?: number | null;
+  onServerCardVerified?: (verified: ImmutableAttemptScorecard) => void;
   onClose: () => void;
 }
 
@@ -20,20 +27,25 @@ function formatDuration(seconds: number): string {
 export const ImmutableScorecardModal: React.FC<ImmutableScorecardModalProps> = ({
   scorecard,
   topicHint,
+  percentile,
+  onServerCardVerified,
   onClose
 }) => {
   const [serverCard, setServerCard] = useState<ImmutableAttemptScorecard | null>(null);
   const [serverSyncing, setServerSyncing] = useState(false);
+  const onVerifiedRef = useRef(onServerCardVerified);
+  onVerifiedRef.current = onServerCardVerified;
 
   useEffect(() => {
     setServerCard(null);
     if (!scorecard || scorecard.isDemo) return;
     let active = true;
     setServerSyncing(true);
-    fetchOfficialAttemptScorecardViaApi(scorecard.testId)
+    fetchOfficialAttemptScorecardViaApi(scorecard.testId, { expectedUid: scorecard.studentId })
       .then(verified => {
         if (active && verified && verified.studentId === scorecard.studentId) {
           setServerCard(verified);
+          onVerifiedRef.current?.(verified);
         }
       })
       .catch(() => {
@@ -111,20 +123,40 @@ export const ImmutableScorecardModal: React.FC<ImmutableScorecardModalProps> = (
         </div>
 
         <div className="grid grid-cols-2 gap-3">
-          <div className="p-4 rounded-xl bg-slate-950/70 border border-white/10">
+          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-white/10">
             <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
               Final Score
             </div>
-            <div className="text-2xl font-extrabold font-mono text-[#FF8C32] mt-1">
+            <div className="text-xl sm:text-2xl font-extrabold font-mono text-[#FF8C32] mt-1">
               {activeCard.obtainedMarks} / {activeCard.maxMarks}
             </div>
           </div>
-          <div className="p-4 rounded-xl bg-slate-950/70 border border-white/10">
+          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-white/10">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+              Score Percentage
+            </div>
+            <div className="text-xl sm:text-2xl font-extrabold font-mono text-emerald-400 mt-1">
+              {formatScorePercentage(
+                computeScorePercentage(activeCard.obtainedMarks, activeCard.maxMarks)
+              )}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-white/10">
             <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
               Accuracy
             </div>
-            <div className="text-2xl font-extrabold font-mono text-emerald-400 mt-1">
-              {activeCard.accuracy}%
+            <div className="text-xl sm:text-2xl font-extrabold font-mono text-sky-400 mt-1">
+              {typeof activeCard.accuracy === 'number' && Number.isFinite(activeCard.accuracy)
+                ? `${activeCard.accuracy}%`
+                : '—'}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-slate-950/70 border border-white/10">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+              Percentile
+            </div>
+            <div className="text-xl sm:text-2xl font-extrabold font-mono text-amber-300 mt-1">
+              {formatStandingPercentile(percentile)}
             </div>
           </div>
         </div>

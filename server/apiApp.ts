@@ -26,7 +26,10 @@ import {
   executeSubmitOfficialExam,
   type ExamStoreAdapter
 } from './examEngineService.ts';
-import { executeGetTestStanding } from './testStandingService.ts';
+import {
+  executeGetTestStanding,
+  executeGetTestStandingsPage
+} from './testStandingService.ts';
 import {
   createExamBurstLimiter,
   type ExamBurstEndpoint,
@@ -195,6 +198,27 @@ export function createApiApp(deps?: ApiAppDependencies): Express {
         body: req.body || {},
         callerUid,
         callerIdToken: callerUid && token ? token : undefined
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/exams/:testId/standings', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { callerToken } = await authenticateRequest(req, verifyIdTokenFn, createRoleStoreFn);
+      const examStore = await createExamStoreFn();
+      const cfg = loadFirebaseConfig();
+      const rawPage = Number(req.query.page);
+      const rawPageSize = Number(req.query.pageSize);
+      const result = await executeGetTestStandingsPage({
+        callerToken,
+        examStore,
+        testId: String(req.params.testId || ''),
+        scopeKey: `${cfg.projectId}|${cfg.firestoreDatabaseId}`,
+        page: Number.isFinite(rawPage) ? rawPage : undefined,
+        pageSize: Number.isFinite(rawPageSize) ? rawPageSize : undefined
       });
       res.json(result);
     } catch (err) {

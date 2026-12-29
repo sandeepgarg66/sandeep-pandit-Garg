@@ -120,3 +120,114 @@ export function formatMarksBadge(marks: unknown): string {
   const resolved = resolveQuestionMarks(marks, DEFAULT_QUESTION_MARKS);
   return `${resolved} ${resolved === 1 ? 'Mark' : 'Marks'}`;
 }
+
+export interface MarkingSchemeTier {
+  marks: number;
+  count: number;
+}
+
+export interface DetailedMarkingScheme {
+  totalMarks: number;
+  questionCount: number;
+  minMark: number;
+  maxMark: number;
+  isUniform: boolean;
+  tiers: MarkingSchemeTier[];
+  negativeMarkingEnabled: boolean;
+  negativeMarks: number;
+  positiveDisplay: string;
+  negativeDisplay: string;
+  optionELabel: string;
+}
+
+/**
+ * Formats wrong-answer deduction accurately using the Unicode minus sign (−).
+ * Returns "0" when negative marking is disabled or the configured deduction is zero/invalid.
+ */
+export function formatNegativePenalty(
+  negativeMarkingEnabled: boolean | undefined,
+  rawNegativeMarks: unknown
+): string {
+  if (!negativeMarkingEnabled) return '0';
+  const parsed = Number(rawNegativeMarks);
+  if (!Number.isFinite(parsed) || parsed <= 0) return '0';
+  return `−${roundMarks(parsed)}`;
+}
+
+/**
+ * Builds an authoritative pre-test marking scheme breakdown from the paper's questions
+ * and configured negative marking rule. Accurately represents both uniform and mixed
+ * per-question mark weights without hardcoding any value.
+ */
+export function buildDetailedMarkingScheme(
+  questions: ReadonlyArray<{ marks?: unknown }> | null | undefined,
+  options?: {
+    fallbackPerQuestion?: number;
+    fallbackMaxMarks?: number;
+    negativeMarkingEnabled?: boolean;
+    negativeMarks?: unknown;
+  }
+): DetailedMarkingScheme {
+  const safeFallback = resolveQuestionMarks(options?.fallbackPerQuestion, DEFAULT_QUESTION_MARKS);
+  const negativeEnabled = Boolean(options?.negativeMarkingEnabled);
+  const rawNeg = Number(options?.negativeMarks);
+  const effectiveNeg = negativeEnabled && Number.isFinite(rawNeg) && rawNeg > 0 ? roundMarks(rawNeg) : 0;
+  const negativeDisplay = formatNegativePenalty(negativeEnabled, effectiveNeg);
+  const list = Array.isArray(questions) ? questions : [];
+
+  if (list.length === 0) {
+    const fallbackTotal = parsePositiveMarks(options?.fallbackMaxMarks) ?? 0;
+    return {
+      totalMarks: fallbackTotal,
+      questionCount: 0,
+      minMark: safeFallback,
+      maxMark: safeFallback,
+      isUniform: true,
+      tiers: [{ marks: safeFallback, count: 0 }],
+      negativeMarkingEnabled: effectiveNeg > 0,
+      negativeMarks: effectiveNeg,
+      positiveDisplay: `+${safeFallback}`,
+      negativeDisplay,
+      optionELabel: '0 marks (no penalty)'
+    };
+  }
+
+  const counts = new Map<number, number>();
+  let total = 0;
+  let minMark = Infinity;
+  let maxMark = -Infinity;
+
+  for (const q of list) {
+    const m = roundMarks(resolveQuestionMarks(q?.marks, safeFallback));
+    total += m;
+    if (m < minMark) minMark = m;
+    if (m > maxMark) maxMark = m;
+    counts.set(m, (counts.get(m) ?? 0) + 1);
+  }
+
+  const tiers: MarkingSchemeTier[] = Array.from(counts.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([marks, count]) => ({ marks, count }));
+
+  const isUniform = tiers.length <= 1;
+  const safeMin = Number.isFinite(minMark) ? roundMarks(minMark) : safeFallback;
+  const safeMax = Number.isFinite(maxMark) ? roundMarks(maxMark) : safeFallback;
+  const positiveDisplay = isUniform
+    ? `+${safeMin}`
+    : tiers.map(t => `${t.count}Q × +${t.marks}`).join(', ');
+
+  return {
+    totalMarks: roundMarks(total),
+    questionCount: list.length,
+    minMark: safeMin,
+    maxMark: safeMax,
+    isUniform,
+    tiers,
+    negativeMarkingEnabled: effectiveNeg > 0,
+    negativeMarks: effectiveNeg,
+    positiveDisplay,
+    negativeDisplay,
+    optionELabel: '0 marks (no penalty)'
+  };
+}
+

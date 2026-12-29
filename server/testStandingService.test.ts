@@ -708,3 +708,165 @@ test('GET /api/exams/:testId/standing enforces auth and ownership over HTTP with
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+test('Phase 51: executeGetTestStandingsPage enforces auth scope, isolates tests, preserves zeros, paginates, and exposes zero PII', async () => {
+  const service = createTestStandingService({ now: () => 1_700_000_000_000 });
+  const store = makeFakeStore({
+    users: {
+      s1: makeUser('s1'),
+      s2: makeUser('s2'),
+      s3: makeUser('s3'),
+      s4: makeUser('s4'),
+      suspended: makeUser('suspended', 'Suspended'),
+      bystander: makeUser('bystander')
+    },
+    attempts: [
+      makeAttempt('test_a', 's1', 3.67, { maxMarks: 5 }),
+      makeAttempt('test_a', 's2', 3.67, { maxMarks: 5 }),
+      makeAttempt('test_a', 's3', 2, { maxMarks: 5 }),
+      makeAttempt('test_a', 's4', 0, { maxMarks: 5 }),
+      makeAttempt('test_a', 'suspended', 5, { maxMarks: 5 }),
+      makeAttempt('test_b', 'bystander', 5, { maxMarks: 5 })
+    ]
+  });
+
+  // Add defense-in-depth poisoned standingKey from test_b to test_a list results
+  const origList = store.listAttemptScoresForTest!;
+  store.listAttemptScoresForTest = async (testId, maxDocs) => {
+    const base = await origList(testId, maxDocs);
+    return [
+      ...base,
+      { studentId: 'poisoned_other_test', obtainedMarks: 5, standingKey: 'test_b|000000000500' },
+      { studentId: 'demo_row', obtainedMarks: 5, isDemo: true }
+    ];
+  };
+
+  await assert.rejects(
+    () =>
+      service.executeGetTestStandingsPage({
+        callerToken: makeCaller('bystander'),
+        examStore: store,
+        testId: 'test_a',
+        scopeKey: 'proj|db'
+      }),
+    (err: unknown) => (err as { status?: number }).status === 403
+  );
+
+  await assert.rejects(
+    () =>
+      service.executeGetTestStandingsPage({
+        callerToken: makeCaller('suspended'),
+        examStore: store,
+        testId: 'test_a',
+        scopeKey: 'proj|db'
+      }),
+    (err: unknown) => (err as { status?: number }).status === 403
+  );
+
+  const page1 = await service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s4'),
+    examStore: store,
+    testId: 'test_a',
+    scopeKey: 'proj|db',
+    page: 1,
+    pageSize: 2
+  });
+  assert.equal(page1.standings.displayMode, 'anonymous');
+  assert.equal(page1.standings.totalParticipants, 5); // s1, s2, s3, s4, suspended (demo & test_b poisoned excluded)
+  assert.equal(page1.standings.totalPages, 3);
+  assert.equal(page1.standings.entries.length, 2);
+  assert.equal(page1.standings.entries[0].rank, 1);
+  assert.equal(page1.standings.entries[0].obtainedMarks, 5);
+  assert.equal(page1.standings.entries[1].rank, 2);
+  assert.equal(page1.standings.entries[1].obtainedMarks, 3.67);
+
+  const page3 = await service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s4'),
+    examStore: store,
+    testId: 'test_a',
+    scopeKey: 'proj|db',
+    page: 3,
+    pageSize: 2
+  });
+  assert.equal(page3.standings.entries.length, 1);
+  assert.equal(page3.standings.entries[0].isSelf, true);
+  assert.equal(page3.standings.entries[0].label, 'You');
+  assert.equal(page3.standings.entries[0].obtainedMarks, 0);
+  assert.equal(page3.standings.entries[0].scorePercentage, 0);
+  assert.equal(page3.standings.entries[0].rank, 5);
+
+  const rawJson = JSON.stringify({ page1, page3 });
+  for (const secret of ['s1', 's2', 's3', 'example.com', 'Private Name', 'poisoned_other_test', 'demo_row', 'test_b', 'att_']) {
+    assert.equal(rawJson.includes(secret), false, `Must not leak "${secret}" in standings payload`);
+  }
+});
+
+test('Phase 51: GET /api/exams/:testId/standings enforces 401/403 and returns anonymous page', async () => {
+  const store = makeFakeStore({
+    users: {
+      owner: makeUser('owner'),
+      peer: makeUser('peer'),
+      stranger: makeUser('stranger')
+    },
+    attempts: [
+      makeAttempt('http-p51', 'owner', 3.67, { maxMarks: 5 }),
+      makeAttempt('http-p51', 'peer', 0, { maxMarks: 5 })
+    ]
+  });
+
+  const app = createApiApp({
+    verifyIdToken: async tok => {
+      if (tok === 'tok-owner') return makeCaller('owner');
+      if (tok === 'tok-peer') return makeCaller('peer');
+      if (tok === 'tok-stranger') return makeCaller('stranger');
+      throw new Error('bad token');
+    },
+    createRoleStore: async () => ({} as never),
+    createExamStore: async () => store,
+    isAdminSdkConfigured: () => true
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const unauth = await fetch(`${baseUrl}/api/exams/http-p51/standings`);
+    assert.equal(unauth.status, 401);
+
+    const stranger = await fetch(`${baseUrl}/api/exams/http-p51/standings`, {
+      headers: { Authorization: 'Bearer tok-stranger' }
+    });
+    assert.equal(stranger.status, 403);
+
+    const res = await fetch(`${baseUrl}/api/exams/http-p51/standings?page=1&pageSize=10`, {
+      headers: { Authorization: 'Bearer tok-owner' }
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      success: boolean;
+      standings: {
+        testId: string;
+        displayMode: string;
+        totalParticipants: number;
+        entries: Array<{ rank: number; label: string; obtainedMarks: number; maxMarks: number; scorePercentage: number | null; isSelf: boolean }>;
+      };
+    };
+    assert.equal(json.success, true);
+    assert.equal(json.standings.testId, 'http-p51');
+    assert.equal(json.standings.displayMode, 'anonymous');
+    assert.equal(json.standings.totalParticipants, 2);
+    assert.equal(json.standings.entries[0].isSelf, true);
+    assert.equal(json.standings.entries[0].label, 'You');
+    assert.equal(json.standings.entries[0].scorePercentage, 73.4);
+    assert.equal(json.standings.entries[1].obtainedMarks, 0);
+    assert.equal(json.standings.entries[1].scorePercentage, 0);
+    assert.equal(JSON.stringify(json).includes('Private Name'), false);
+    assert.equal(JSON.stringify(json).includes('peer'), false);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
