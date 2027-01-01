@@ -21,6 +21,7 @@ import {
 } from '../../lib/questionMarks';
 import { getStudentFacingTestTitle } from '../../lib/studentMetrics';
 import { DEMO_SCORE_NOTICE, isDemoTestRecord } from '../../lib/demoMode';
+import { computeAttemptScorecardMetrics, formatSignedMarks } from '../../lib/scorecardMetrics';
 
 function hasRevealedQuestionKey(
   q: Question | SanitizedExamQuestion
@@ -49,6 +50,14 @@ export const TestResultScreen: React.FC = () => {
       return acc;
     }, 0)
   );
+  const metrics = computeAttemptScorecardMetrics({
+    correctCount: result.correctCount,
+    wrongCount: result.wrongCount,
+    unansweredCount: result.unansweredCount,
+    totalQuestions: Array.isArray(test.questions) && test.questions.length > 0 ? test.questions.length : test.totalQuestions,
+    obtainedMarks: result.obtainedMarks,
+    maxMarks: result.maxMarks
+  });
 
   return (
     <div className="w-full max-w-4xl mx-auto py-6 sm:py-8 px-3 sm:px-6 space-y-6 sm:space-y-8 overflow-x-hidden">
@@ -86,45 +95,92 @@ export const TestResultScreen: React.FC = () => {
 
           {/* Obtained Marks Circular Badge */}
           <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full border-4 border-[#FF8C32] bg-slate-900/90 flex flex-col items-center justify-center text-center p-2 shadow-inner shadow-orange-500/20 shrink-0 self-center sm:self-auto">
-            <span className="font-mono text-2xl sm:text-3xl font-extrabold text-[#FF8C32]">
-              {result.obtainedMarks}
+            <span className="font-mono text-xl sm:text-2xl font-extrabold text-[#FF8C32] break-words">
+              {formatSignedMarks(metrics.obtainedMarks)}
             </span>
             <span className="text-[9px] sm:text-[10px] text-slate-400 uppercase font-semibold">
-              out of {result.maxMarks}
+              out of {metrics.maxMarks !== null ? formatSignedMarks(metrics.maxMarks) : '—'}
             </span>
           </div>
         </div>
 
-        {/* 4 Score Breakdown Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 text-center">
-          <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 space-y-1">
-            <CheckCircle2 className="w-5 h-5 text-emerald-400 mx-auto" />
-            <span className="text-[10px] text-slate-400 uppercase font-semibold block">Correct</span>
-            <span className="font-mono text-2xl font-extrabold text-white">{result.correctCount}</span>
-            <span className="text-[10px] text-emerald-400 block font-semibold">+{totalCorrectMarks} marks</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 space-y-1">
-            <XCircle className="w-5 h-5 text-rose-400 mx-auto" />
-            <span className="text-[10px] text-slate-400 uppercase font-semibold block">Wrong</span>
-            <span className="font-mono text-2xl font-extrabold text-rose-400">{result.wrongCount}</span>
-            <span className="text-[10px] text-rose-400 block font-semibold">
-              {test.negativeMarkingEnabled ? `-${roundMarks(result.wrongCount * test.negativeMarks)} deduction` : '0 penalty'}
+        {/* 4 Authoritative Summary Metrics (Hindi / English) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 text-left">
+          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-white/10 min-w-0 space-y-1">
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block leading-snug break-words">
+              Correct / Total • सही / कुल प्रश्न
+            </span>
+            <span className="font-mono text-lg font-extrabold text-white block break-words">
+              {metrics.correctTotalDisplay}
+            </span>
+            <span className="text-[10px] text-slate-400 block break-words">
+              Includes Option E / blank
             </span>
           </div>
 
-          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 space-y-1">
-            <AlertCircle className="w-5 h-5 text-amber-400 mx-auto" />
-            <span className="text-[10px] text-slate-400 uppercase font-semibold block">Unanswered / Opt E</span>
-            <span className="font-mono text-2xl font-extrabold text-white">{result.unansweredCount}</span>
-            <span className="text-[10px] text-amber-300 block font-semibold">0 penalty</span>
+          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-white/10 min-w-0 space-y-1">
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block leading-snug break-words">
+              Marks &amp; Score % • अंक व स्कोर %
+            </span>
+            <span className="font-mono text-lg font-extrabold text-[#FF8C32] block break-words">
+              {metrics.marksDisplay}{' '}
+              <span className="text-sm text-emerald-400">({metrics.scorePercentDisplay})</span>
+            </span>
+            <span className="text-[10px] text-slate-400 block break-words">
+              After negative marking
+            </span>
           </div>
 
-          <div className="p-4 rounded-2xl bg-sky-500/10 border border-sky-500/20 space-y-1">
-            <Target className="w-5 h-5 text-sky-400 mx-auto" />
-            <span className="text-[10px] text-slate-400 uppercase font-semibold block">Accuracy</span>
-            <span className="font-mono text-2xl font-extrabold text-sky-300">{result.accuracy}%</span>
-            <span className="text-[10px] text-slate-400 block font-mono">{durationMin}m {durationSec}s taken</span>
+          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-white/10 min-w-0 space-y-1">
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block leading-snug break-words">
+              Attempted accuracy • हल सटीकता
+            </span>
+            <span className="font-mono text-lg font-extrabold text-sky-300 block break-words">
+              {metrics.attemptedAccuracyDisplay}
+            </span>
+            <span className="text-[10px] text-slate-400 block break-words">
+              {metrics.attemptedAccuracyNote || 'Option E / blank excluded'}
+            </span>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-white/10 min-w-0 space-y-1">
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block leading-snug break-words">
+              Percentile • पर्सेंटाइल
+            </span>
+            <span className="font-mono text-lg font-extrabold text-amber-300 block break-words">
+              —
+            </span>
+            <span className="text-[10px] text-slate-400 block break-words">
+              सर्वर रैंकिंग / Check My Previous Rank
+            </span>
+          </div>
+        </div>
+
+        {/* Response Counts Breakdown */}
+        <div className="grid grid-cols-3 gap-2 sm:gap-3 text-center">
+          <div className="p-3 sm:p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 space-y-1 min-w-0">
+            <CheckCircle2 className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-400 mx-auto" />
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block break-words">Correct</span>
+            <span className="font-mono text-xl sm:text-2xl font-extrabold text-white">{metrics.correctCountDisplay}</span>
+            <span className="text-[10px] text-emerald-400 block font-semibold break-words">+{totalCorrectMarks} marks</span>
+          </div>
+
+          <div className="p-3 sm:p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 space-y-1 min-w-0">
+            <XCircle className="w-4 h-4 sm:w-5 sm:h-5 text-rose-400 mx-auto" />
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block break-words">Wrong</span>
+            <span className="font-mono text-xl sm:text-2xl font-extrabold text-rose-400">{metrics.wrongCountDisplay}</span>
+            <span className="text-[10px] text-rose-400 block font-semibold break-words">
+              {test.negativeMarkingEnabled && metrics.wrongCount !== null
+                ? `-${roundMarks(metrics.wrongCount * test.negativeMarks)} deduction`
+                : '0 penalty'}
+            </span>
+          </div>
+
+          <div className="p-3 sm:p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 space-y-1 min-w-0">
+            <AlertCircle className="w-4 h-4 sm:w-5 sm:h-5 text-amber-400 mx-auto" />
+            <span className="text-[10px] text-slate-400 uppercase font-semibold block break-words">Opt E / Blank</span>
+            <span className="font-mono text-xl sm:text-2xl font-extrabold text-white">{metrics.unansweredCountDisplay}</span>
+            <span className="text-[10px] text-amber-300 block font-mono break-words">{durationMin}m {durationSec}s</span>
           </div>
         </div>
 

@@ -13,14 +13,13 @@ import {
 } from '../../lib/privatePracticeState';
 import { fetchOfficialTestStandingViaApi } from '../../lib/examService';
 import {
-  computeScorePercentage,
   createEmptyStandingCache,
-  formatScorePercentage,
   formatStandingPercentile,
   resolveVisibleStandingsForOwner,
   shouldCommitStandingResponse,
   type OwnerScopedStandingCacheEntry
 } from '../../lib/testStanding';
+import { computeAttemptScorecardMetrics } from '../../lib/scorecardMetrics';
 import { parseStudentRankTarget } from '../../lib/routing';
 import { ImmutableScorecardModal } from './ImmutableScorecardModal';
 import { SelectedTestStandingsTable } from './SelectedTestStandingsTable';
@@ -322,19 +321,21 @@ export const StudentPreviousRank: React.FC = () => {
           }
         : baseScorecard;
 
-    const obtainedMarks =
-      scorecard && typeof scorecard.obtainedMarks === 'number' && Number.isFinite(scorecard.obtainedMarks)
-        ? scorecard.obtainedMarks
-        : att.obtainedMarks;
-    const maxMarks =
-      scorecard && typeof scorecard.maxMarks === 'number' && Number.isFinite(scorecard.maxMarks)
-        ? scorecard.maxMarks
-        : att.maxMarks;
-    const accuracy =
-      scorecard && typeof scorecard.accuracy === 'number' && Number.isFinite(scorecard.accuracy)
-        ? scorecard.accuracy
-        : att.accuracy;
-    const scorePercentage = computeScorePercentage(obtainedMarks, maxMarks);
+    const sourceMetrics = computeAttemptScorecardMetrics({
+      correctCount: scorecard && 'correctCount' in scorecard ? scorecard.correctCount : att.correctCount,
+      wrongCount: scorecard && 'wrongCount' in scorecard ? scorecard.wrongCount : att.wrongCount,
+      unansweredCount:
+        scorecard && 'unansweredCount' in scorecard ? scorecard.unansweredCount : att.unansweredCount,
+      totalQuestions: scorecard?.totalQuestions,
+      obtainedMarks:
+        scorecard && typeof scorecard.obtainedMarks === 'number' && Number.isFinite(scorecard.obtainedMarks)
+          ? scorecard.obtainedMarks
+          : att.obtainedMarks,
+      maxMarks:
+        scorecard && typeof scorecard.maxMarks === 'number' && Number.isFinite(scorecard.maxMarks)
+          ? scorecard.maxMarks
+          : att.maxMarks
+    });
     const rawPercentile = hasStandingRank ? standing!.percentile : null;
 
     return {
@@ -356,10 +357,7 @@ export const StudentPreviousRank: React.FC = () => {
       isLoadingStanding,
       standingError,
       standingUnavailable,
-      obtainedMarks,
-      highestMarks: maxMarks,
-      scorePercentage,
-      accuracy,
+      metrics: sourceMetrics,
       testDate: new Date(att.submittedAt).toLocaleDateString('en-GB', {
         day: '2-digit',
         month: 'short',
@@ -634,33 +632,43 @@ export const StudentPreviousRank: React.FC = () => {
                 </div>
               )}
 
-              {/* Metrics Breakdown Grid: distinctly separates Score, Score %, Accuracy, and Percentile */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 pt-3 border-t border-white/5 text-xs min-w-0">
+              {/* Metrics Breakdown Grid: distinctly separates all four authoritative metrics */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 pt-3 border-t border-white/5 text-xs min-w-0">
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Your Score</span>
-                  <span className="font-mono font-bold text-white text-sm break-words">
-                    {item.obtainedMarks} / {item.highestMarks}
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold leading-snug break-words">
+                    Correct / Total • सही / कुल प्रश्न
+                  </span>
+                  <span className="font-mono font-bold text-white text-sm break-words block">
+                    {item.metrics.correctTotalDisplay}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Score %</span>
-                  <span className="font-mono font-bold text-emerald-400 text-sm break-words">
-                    {formatScorePercentage(item.scorePercentage)}
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold leading-snug break-words">
+                    Marks &amp; Score % • अंक व स्कोर %
+                  </span>
+                  <span className="font-mono font-bold text-[#FF8C32] text-sm break-words block">
+                    {item.metrics.marksDisplay}{' '}
+                    <span className="text-emerald-400">({item.metrics.scorePercentDisplay})</span>
                   </span>
                 </div>
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Accuracy</span>
-                  <span className="font-mono font-bold text-sky-400 text-sm break-words">
-                    {typeof item.accuracy === 'number' && Number.isFinite(item.accuracy)
-                      ? `${item.accuracy}%`
-                      : '—'}
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold leading-snug break-words">
+                    Attempted accuracy • हल सटीकता
                   </span>
+                  <span className="font-mono font-bold text-sky-400 text-sm break-words block">
+                    {item.metrics.attemptedAccuracyDisplay}
+                  </span>
+                  {item.metrics.attemptedAccuracyNote && (
+                    <span className="text-[10px] text-slate-400 block leading-snug break-words">
+                      {item.metrics.attemptedAccuracyNote}
+                    </span>
+                  )}
                 </div>
                 <div className="p-3 rounded-xl bg-white/5 space-y-0.5 min-w-0">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">
-                    Percentile (Live)
+                  <span className="text-[10px] text-slate-400 uppercase block font-semibold leading-snug break-words">
+                    Percentile • पर्सेंटाइल
                   </span>
-                  <span className="font-mono font-bold text-[#FF8C32] text-sm break-words">
+                  <span className="font-mono font-bold text-amber-300 text-sm break-words block">
                     {item.percentileLabel !== null
                       ? item.percentileLabel
                       : item.isLoadingStanding

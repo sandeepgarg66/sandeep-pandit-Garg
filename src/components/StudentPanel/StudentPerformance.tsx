@@ -13,6 +13,7 @@ import {
   resolveOwnerCompletedAttempts
 } from '../../lib/privatePracticeState';
 import { ImmutableScorecardModal } from './ImmutableScorecardModal';
+import { computeAttemptScorecardMetrics } from '../../lib/scorecardMetrics';
 
 export const StudentPerformance: React.FC = () => {
   const {
@@ -224,9 +225,9 @@ export const StudentPerformance: React.FC = () => {
                   <tr>
                     <th className="px-5 py-3.5">Assessment Name</th>
                     <th className="px-5 py-3.5">Subject</th>
-                    <th className="px-5 py-3.5 text-center">Score</th>
-                    <th className="px-5 py-3.5 text-center">Accuracy</th>
-                    <th className="px-5 py-3.5 text-center">Correct / Wrong</th>
+                    <th className="px-5 py-3.5 text-center">Marks &amp; Score %</th>
+                    <th className="px-5 py-3.5 text-center">Attempted Accuracy</th>
+                    <th className="px-5 py-3.5 text-center">Correct / Total</th>
                     <th className="px-5 py-3.5 text-right">Submitted At</th>
                     <th className="px-5 py-3.5 text-right">Scorecard</th>
                   </tr>
@@ -238,6 +239,7 @@ export const StudentPerformance: React.FC = () => {
                       privateScope.ownerKey,
                       accountStatus === 'Suspended'
                     );
+                    const rowMetrics = computeAttemptScorecardMetrics(att);
                     const matchedTopic = tests.find((t) => t.id === att.testId)?.topic;
                     return (
                       <tr key={att.id} className="hover:bg-white/5 transition">
@@ -251,14 +253,22 @@ export const StudentPerformance: React.FC = () => {
                         <td className="px-5 py-3.5 text-slate-400">
                           {att.subject}
                         </td>
-                        <td className="px-5 py-3.5 text-center font-mono font-extrabold text-[#FF8C32]">
-                          {att.obtainedMarks} / {att.maxMarks}
+                        <td className="px-5 py-3.5 text-center font-mono font-extrabold text-[#FF8C32] whitespace-nowrap">
+                          {rowMetrics.marksDisplay}{' '}
+                          <span className="text-emerald-400 text-xs">
+                            ({rowMetrics.scorePercentDisplay})
+                          </span>
                         </td>
-                        <td className="px-5 py-3.5 text-center font-mono font-bold text-emerald-400">
-                          {att.accuracy}%
+                        <td className="px-5 py-3.5 text-center font-mono font-bold text-sky-400 whitespace-nowrap">
+                          <span>{rowMetrics.attemptedAccuracyDisplay}</span>
+                          {rowMetrics.isZeroAttempted && (
+                            <span className="block text-[10px] font-sans font-normal text-slate-400">
+                              {rowMetrics.attemptedAccuracyNote}
+                            </span>
+                          )}
                         </td>
-                        <td className="px-5 py-3.5 text-center font-mono text-xs">
-                          <span className="text-emerald-400 font-bold">{att.correctCount}</span> / <span className="text-rose-400 font-bold">{att.wrongCount}</span>
+                        <td className="px-5 py-3.5 text-center font-mono text-xs text-white whitespace-nowrap">
+                          {rowMetrics.correctTotalDisplay}
                         </td>
                         <td className="px-5 py-3.5 text-right font-mono text-slate-400 text-xs">
                           {new Date(att.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}

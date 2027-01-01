@@ -344,13 +344,38 @@ function toFiniteNonNegative(value: unknown): number {
   return Number.isFinite(num) && num >= 0 ? num : 0;
 }
 
+function toOptionalFiniteNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+    return undefined;
+  }
+  return value;
+}
+
+function toOptionalFiniteSigned(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  return value === 0 || Object.is(value, -0) ? 0 : value;
+}
+
+function toOptionalFiniteNonNegative(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return value === 0 || Object.is(value, -0) ? 0 : value;
+}
+
 export function buildImmutableAttemptScorecard(
-  attempt: TestAttempt | null | undefined,
+  attempt: (TestAttempt & { totalQuestions?: number }) | null | undefined,
   viewerUid: string | null | undefined,
   isSuspended: boolean
 ): ImmutableAttemptScorecard | null {
   if (!attempt || !viewerUid || isSuspended) return null;
   if (typeof attempt.studentId !== 'string' || attempt.studentId !== viewerUid) return null;
+
+  const correctCount = toOptionalFiniteNonNegativeInt(attempt.correctCount);
+  const wrongCount = toOptionalFiniteNonNegativeInt(attempt.wrongCount);
+  const unansweredCount = toOptionalFiniteNonNegativeInt(attempt.unansweredCount);
+  const totalQuestions = toOptionalFiniteNonNegativeInt(attempt.totalQuestions);
+  const obtainedMarks = toOptionalFiniteSigned(attempt.obtainedMarks);
+  const maxMarks = toOptionalFiniteNonNegative(attempt.maxMarks);
+  const accuracy = toOptionalFiniteNonNegative(attempt.accuracy);
 
   return {
     attemptId: attempt.id,
@@ -360,12 +385,13 @@ export function buildImmutableAttemptScorecard(
     subject: attempt.subject,
     studentId: attempt.studentId,
     studentName: attempt.studentName,
-    correctCount: toFiniteNonNegative(attempt.correctCount),
-    wrongCount: toFiniteNonNegative(attempt.wrongCount),
-    unansweredCount: toFiniteNonNegative(attempt.unansweredCount),
-    obtainedMarks: toFiniteNonNegative(attempt.obtainedMarks),
-    maxMarks: toFiniteNonNegative(attempt.maxMarks),
-    accuracy: toFiniteNonNegative(attempt.accuracy),
+    ...(correctCount !== undefined ? { correctCount } : {}),
+    ...(wrongCount !== undefined ? { wrongCount } : {}),
+    ...(unansweredCount !== undefined ? { unansweredCount } : {}),
+    ...(totalQuestions !== undefined && totalQuestions > 0 ? { totalQuestions } : {}),
+    ...(obtainedMarks !== undefined ? { obtainedMarks } : {}),
+    ...(maxMarks !== undefined ? { maxMarks } : {}),
+    ...(accuracy !== undefined ? { accuracy } : {}),
     timeTakenSeconds: toFiniteNonNegative(attempt.timeTakenSeconds),
     startedAt: attempt.startedAt,
     submittedAt: attempt.submittedAt,

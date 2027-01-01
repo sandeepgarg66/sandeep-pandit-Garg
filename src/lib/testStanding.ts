@@ -61,9 +61,10 @@ export function roundPercentile(value: number): number {
 }
 
 /**
- * Computes score percentage (obtainedMarks / maxMarks * 100) while strictly
- * preserving legitimate zero scores (0 / 5 => 0) and returning null when maxMarks <= 0
- * or inputs are missing/non-finite. Distinct from accuracy and percentile.
+ * Computes signed score percentage (obtainedMarks / maxMarks * 100) while strictly
+ * preserving legitimate zero and negative scores (no Math.max(0) or 0..100 clamp)
+ * and returning null when maxMarks <= 0 or inputs are missing/non-finite.
+ * Distinct from attempted accuracy and percentile.
  */
 export function computeScorePercentage(
   obtainedMarks: unknown,
@@ -71,13 +72,15 @@ export function computeScorePercentage(
 ): number | null {
   if (typeof obtainedMarks !== 'number' || typeof maxMarks !== 'number') return null;
   if (!Number.isFinite(obtainedMarks) || !Number.isFinite(maxMarks)) return null;
-  if (obtainedMarks < 0 || maxMarks <= 0) return null;
-  return roundPercentile((obtainedMarks / maxMarks) * 100);
+  if (maxMarks <= 0) return null;
+  const pct = roundPercentile((obtainedMarks / maxMarks) * 100);
+  return pct === 0 || Object.is(pct, -0) ? 0 : pct;
 }
 
 export function formatScorePercentage(value: number | null | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
-  return `${Math.max(0, roundPercentile(value))}%`;
+  const rounded = roundPercentile(value);
+  return `${rounded === 0 || Object.is(rounded, -0) ? 0 : rounded}%`;
 }
 
 export function isValidStandingTestId(testId: unknown): testId is string {
