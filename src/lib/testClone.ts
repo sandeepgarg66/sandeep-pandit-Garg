@@ -124,33 +124,50 @@ export function sanitizeClonedQuestion(
   return cloned;
 }
 
+export type HydrateOwnedTestQuestionsResult =
+  | {
+      ok: true;
+      questions: Question[];
+      durationMinutes: number;
+      category: TestCategory;
+    }
+  | { ok: false; error: string };
+
 /**
- * Validates ownership, private answer key completeness, and builds a sanitized,
- * unpublished `Draft` clone payload with NO source identity, schedule, approval,
- * submission, or attempt metadata. Fails closed if keys/chunks cannot be safely verified.
+ * Shared fail-closed hydration and validation pipeline for an educator's own test.
+ * Reused safely by both Copy Test (creates a new draft) and Edit Draft (updates an existing draft in place).
  */
-export function prepareClonedTestDraft(params: {
+export function hydrateAndValidateOwnedTestQuestions(params: {
   sourceTest: Test | null | undefined;
   answerKeyDoc?: TestAnswerKeyDoc | null;
   loadedChunks?: Array<{ chunkIndex?: number; questions?: Question[] }>;
   loadedQuestions?: Question[];
   viewerUid: string | null | undefined;
   fallbackTeacherName?: string;
-}): PrepareClonedTestResult {
+  actionLabel?: 'copy' | 'edit';
+}): HydrateOwnedTestQuestionsResult {
   const {
     sourceTest,
     answerKeyDoc,
     loadedChunks,
     loadedQuestions,
     viewerUid,
-    fallbackTeacherName = 'Faculty Educator'
+    fallbackTeacherName = 'Faculty Educator',
+    actionLabel = 'copy'
   } = params;
+
+  const isEdit = actionLabel === 'edit';
+  const actionHindi = isEdit ? 'ड्राफ्ट संपादन' : 'कॉपी';
+  const actionVerbHindi = isEdit ? 'संपादित कर' : 'की ही कॉपी बना';
+  const cancelVerbHindi = isEdit ? 'ड्राफ्ट खोलना रद्द किया गया।' : 'कॉपी रद्द की गई।';
 
   const cleanViewerUid = String(viewerUid || '').trim();
   if (!cleanViewerUid) {
     return {
       ok: false,
-      error: 'Authentication required: कृपया टेस्ट की कॉपी बनाने के लिए साइन इन करें।'
+      error: isEdit
+        ? 'Authentication required: कृपया ड्राफ्ट संपादित करने के लिए साइन इन करें।'
+        : 'Authentication required: कृपया टेस्ट की कॉपी बनाने के लिए साइन इन करें।'
     };
   }
 
@@ -164,7 +181,7 @@ export function prepareClonedTestDraft(params: {
   if (sourceTest.createdBy !== cleanViewerUid) {
     return {
       ok: false,
-      error: 'Access Denied: आप केवल अपने स्वयं के बनाए हुए टेस्ट की ही कॉपी बना सकते हैं। (You can only copy tests you own.)'
+      error: `Access Denied: आप केवल अपने स्वयं के बनाए हुए टेस्ट ${actionVerbHindi} सकते हैं। (You can only ${isEdit ? 'edit drafts' : 'copy tests'} you own.)`
     };
   }
 
@@ -172,7 +189,7 @@ export function prepareClonedTestDraft(params: {
     if (answerKeyDoc.testId && answerKeyDoc.testId !== sourceTest.id) {
       return {
         ok: false,
-        error: 'Security Error: उत्तर कुंजी (answer key) इस टेस्ट से मेल नहीं खाती। कॉपी रोकी गई।'
+        error: `Security Error: उत्तर कुंजी (answer key) इस टेस्ट से मेल नहीं खाती। ${actionHindi} रोका गया।`
       };
     }
     if (answerKeyDoc.createdBy && answerKeyDoc.createdBy !== cleanViewerUid) {
@@ -196,8 +213,9 @@ export function prepareClonedTestDraft(params: {
   if (rawQuestions.length === 0) {
     return {
       ok: false,
-      error:
-        'इस टेस्ट के प्रश्न पूरी तरह लोड नहीं हुए हैं, इसलिए सुरक्षित कॉपी नहीं बनाई जा सकी। (Source questions could not be loaded completely.)'
+      error: isEdit
+        ? 'इस ड्राफ्ट के प्रश्न पूरी तरह लोड नहीं हुए हैं, इसलिए सुरक्षित रूप से संपादन नहीं खोला जा सका। (Draft questions could not be loaded completely.)'
+        : 'इस टेस्ट के प्रश्न पूरी तरह लोड नहीं हुए हैं, इसलिए सुरक्षित कॉपी नहीं बनाई जा सकी। (Source questions could not be loaded completely.)'
     };
   }
 
@@ -209,14 +227,14 @@ export function prepareClonedTestDraft(params: {
   ) {
     return {
       ok: false,
-      error: `अपूर्ण प्रश्न लोड (${rawQuestions.length}/${sourceTest.totalQuestions})। सभी चंक लोड हुए बिना कॉपी नहीं बनाई जा सकती।`
+      error: `अपूर्ण प्रश्न लोड (${rawQuestions.length}/${sourceTest.totalQuestions})। सभी चंक लोड हुए बिना ${actionHindi} संभव नहीं है।`
     };
   }
 
   if (rawQuestions.length > MAX_TOTAL_TEST_QUESTIONS) {
     return {
       ok: false,
-      error: `एक टेस्ट में अधिकतम ${MAX_TOTAL_TEST_QUESTIONS} प्रश्न ही कॉपी किए जा सकते हैं।`
+      error: `एक टेस्ट में अधिकतम ${MAX_TOTAL_TEST_QUESTIONS} प्रश्न ही रखे जा सकते हैं।`
     };
   }
 
@@ -226,8 +244,9 @@ export function prepareClonedTestDraft(params: {
     if (!answerKeyDoc) {
       return {
         ok: false,
-        error:
-          'इस टेस्ट की प्राइवेट उत्तर कुंजी (private answer keys) नहीं मिली। अधूरी कॉपी रोकने के लिए क्लोन रद्द किया गया।'
+        error: isEdit
+          ? 'इस ड्राफ्ट की प्राइवेट उत्तर कुंजी (private answer keys) नहीं मिली। अधूरा संपादन रोकने के लिए ड्राफ्ट नहीं खोला गया।'
+          : 'इस टेस्ट की प्राइवेट उत्तर कुंजी (private answer keys) नहीं मिली। अधूरी कॉपी रोकने के लिए क्लोन रद्द किया गया।'
       };
     }
     const hydrated = hydrateTestWithPrivateAnswerKeys(
@@ -240,8 +259,9 @@ export function prepareClonedTestDraft(params: {
     if (!hydrated) {
       return {
         ok: false,
-        error:
-          'इस टेस्ट की प्राइवेट उत्तर कुंजी अधूरी या अमान्य है। सभी प्रश्नों की मान्य A–D कुंजी के बिना कॉपी नहीं बनाई जा सकती।'
+        error: isEdit
+          ? 'इस ड्राफ्ट की प्राइवेट उत्तर कुंजी अधूरी या अमान्य है। सभी प्रश्नों की मान्य A–D कुंजी के बिना ड्राफ्ट संपादित नहीं किया जा सकता।'
+          : 'इस टेस्ट की प्राइवेट उत्तर कुंजी अधूरी या अमान्य है। सभी प्रश्नों की मान्य A–D कुंजी के बिना कॉपी नहीं बनाई जा सकती।'
       };
     }
     hydratedQuestions = hydrated.questions;
@@ -252,29 +272,28 @@ export function prepareClonedTestDraft(params: {
     if (missingKeyIndex >= 0) {
       return {
         ok: false,
-        error: `प्रश्न #${missingKeyIndex + 1} की प्राइवेट उत्तर कुंजी लोड नहीं हुई है। सुरक्षित कॉपी के लिए उत्तर कुंजी आवश्यक है।`
+        error: `प्रश्न #${missingKeyIndex + 1} की प्राइवेट उत्तर कुंजी लोड नहीं हुई है। सुरक्षित ${actionHindi} के लिए उत्तर कुंजी आवश्यक है।`
       };
     }
     hydratedQuestions = rawQuestions;
   }
 
-  // Validate ownership, uniqueness, and MCQ completeness across every question before returning a draft
+  // Validate ownership, uniqueness, and MCQ completeness across every question
   const seenIds = new Set<string>();
-  const clonedQuestions: Question[] = [];
+  const sanitizedQuestions: Question[] = [];
 
   for (let idx = 0; idx < hydratedQuestions.length; idx++) {
     const q = hydratedQuestions[idx];
     if (!q || typeof q !== 'object') {
       return {
         ok: false,
-        error: `प्रश्न #${idx + 1} अमान्य है। कॉपी रद्द की गई।`
+        error: `प्रश्न #${idx + 1} अमान्य है। ${cancelVerbHindi}`
       };
     }
     if (q.createdBy && q.createdBy !== cleanViewerUid) {
       return {
         ok: false,
-        error:
-          'Access Denied: स्रोत टेस्ट में किसी अन्य शिक्षक के खाते का प्रश्न शामिल है। कॉपी रोकी गई।'
+        error: `Access Denied: इस टेस्ट में किसी अन्य शिक्षक के खाते का प्रश्न शामिल है। ${actionHindi} रोका गया।`
       };
     }
     if (!isValidMcqForPersistence(q)) {
@@ -287,17 +306,17 @@ export function prepareClonedTestDraft(params: {
     if (!qId) {
       return {
         ok: false,
-        error: `प्रश्न #${idx + 1} में मान्य प्रश्न आईडी उपलब्ध नहीं है। कॉपी रोकी गई।`
+        error: `प्रश्न #${idx + 1} में मान्य प्रश्न आईडी उपलब्ध नहीं है। ${cancelVerbHindi}`
       };
     }
     if (seenIds.has(qId)) {
       return {
         ok: false,
-        error: `स्रोत टेस्ट में डुप्लिकेट प्रश्न आईडी ("${qId}") मिली। कॉपी रोकी गई।`
+        error: `इस टेस्ट में डुप्लिकेट प्रश्न आईडी ("${qId}") मिली। ${cancelVerbHindi}`
       };
     }
     seenIds.add(qId);
-    clonedQuestions.push(sanitizeClonedQuestion(q, cleanViewerUid, fallbackTeacherName));
+    sanitizedQuestions.push(sanitizeClonedQuestion(q, cleanViewerUid, fallbackTeacherName));
   }
 
   const rawDuration = Number(sourceTest.durationMinutes);
@@ -307,19 +326,50 @@ export function prepareClonedTestDraft(params: {
     ? sourceTest.category
     : 'Daily Test';
 
+  return {
+    ok: true,
+    questions: sanitizedQuestions,
+    durationMinutes,
+    category
+  };
+}
+
+/**
+ * Validates ownership, private answer key completeness, and builds a sanitized,
+ * unpublished `Draft` clone payload with NO source identity, schedule, approval,
+ * submission, or attempt metadata. Fails closed if keys/chunks cannot be safely verified.
+ */
+export function prepareClonedTestDraft(params: {
+  sourceTest: Test | null | undefined;
+  answerKeyDoc?: TestAnswerKeyDoc | null;
+  loadedChunks?: Array<{ chunkIndex?: number; questions?: Question[] }>;
+  loadedQuestions?: Question[];
+  viewerUid: string | null | undefined;
+  fallbackTeacherName?: string;
+}): PrepareClonedTestResult {
+  const hydrated = hydrateAndValidateOwnedTestQuestions({
+    ...params,
+    actionLabel: 'copy'
+  });
+  if (!hydrated.ok) {
+    return hydrated;
+  }
+
+  const sourceTest = params.sourceTest as Test;
+
   // A cloned test is a NEW official draft, so apply the fixed +1 / -0.33 / Option E = 0 scheme
   // while leaving the source test completely untouched.
-  const fixedScheme = applyOfficialFixedMarkingScheme(clonedQuestions);
+  const fixedScheme = applyOfficialFixedMarkingScheme(hydrated.questions);
 
   return {
     ok: true,
     draft: {
       title: formatClonedTestTitle(sourceTest.title),
       description: String(sourceTest.description || '').trim(),
-      category,
+      category: hydrated.category,
       subject: String(sourceTest.subject || '').trim() || 'General Studies',
       topic: String(sourceTest.topic || '').trim() || 'General Topic',
-      durationMinutes,
+      durationMinutes: hydrated.durationMinutes,
       totalQuestions: fixedScheme.totalQuestions,
       maxMarks: fixedScheme.maxMarks,
       marksPerCorrect: fixedScheme.marksPerCorrect,

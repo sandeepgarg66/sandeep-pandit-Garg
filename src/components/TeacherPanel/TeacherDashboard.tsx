@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   BookOpen,
   PlusCircle,
@@ -57,11 +57,22 @@ import {
   testNeedsAnswerKeyFetchForClone,
   testNeedsChunkFetchForClone
 } from '../../lib/testClone';
+import {
+  DRAFT_MAX_DURATION_MINUTES,
+  DRAFT_MIN_DURATION_MINUTES,
+  canTeacherEditDraftRow,
+  extractDraftConcurrencyToken,
+  hasQuestionSnapshotDiverged,
+  prepareEditableDraftState,
+  validateDraftFormInputs,
+  type DraftConcurrencyToken
+} from '../../lib/draftEdit';
 
 export const TeacherDashboard: React.FC = () => {
   const {
     tests,
     createTest,
+    updateDraftTest,
     deleteTest,
     questions,
     addQuestion,
@@ -78,18 +89,29 @@ export const TeacherDashboard: React.FC = () => {
   const [testCategory, setTestCategory] = useState<TestCategory>('Daily Test');
   const [testSubject, setTestSubject] = useState('Indian Polity & Governance');
   const [testTopic, setTestTopic] = useState('Constitutional Bodies');
-  const [testDuration, setTestDuration] = useState(15);
+  const [testDuration, setTestDuration] = useState<string>('15');
   const [testCreatedNotice, setTestCreatedNotice] = useState<SubmittedAssessmentSummary | null>(null);
   const [draftSavedNotice, setDraftSavedNotice] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSavingTest, setIsSavingTest] = useState(false);
+  const isSavingTestRef = useRef(false);
+  const [showDiscardNewTestModal, setShowDiscardNewTestModal] = useState(false);
 
-  // Copy Test / Clone Draft state (no Firestore writes occur until explicit Save Draft)
+  // Editor Mode: distinguishes New Assessment vs unsaved Copy Draft vs editing an existing saved Draft
   const [copyingTestId, setCopyingTestId] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
   const [isCloneDraft, setIsCloneDraft] = useState(false);
   const [cloneSourceTitle, setCloneSourceTitle] = useState<string | null>(null);
   const [clonedQuestionMap, setClonedQuestionMap] = useState<Map<string, Question>>(() => new Map());
+
+  // Existing saved Draft edit state (updates the SAME test ID inside a Firestore transaction)
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editingDraftTitle, setEditingDraftTitle] = useState<string | null>(null);
+  const [editingDraftConcurrency, setEditingDraftConcurrency] = useState<DraftConcurrencyToken | null>(null);
+  const [editDraftLoadingId, setEditDraftLoadingId] = useState<string | null>(null);
+  const [editDraftError, setEditDraftError] = useState<string | null>(null);
+  const isEditingDraft = editingDraftId !== null;
+  const isCatalogActionBusy = copyingTestId !== null || editDraftLoadingId !== null;
 
   // Question Selection State for Create Assessment Form
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
@@ -151,26 +173,81 @@ export const TeacherDashboard: React.FC = () => {
     return Array.from(set);
   }, [myQuestions]);
 
-  // Filtered Questions for Selection
-  const filteredMyQuestions = useMemo(() => {
-    return myQuestions.filter(q => {
-      const matchSearch = questionSearchQuery.trim() === '' ||
-        q.statement.toLowerCase().includes(questionSearchQuery.toLowerCase()) ||
-        q.topic?.toLowerCase().includes(questionSearchQuery.toLowerCase());
+  // Map of current Question Bank entries by ID for fast lookup
+  const myQuestionBankMap = useMemo(() => {
+    const map = new Map<string, Question>();
+    myQuestions.forEach(q => map.set(q.id, q));
+    return map;
+  }, [myQuestions]);
+
+  // Helper returning the exact effective Question shown & saved (prefers saved snapshot over modified bank entry)
+  const getEffectiveQuestionById = (qId: string): Question | undefined =>
+    clonedQuestionMap.get(qId) || myQuestionBankMap.get(qId);
+
+  // Authoritative list for Card 2 picker: saved snapshots for matching IDs (never misleading bank overrides)
+  // plus any saved snapshots whose ID was removed from the bank, while still allowing adding new bank entries.
+  const displayedQuestionEntries = useMemo(() => {
+    const seen = new Set<string>();
+    const entries: Array<{
+      question: Question;
+      isSavedSnapshot: boolean;
+      removedFromBank: boolean;
+      bankModified: boolean;
+    }> = [];
+
+    const matchesFilters = (q: Question) => {
+      const qSearch = questionSearchQuery.trim().toLowerCase();
+      const matchSearch =
+        qSearch === '' ||
+        q.statement.toLowerCase().includes(qSearch) ||
+        q.topic?.toLowerCase().includes(qSearch);
       const matchSubject = questionSubjectFilter === 'All' || q.subject === questionSubjectFilter;
       const matchDiff = questionDifficultyFilter === 'All' || q.difficulty === questionDifficultyFilter;
       return matchSearch && matchSubject && matchDiff;
+    };
+
+    // First show saved snapshot entries that were removed from the bank (so teachers can inspect/remove/re-select them)
+    clonedQuestionMap.forEach((snapshot, id) => {
+      if (!myQuestionBankMap.has(id) && matchesFilters(snapshot)) {
+        seen.add(id);
+        entries.push({
+          question: snapshot,
+          isSavedSnapshot: true,
+          removedFromBank: true,
+          bankModified: false
+        });
+      }
     });
-  }, [myQuestions, questionSearchQuery, questionSubjectFilter, questionDifficultyFilter]);
+
+    // Then show bank entries, substituting the saved snapshot whenever this draft holds one
+    myQuestions.forEach(bankQ => {
+      if (seen.has(bankQ.id)) return;
+      const snapshot = clonedQuestionMap.get(bankQ.id);
+      const effectiveQ = snapshot || bankQ;
+      if (!matchesFilters(effectiveQ)) return;
+      seen.add(bankQ.id);
+      entries.push({
+        question: effectiveQ,
+        isSavedSnapshot: Boolean(snapshot),
+        removedFromBank: false,
+        bankModified: Boolean(snapshot && hasQuestionSnapshotDiverged(snapshot, bankQ))
+      });
+    });
+
+    return entries;
+  }, [myQuestions, myQuestionBankMap, clonedQuestionMap, questionSearchQuery, questionSubjectFilter, questionDifficultyFilter]);
+
+  const filteredMyQuestions = useMemo(
+    () => displayedQuestionEntries.map(e => e.question),
+    [displayedQuestionEntries]
+  );
 
   // Selected Question Objects (preserve cloned snapshots & exact order even if absent/edited in bank)
   const selectedQuestionObjects = useMemo(() => {
-    const bankMap = new Map<string, Question>();
-    myQuestions.forEach(q => bankMap.set(q.id, q));
     return selectedQuestionIds
-      .map(id => clonedQuestionMap.get(id) || bankMap.get(id))
+      .map(id => clonedQuestionMap.get(id) || myQuestionBankMap.get(id))
       .filter((q): q is Question => Boolean(q));
-  }, [myQuestions, clonedQuestionMap, selectedQuestionIds]);
+  }, [myQuestionBankMap, clonedQuestionMap, selectedQuestionIds]);
 
   // Fixed official marking scheme for all new papers: +1 / -0.33 / Option E = 0, maxMarks = question count
   const fixedPreview = applyOfficialFixedMarkingScheme(selectedQuestionObjects);
@@ -212,23 +289,62 @@ export const TeacherDashboard: React.FC = () => {
     setTestCategory('Daily Test');
     setTestSubject('Indian Polity & Governance');
     setTestTopic('Constitutional Bodies');
-    setTestDuration(15);
+    setTestDuration('15');
     setSelectedQuestionIds([]);
     setIsCloneDraft(false);
     setCloneSourceTitle(null);
+    setEditingDraftId(null);
+    setEditingDraftTitle(null);
+    setEditingDraftConcurrency(null);
     setClonedQuestionMap(new Map());
     setValidationError(null);
   };
 
-  const handleCancelCloneDraft = () => {
+  const hasUnsavedEditorSession =
+    isEditingDraft ||
+    isCloneDraft ||
+    Boolean(testTitle.trim()) ||
+    Boolean(testDescription.trim()) ||
+    selectedQuestionIds.length > 0;
+
+  const handleStartCreateNewTest = () => {
+    if (isSavingTest || isSavingTestRef.current || isCatalogActionBusy) return;
+    if (hasUnsavedEditorSession) {
+      setShowDiscardNewTestModal(true);
+      return;
+    }
     resetTestForm();
     setDraftSavedNotice(null);
     setTestCreatedNotice(null);
+    setEditDraftError(null);
+    setCopyError(null);
+    setActiveTab('create-test');
+  };
+
+  const handleConfirmDiscardAndCreateNew = () => {
+    if (isSavingTest || isSavingTestRef.current || isCatalogActionBusy) return;
+    setShowDiscardNewTestModal(false);
+    resetTestForm();
+    setDraftSavedNotice(null);
+    setTestCreatedNotice(null);
+    setEditDraftError(null);
+    setCopyError(null);
+    setActiveTab('create-test');
+  };
+
+  const handleCancelEditorMode = () => {
+    resetTestForm();
+    setDraftSavedNotice(null);
+    setTestCreatedNotice(null);
+    setEditDraftError(null);
+    setCopyError(null);
     setActiveTab('tests');
   };
 
   const handleCopyTest = async (sourceTest: Test) => {
+    if (isCatalogActionBusy) return;
     setCopyError(null);
+    setEditDraftError(null);
     setValidationError(null);
     setDraftSavedNotice(null);
     setTestCreatedNotice(null);
@@ -283,11 +399,14 @@ export const TeacherDashboard: React.FC = () => {
       setTestCategory(draft.category);
       setTestSubject(draft.subject);
       setTestTopic(draft.topic);
-      setTestDuration(draft.durationMinutes);
+      setTestDuration(String(draft.durationMinutes));
       setClonedQuestionMap(snapshotMap);
       setSelectedQuestionIds(draft.questions.map(q => q.id));
       setIsCloneDraft(true);
       setCloneSourceTitle(sourceTest.title);
+      setEditingDraftId(null);
+      setEditingDraftTitle(null);
+      setEditingDraftConcurrency(null);
       setQuestionSearchQuery('');
       setQuestionSubjectFilter('All');
       setQuestionDifficultyFilter('All');
@@ -301,7 +420,95 @@ export const TeacherDashboard: React.FC = () => {
     }
   };
 
+  const handleEditDraft = async (sourceTest: Test) => {
+    if (isCatalogActionBusy) return;
+    setEditDraftError(null);
+    setCopyError(null);
+    setValidationError(null);
+    setDraftSavedNotice(null);
+    setTestCreatedNotice(null);
+
+    if (!currentTeacherUid) {
+      setEditDraftError('Authentication required: कृपया ड्राफ्ट खोलने के लिए साइन इन करें।');
+      return;
+    }
+
+    if (sourceTest.createdBy !== currentTeacherUid) {
+      setEditDraftError('Access Denied: आप केवल अपने स्वयं के बनाए हुए ड्राफ्ट ही संपादित कर सकते हैं।');
+      return;
+    }
+
+    if (sourceTest.status !== 'Draft') {
+      setEditDraftError(
+        `यह टेस्ट अब Draft स्थिति में नहीं है (वर्तमान स्थिति: ${sourceTest.status})। केवल अन-सबमिटेड ड्राफ्ट ही संपादित किए जा सकते हैं।`
+      );
+      return;
+    }
+
+    setEditDraftLoadingId(sourceTest.id);
+    try {
+      // Reuse clone hydration logic safely WITHOUT copying or mutating the draft
+      const needsChunks = testNeedsChunkFetchForClone(sourceTest);
+      let loadedQuestions: Question[] | undefined;
+      if (needsChunks) {
+        loadedQuestions = await fetchTestCandidateChunks(sourceTest.id, { allowCacheFallback: false });
+      }
+
+      const effectiveForKeyCheck: Pick<Test, 'questions'> = loadedQuestions
+        ? { questions: loadedQuestions }
+        : sourceTest;
+      const needsKeyFetch = needsChunks || testNeedsAnswerKeyFetchForClone(effectiveForKeyCheck);
+      let answerKeyDoc: TestAnswerKeyDoc | null | undefined = undefined;
+      if (needsKeyFetch) {
+        answerKeyDoc = await fetchTeacherTestAnswerKeyById(sourceTest.id);
+      }
+
+      const prepared = prepareEditableDraftState({
+        sourceTest,
+        answerKeyDoc,
+        loadedQuestions,
+        viewerUid: currentTeacherUid,
+        fallbackTeacherName: firebaseUser?.displayName || 'Faculty Educator'
+      });
+
+      if (!prepared.ok) {
+        setEditDraftError(prepared.error);
+        return;
+      }
+
+      const draft = prepared.draft;
+      const snapshotMap = new Map<string, Question>();
+      draft.questions.forEach(q => snapshotMap.set(q.id, q));
+
+      // Preload exact original draft snapshots, order, metadata, ID, and concurrency token
+      setTestTitle(draft.title);
+      setTestDescription(draft.description);
+      setTestCategory(draft.category);
+      setTestSubject(draft.subject);
+      setTestTopic(draft.topic);
+      setTestDuration(String(draft.durationMinutes));
+      setClonedQuestionMap(snapshotMap);
+      setSelectedQuestionIds(draft.questions.map(q => q.id));
+      setIsCloneDraft(false);
+      setCloneSourceTitle(null);
+      setEditingDraftId(draft.id);
+      setEditingDraftTitle(draft.title);
+      setEditingDraftConcurrency(draft.concurrencyToken);
+      setQuestionSearchQuery('');
+      setQuestionSubjectFilter('All');
+      setQuestionDifficultyFilter('All');
+      setExpandedPreviewQId(null);
+      setActiveTab('create-test');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Unable to load draft questions or private answer keys.';
+      setEditDraftError(`ड्राफ्ट सुरक्षित रूप से खोला नहीं जा सका (Edit Draft failed safely): ${detail}`);
+    } finally {
+      setEditDraftLoadingId(null);
+    }
+  };
+
   const saveTestWithStatus = async (targetStatus: 'Draft' | 'Pending Approval') => {
+    if (isSavingTest || isSavingTestRef.current) return;
     setValidationError(null);
     setDraftSavedNotice(null);
     setTestCreatedNotice(null);
@@ -311,15 +518,18 @@ export const TeacherDashboard: React.FC = () => {
       return;
     }
 
-    if (!testTitle.trim()) {
-      setValidationError('Test Title is required.');
+    const fieldCheck = validateDraftFormInputs({
+      title: testTitle,
+      description: testDescription,
+      subject: testSubject,
+      topic: testTopic,
+      durationMinutes: testDuration
+    });
+    if (!fieldCheck.valid) {
+      setValidationError(fieldCheck.error);
       return;
     }
-
-    if (!Number.isFinite(Number(testDuration)) || Number(testDuration) <= 0) {
-      setValidationError('कृपया टेस्ट की समय-सीमा 0 मिनट से अधिक दर्ज करें। (Duration must be greater than 0 minutes.)');
-      return;
-    }
+    const validatedDuration = fieldCheck.durationMinutes;
 
     if (selectedQuestionObjects.length === 0) {
       setValidationError('Question Bank Selection Required: You must select at least 1 question from your Question Bank to create a test.');
@@ -363,15 +573,59 @@ export const TeacherDashboard: React.FC = () => {
       maxMarks: normalizedNewPaper.maxMarks
     };
 
+    isSavingTestRef.current = true;
     setIsSavingTest(true);
     try {
+      if (editingDraftId) {
+        // Atomic in-place UPDATE of the SAME Draft ID (never creates a duplicate test)
+        const updatedDraft = await updateDraftTest({
+          testId: editingDraftId,
+          targetStatus,
+          expectedConcurrency: editingDraftConcurrency,
+          draftPayload: {
+            title: testTitle.trim(),
+            description: testDescription.trim(),
+            category: testCategory,
+            subject: testSubject.trim(),
+            topic: testTopic.trim(),
+            durationMinutes: validatedDuration,
+            questions: normalizedNewPaper.questions
+          }
+        });
+
+        const summary = resolveSubmittedAssessmentSummary(updatedDraft, submittedFallback);
+
+        if (targetStatus === 'Draft') {
+          // Stay synced with the latest server revision so subsequent edits/saves succeed cleanly
+          setEditingDraftTitle(updatedDraft.title);
+          setEditingDraftConcurrency(extractDraftConcurrencyToken(updatedDraft));
+          const refreshedMap = new Map<string, Question>();
+          updatedDraft.questions.forEach(q => refreshedMap.set(q.id, q));
+          setClonedQuestionMap(refreshedMap);
+          setSelectedQuestionIds(updatedDraft.questions.map(q => q.id));
+          setDraftSavedNotice(
+            `बदलाव उसी ड्राफ्ट में सुरक्षित सहेजे गए (${summary.totalQuestions} Qs, ${summary.maxMarks} M)। यह अभी Draft है और विद्यार्थियों के लिए प्रकाशित नहीं है।`
+          );
+        } else {
+          // Submitted for Admin Approval: clear edit mode so the row is no longer draft-editable
+          setTestCreatedNotice(summary);
+          resetTestForm();
+          setTimeout(() => {
+            setTestCreatedNotice(null);
+            setDraftSavedNotice(null);
+            setActiveTab('tests');
+          }, 2200);
+        }
+        return;
+      }
+
       const savedTest = await createTest({
         title: testTitle.trim(),
         description: testDescription.trim(),
         category: testCategory,
         subject: testSubject.trim(),
         topic: testTopic.trim(),
-        durationMinutes: Number(testDuration),
+        durationMinutes: validatedDuration,
         totalQuestions: normalizedNewPaper.totalQuestions,
         maxMarks: normalizedNewPaper.maxMarks,
         marksPerCorrect: normalizedNewPaper.marksPerCorrect,
@@ -400,17 +654,19 @@ export const TeacherDashboard: React.FC = () => {
         setActiveTab('tests');
       }, 2200);
     } catch (err) {
+      // Preserve complete form state on failure so teacher can retry or cancel safely
       setValidationError(
         err instanceof Error ? err.message : 'टेस्ट सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
       );
     } finally {
+      isSavingTestRef.current = false;
       setIsSavingTest(false);
     }
   };
 
   const handleCreateTestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await saveTestWithStatus(isCloneDraft ? 'Draft' : 'Pending Approval');
+    await saveTestWithStatus(isCloneDraft || isEditingDraft ? 'Draft' : 'Pending Approval');
   };
 
   const handleAddQuestionSubmit = async (e: React.FormEvent) => {
@@ -501,8 +757,10 @@ export const TeacherDashboard: React.FC = () => {
             <span>AI Question Generator</span>
           </button>
           <button
-            onClick={() => setActiveTab('create-test')}
-            className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-slate-950 font-bold text-xs shadow transition flex items-center justify-center gap-1.5 cursor-pointer min-h-[40px]"
+            type="button"
+            onClick={handleStartCreateNewTest}
+            disabled={isSavingTest || isCatalogActionBusy}
+            className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#FF8C32] hover:bg-orange-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs shadow transition flex items-center justify-center gap-1.5 cursor-pointer min-h-[40px]"
           >
             <PlusCircle className="w-4 h-4 shrink-0" />
             <span>Create New Test</span>
@@ -558,7 +816,13 @@ export const TeacherDashboard: React.FC = () => {
           }`}
         >
           <PlusCircle className="w-3.5 h-3.5 text-[#FF8C32]" />
-          <span>Create Assessment Form</span>
+          <span>
+            {isEditingDraft
+              ? 'Edit Saved Draft'
+              : isCloneDraft
+              ? 'Copy Draft (Unsaved)'
+              : 'Create Assessment Form'}
+          </span>
         </button>
         <button
           onClick={() => setActiveTab('ai-bulk-import')}
@@ -612,6 +876,26 @@ export const TeacherDashboard: React.FC = () => {
                 onClick={() => setCopyError(null)}
                 className="p-1 rounded text-rose-200/80 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
                 aria-label="Dismiss copy error"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {editDraftError && (
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold flex items-start justify-between gap-3"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-words">{editDraftError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditDraftError(null)}
+                className="p-1 rounded text-rose-200/80 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
+                aria-label="Dismiss draft edit error"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -740,10 +1024,27 @@ export const TeacherDashboard: React.FC = () => {
                           </td>
                           <td className="px-5 py-3.5 text-right whitespace-nowrap">
                             <div className="inline-flex items-center justify-end gap-1.5">
+                              {canTeacherEditDraftRow(t, currentTeacherUid) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditDraft(t)}
+                                  disabled={isCatalogActionBusy}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-[11px] font-bold transition disabled:opacity-50 cursor-pointer"
+                                  title="Edit Draft / ड्राफ्ट खोलें"
+                                  aria-label={`Edit Draft / ड्राफ्ट खोलें: ${t.title}`}
+                                >
+                                  {editDraftLoadingId === t.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                  ) : (
+                                    <Edit className="w-3.5 h-3.5 shrink-0" />
+                                  )}
+                                  <span>Edit Draft / ड्राफ्ट खोलें</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleCopyTest(t)}
-                                disabled={copyingTestId !== null}
+                                disabled={isCatalogActionBusy}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] text-[11px] font-bold transition disabled:opacity-50 cursor-pointer"
                                 title="Copy Test / टेस्ट की कॉपी बनाएं"
                                 aria-label={`Copy Test / टेस्ट की कॉपी बनाएं: ${t.title}`}
@@ -787,35 +1088,58 @@ export const TeacherDashboard: React.FC = () => {
           {/* Card 1: Test Metadata & Configuration */}
           <div className="glass-card p-6 sm:p-8 rounded-3xl border border-white/10 space-y-6">
             <div className="border-b border-white/5 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="font-heading font-bold text-lg text-white">
-                  {isCloneDraft ? 'Edit Copied Assessment Draft / कॉपी ड्राफ्ट संपादित करें' : 'Create New Assessment Configuration'}
+              <div className="min-w-0">
+                <h3 className="font-heading font-bold text-lg text-white break-words">
+                  {isEditingDraft
+                    ? 'Edit Saved Draft / सहेजा गया ड्राफ्ट संपादित करें'
+                    : isCloneDraft
+                    ? 'New Copied Draft (Unsaved Copy) / कॉपी ड्राफ्ट'
+                    : 'Create New Assessment Configuration'}
                 </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  {isCloneDraft
+                <p className="text-xs text-slate-400 mt-0.5 break-words">
+                  {isEditingDraft
+                    ? 'Changes update this exact Draft ID in place. Submit for Admin Approval only when ready.'
+                    : isCloneDraft
                     ? 'Review and edit the cloned draft below. Nothing is saved to Firestore until you explicitly click Save Draft.'
                     : 'Configure test information, syllabus parameters, and select questions from your verified Question Bank.'}
                 </p>
               </div>
-              {isCloneDraft && (
-                <button
-                  type="button"
-                  onClick={handleCancelCloneDraft}
-                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition shrink-0 cursor-pointer"
-                >
-                  Cancel Copy / रद्द करें
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleCancelEditorMode}
+                disabled={isSavingTest}
+                className="w-full sm:w-auto px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition shrink-0 disabled:opacity-40 cursor-pointer"
+              >
+                {isEditingDraft
+                  ? 'Cancel / Back to Catalog / रद्द करें'
+                  : isCloneDraft
+                  ? 'Cancel Copy / रद्द करें'
+                  : 'Back to My Tests / वापस जाएं'}
+              </button>
             </div>
+
+            {isEditingDraft && editingDraftId && (
+              <div className="p-4 rounded-xl bg-indigo-500/15 border border-indigo-400/35 text-indigo-100 text-xs flex items-start gap-2.5">
+                <Edit className="w-4 h-4 shrink-0 mt-0.5 text-indigo-300" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-bold break-words">
+                    Editing Existing Draft: “{editingDraftTitle || testTitle}” — मौजूदा ड्राफ्ट संपादन
+                  </p>
+                  <p className="text-[11px] text-indigo-100/80 break-words">
+                    Draft ID: <span className="font-mono">{editingDraftId}</span> • <strong>Save Changes</strong> updates this same Draft ID in place. <strong>Submit for Admin Approval</strong> moves this same ID to Pending Approval (no duplicate test created).
+                  </p>
+                </div>
+              </div>
+            )}
 
             {isCloneDraft && cloneSourceTitle && (
               <div className="p-4 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs flex items-start gap-2.5">
                 <Copy className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
                 <div className="space-y-0.5 min-w-0">
-                  <p className="font-bold">
+                  <p className="font-bold break-words">
                     Unsaved Draft Copy of “{cloneSourceTitle}” — टेस्ट की कॉपी ड्राफ्ट (अभी सहेजी नहीं गई है)
                   </p>
-                  <p className="text-[11px] text-amber-100/80">
+                  <p className="text-[11px] text-amber-100/80 break-words">
                     The original test, its schedule, approval status, and student records are untouched. Click <strong>Save Draft</strong> below to store a brand-new unpublished Draft copy.
                   </p>
                 </div>
@@ -925,11 +1249,15 @@ export const TeacherDashboard: React.FC = () => {
                 </label>
                 <input
                   type="number"
-                  min={5}
-                  max={180}
+                  min={DRAFT_MIN_DURATION_MINUTES}
+                  max={DRAFT_MAX_DURATION_MINUTES}
+                  step={1}
                   required
                   value={testDuration}
-                  onChange={(e) => setTestDuration(Number(e.target.value))}
+                  onChange={(e) => {
+                    setTestDuration(e.target.value);
+                    setValidationError(null);
+                  }}
                   className="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs sm:text-sm focus:border-[#FF8C32] outline-none"
                 />
               </div>
@@ -1044,8 +1372,8 @@ export const TeacherDashboard: React.FC = () => {
               </div>
             </div>
 
-            {/* Questions List from Teacher's Bank */}
-            {myQuestions.length === 0 ? (
+            {/* Questions List from Teacher's Bank + Saved Draft/Copy Snapshots */}
+            {myQuestions.length === 0 && clonedQuestionMap.size === 0 ? (
               <div className="p-8 text-center rounded-2xl bg-white/[0.02] border border-white/5 space-y-3">
                 <HelpCircle className="w-10 h-10 text-slate-500 mx-auto" />
                 <h4 className="font-heading font-bold text-sm text-white">Your Question Bank is Empty</h4>
@@ -1060,13 +1388,14 @@ export const TeacherDashboard: React.FC = () => {
                   Open MCQ Builder (Manual)
                 </button>
               </div>
-            ) : filteredMyQuestions.length === 0 ? (
+            ) : displayedQuestionEntries.length === 0 ? (
               <div className="p-6 text-center text-slate-400 text-xs">
                 No questions match your current search and filter criteria.
               </div>
             ) : (
               <div className="space-y-3 max-h-[460px] overflow-y-auto pr-1 custom-scrollbar">
-                {filteredMyQuestions.map((q, idx) => {
+                {displayedQuestionEntries.map((entry, idx) => {
+                  const q = entry.question;
                   const isSelected = selectedQuestionIds.includes(q.id);
                   const isExpanded = expandedPreviewQId === q.id;
 
@@ -1094,10 +1423,25 @@ export const TeacherDashboard: React.FC = () => {
                           )}
                         </button>
 
-                        {/* Question Content */}
+                        {/* Question Content (always renders the exact saved snapshot when present) */}
                         <div className="flex-1 min-w-0 space-y-1.5">
                           <div className="flex flex-wrap items-center gap-2 text-[10px]">
                             <span className="font-mono text-slate-400 font-bold">#{idx + 1}</span>
+                            {entry.isSavedSnapshot && (
+                              <span className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 font-bold">
+                                Saved Snapshot / सहेजा गया संस्करण
+                              </span>
+                            )}
+                            {entry.removedFromBank && (
+                              <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-200 border border-rose-400/30 font-bold">
+                                Removed from Bank / बैंक से हटाया गया
+                              </span>
+                            )}
+                            {entry.bankModified && (
+                              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30 font-bold">
+                                Changed in Bank — Showing Saved Version
+                              </span>
+                            )}
                             <span className="px-2 py-0.5 rounded bg-white/5 text-slate-300 font-semibold">{q.subject}</span>
                             <span className="text-slate-500">•</span>
                             <span className="text-slate-400">{q.topic}</span>
@@ -1220,65 +1564,188 @@ export const TeacherDashboard: React.FC = () => {
               </div>
             </div>
 
-            {/* Selected Questions Chip Tray with Remove Button */}
+            {/* Selected Questions Exact Preview Tray (shows exact version that will be saved) */}
             {selectedQuestionObjects.length > 0 && (
-              <div className="space-y-2">
-                <span className="text-xs font-bold text-slate-300">
-                  Attached Questions ({selectedQuestionObjects.length}):
-                </span>
-                <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
-                  {selectedQuestionObjects.map((q, idx) => (
-                    <div
-                      key={q.id}
-                      className="px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 flex items-center gap-2 text-xs text-slate-200"
-                    >
-                      <span className="w-5 h-5 rounded-full bg-[#FF8C32]/20 text-[#FF8C32] font-mono text-[10px] font-bold flex items-center justify-center shrink-0">
-                        {idx + 1}
-                      </span>
-                      <span className="max-w-[180px] sm:max-w-xs truncate">{q.statement}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold shrink-0">
-                        +{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveSelectedQuestion(q.id)}
-                        className="p-0.5 rounded text-slate-400 hover:text-rose-400 transition cursor-pointer"
-                        title="Remove question from test"
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-300">
+                    Attached Questions — Exact Save Preview ({selectedQuestionObjects.length}):
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    Click any question to preview its options, key & explanation.
+                  </span>
+                </div>
+                <div className="space-y-2 max-h-80 overflow-y-auto custom-scrollbar pr-1">
+                  {selectedQuestionObjects.map((q, idx) => {
+                    const isSavedSnap = clonedQuestionMap.has(q.id);
+                    const bankMatch = myQuestionBankMap.get(q.id);
+                    const isRemoved = isSavedSnap && !bankMatch;
+                    const isDiverged = isSavedSnap && hasQuestionSnapshotDiverged(q, bankMatch);
+                    const isPreviewOpen = expandedPreviewQId === `attached:${q.id}`;
+                    const effectiveQ = getEffectiveQuestionById(q.id) || q;
+
+                    return (
+                      <div
+                        key={q.id}
+                        className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-2 text-xs text-slate-200"
                       >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedPreviewQId(isPreviewOpen ? null : `attached:${q.id}`)
+                            }
+                            className="flex-1 min-w-0 text-left flex items-start gap-2 cursor-pointer"
+                          >
+                            <span className="w-5 h-5 rounded-full bg-[#FF8C32]/20 text-[#FF8C32] font-mono text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                              {idx + 1}
+                            </span>
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="font-semibold text-white break-words">
+                                {effectiveQ.statement}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono font-bold">
+                                  +{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 font-mono font-bold">
+                                  Key: {effectiveQ.correctAnswer}
+                                </span>
+                                {isSavedSnap ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 font-bold">
+                                    Saved Snapshot
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded bg-white/10 text-slate-300 font-semibold">
+                                    Bank Question
+                                  </span>
+                                )}
+                                {isRemoved && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-200 font-bold">
+                                    Removed from Bank
+                                  </span>
+                                )}
+                                {isDiverged && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 font-bold">
+                                    Changed in Bank
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPreviewQId(isPreviewOpen ? null : `attached:${q.id}`)
+                              }
+                              className="p-1 rounded text-slate-400 hover:text-white transition cursor-pointer"
+                              title="Preview question snapshot"
+                              aria-label={`Preview question #${idx + 1}`}
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSelectedQuestion(q.id)}
+                              className="p-1 rounded text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                              title="Remove question from test"
+                              aria-label={`Remove question #${idx + 1}`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isPreviewOpen && (
+                          <div className="pt-2 border-t border-white/10 space-y-2 text-[11px]">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                              {(['A', 'B', 'C', 'D'] as const).map(optKey => {
+                                const isCorrect = effectiveQ.correctAnswer === optKey;
+                                return (
+                                  <div
+                                    key={optKey}
+                                    className={`p-2 rounded-lg border flex items-start gap-2 ${
+                                      isCorrect
+                                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 font-medium'
+                                        : 'bg-slate-900/60 border-white/5 text-slate-300'
+                                    }`}
+                                  >
+                                    <span className="font-mono font-bold shrink-0">{optKey}.</span>
+                                    <span className="break-words flex-1">{effectiveQ.options[optKey]}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {effectiveQ.explanation && (
+                              <div className="p-2.5 rounded-lg bg-slate-900/80 border border-white/10 text-slate-300">
+                                <span className="font-bold text-[#FF8C32] uppercase text-[10px]">
+                                  Saved Explanation:{' '}
+                                </span>
+                                <span className="break-words">{effectiveQ.explanation}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
 
             {/* Submit Action Bar */}
-            <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4">
-              <div className="text-xs text-slate-400">
+            <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
+              <div className="text-xs text-slate-400 min-w-0">
                 {selectedQuestionIds.length === 0 ? (
-                  <span className="text-amber-400 flex items-center gap-1.5">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>Please select at least 1 question from your Question Bank above to enable saving.</span>
+                  <span className="text-amber-400 flex items-start sm:items-center gap-1.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+                    <span className="break-words">Please select at least 1 question from your Question Bank above to enable saving.</span>
+                  </span>
+                ) : isEditingDraft ? (
+                  <span className="text-indigo-200 flex items-start sm:items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+                    <span className="break-words">Editing Draft <strong className="font-mono">{editingDraftId}</strong>. Save Changes stays Draft; Submit moves it to Pending Approval.</span>
                   </span>
                 ) : isCloneDraft ? (
-                  <span className="text-amber-300 flex items-center gap-1.5">
-                    <CheckCircle className="w-4 h-4 shrink-0" />
-                    <span>Ready to save as a new unpublished <strong>Draft</strong> copy (not visible to students or admin queue).</span>
+                  <span className="text-amber-300 flex items-start sm:items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+                    <span className="break-words">Ready to save as a new unpublished <strong>Draft</strong> copy (not visible to students or admin queue).</span>
                   </span>
                 ) : (
-                  <span className="text-emerald-400 flex items-center gap-1.5">
-                    <CheckCircle className="w-4 h-4 shrink-0" />
-                    <span>Test is valid. Save as Draft or submit into Pending Approval review queue.</span>
+                  <span className="text-emerald-400 flex items-start sm:items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+                    <span className="break-words">Test is valid. Save as Draft or submit into Pending Approval review queue.</span>
                   </span>
                 )}
               </div>
 
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
-                {isCloneDraft ? (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto shrink-0">
+                {isEditingDraft ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isSavingTest || selectedQuestionIds.length === 0}
+                      onClick={() => saveTestWithStatus('Draft')}
+                      className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 font-bold text-sm transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {isSavingTest ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Save className="w-4 h-4 shrink-0" />}
+                      <span>Save Changes / बदलाव सहेजें</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingTest || selectedQuestionIds.length === 0}
+                      onClick={() => saveTestWithStatus('Pending Approval')}
+                      className="w-full sm:w-auto px-6 py-3.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-xl transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {isSavingTest ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Send className="w-4 h-4 fill-slate-950 shrink-0" />}
+                      <span>Submit for Admin Approval / अनुमोदन हेतु भेजें</span>
+                    </button>
+                  </>
+                ) : isCloneDraft ? (
                   <button
                     type="button"
-                    disabled={isSavingTest || selectedQuestionIds.length === 0 || !testTitle.trim()}
+                    disabled={isSavingTest || selectedQuestionIds.length === 0}
                     onClick={() => saveTestWithStatus('Draft')}
                     className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-xl transition flex items-center justify-center gap-2 cursor-pointer"
                   >
@@ -1289,7 +1756,7 @@ export const TeacherDashboard: React.FC = () => {
                   <>
                     <button
                       type="button"
-                      disabled={isSavingTest || selectedQuestionIds.length === 0 || !testTitle.trim()}
+                      disabled={isSavingTest || selectedQuestionIds.length === 0}
                       onClick={() => saveTestWithStatus('Draft')}
                       className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 font-bold text-sm transition flex items-center justify-center gap-2 cursor-pointer"
                     >
@@ -1298,7 +1765,7 @@ export const TeacherDashboard: React.FC = () => {
                     </button>
                     <button
                       type="submit"
-                      disabled={isSavingTest || selectedQuestionIds.length === 0 || !testTitle.trim()}
+                      disabled={isSavingTest || selectedQuestionIds.length === 0}
                       className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-xl transition flex items-center justify-center gap-2 cursor-pointer"
                     >
                       {isSavingTest ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4 fill-slate-950" />}
@@ -1846,6 +2313,53 @@ export const TeacherDashboard: React.FC = () => {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Discard Unsaved Changes Confirmation Modal (Create New Test guard) */}
+      {showDiscardNewTestModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="discard-new-test-title"
+        >
+          <div className="glass-panel w-full max-w-md rounded-2xl border border-amber-500/35 p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <h4 id="discard-new-test-title" className="font-heading font-bold text-base text-white">
+                  Discard unsaved changes & start a new test? / नया टेस्ट शुरू करें?
+                </h4>
+                <p className="text-xs text-slate-300 leading-relaxed break-words">
+                  {isEditingDraft
+                    ? `You are currently editing saved Draft “${editingDraftTitle || testTitle}”. Starting a new test will clear this editor without modifying the saved Draft.`
+                    : isCloneDraft
+                    ? `You have an unsaved Copy Draft of “${cloneSourceTitle || testTitle}”. Starting a new test will discard this unsaved copy.`
+                    : 'Your current form contains unsaved edits. Starting a new test will clear all entered fields and question selections.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDiscardNewTestModal(false);
+                  setActiveTab('create-test');
+                }}
+                className="w-full sm:w-auto px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
+              >
+                Keep Editing / संपादन जारी रखें
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDiscardAndCreateNew}
+                className="w-full sm:w-auto px-4 py-2 rounded-xl bg-[#FF8C32] hover:bg-orange-400 text-xs font-bold text-slate-950 cursor-pointer"
+              >
+                Discard & Start New / नया शुरू करें
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -101,6 +101,8 @@ export interface Test {
   rejectedAt?: string;
   rejectionReason?: string;
   submittedAt?: string;
+  updatedAt?: string;
+  draftVersion?: number;
   createdAt: string;
   questions: Question[];
   isDemo?: boolean;

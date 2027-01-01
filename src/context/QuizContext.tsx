@@ -44,6 +44,7 @@ import {
   updateDoc,
   deleteDoc,
   writeBatch,
+  runTransaction,
   onSnapshot,
   type UpdateData,
   type DocumentData
@@ -184,6 +185,13 @@ import {
   splitTestForPrivateAnswerKeys,
   validateCompletePrivateAnswerKeys
 } from '../lib/testAnswerKeys';
+import {
+  DraftEditError,
+  executeTransactionalDraftUpdate,
+  type DraftConcurrencyToken,
+  type DraftEditTargetStatus,
+  type DraftUpdatePayload
+} from '../lib/draftEdit';
 
 export interface AdminStudentItem {
   id: string;
@@ -339,6 +347,12 @@ interface QuizContextType {
   scheduleTest: (testId: string, startDate: string, endDate: string) => Promise<void>;
   archiveTest: (testId: string) => Promise<void>;
   updateTest: (testId: string, updatedData: Partial<Test>) => Promise<void>;
+  updateDraftTest: (params: {
+    testId: string;
+    targetStatus: DraftEditTargetStatus;
+    draftPayload: DraftUpdatePayload;
+    expectedConcurrency?: DraftConcurrencyToken | null;
+  }) => Promise<Test>;
   deleteTest: (testId: string) => Promise<void>;
 
   // Admin Specific Controls
@@ -4008,6 +4022,105 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     });
   };
 
+  const updateDraftTest = async (params: {
+    testId: string;
+    targetStatus: DraftEditTargetStatus;
+    draftPayload: DraftUpdatePayload;
+    expectedConcurrency?: DraftConcurrencyToken | null;
+  }): Promise<Test> => {
+    if (!hasApprovedEducatorAccess()) {
+      const msg = 'केवल सक्रिय और स्वीकृत शिक्षक या एडमिन ही ड्राफ्ट अपडेट या जमा कर सकते हैं। (Approved Teacher or Admin role required.)';
+      showActionBanner('error', msg);
+      throw new DraftEditError('UNAUTHORIZED', msg);
+    }
+
+    const currentUser = auth.currentUser;
+    if (!currentUser?.uid) {
+      const msg = 'Authentication required: कृपया ड्राफ्ट सहेजने या भेजने के लिए साइन इन करें।';
+      showActionBanner('error', msg);
+      throw new DraftEditError('UNAUTHENTICATED', msg);
+    }
+
+    const actorName = firebaseUser?.displayName || (verifiedRole === 'admin' ? 'Administrator' : 'Faculty Educator');
+
+    try {
+      const txResult = await executeTransactionalDraftUpdate({
+        testId: params.testId,
+        callerUid: currentUser.uid,
+        callerName: actorName,
+        targetStatus: params.targetStatus,
+        draftPayload: params.draftPayload,
+        expectedConcurrency: params.expectedConcurrency ?? null,
+        store: {
+          runTransaction: fn =>
+            runTransaction(db, async firestoreTx => {
+              return fn({
+                getTest: async id => {
+                  const snap = await firestoreTx.get(doc(db, 'tests', id));
+                  if (!snap.exists()) return null;
+                  const raw = { ...(snap.data() as Test), id: snap.id };
+                  return normalizeTestRecord(raw, { preserveStoredTotals: true });
+                },
+                getAnswerKey: async id => {
+                  const snap = await firestoreTx.get(doc(db, 'testAnswerKeys', id));
+                  if (!snap.exists()) return null;
+                  return snap.data() as TestAnswerKeyDoc;
+                },
+                getChunk: async (id, chunkId) => {
+                  const snap = await firestoreTx.get(doc(db, 'tests', id, 'candidateChunks', chunkId));
+                  if (!snap.exists()) return null;
+                  return snap.data() as import('../types/quiz').CandidateQuestionChunkDoc;
+                },
+                updateTest: (id, data) => {
+                  firestoreTx.update(
+                    doc(db, 'tests', id),
+                    stripUndefinedDeep(data) as UpdateData<DocumentData>
+                  );
+                },
+                setAnswerKey: (id, data) => {
+                  firestoreTx.set(doc(db, 'testAnswerKeys', id), stripUndefinedDeep(data));
+                },
+                setChunk: (id, chunkId, data) => {
+                  firestoreTx.set(
+                    doc(db, 'tests', id, 'candidateChunks', chunkId),
+                    stripUndefinedDeep(data)
+                  );
+                },
+                deleteChunk: (id, chunkId) => {
+                  firestoreTx.delete(doc(db, 'tests', id, 'candidateChunks', chunkId));
+                }
+              });
+            })
+        }
+      });
+
+      // Replace matching test record strictly in place (never append a duplicate)
+      setTests(prev => prev.map(t => (t.id === params.testId ? txResult.updatedTest : t)));
+
+      addAuditLog({
+        actor: getActorName(),
+        actorRole: verifiedRole === 'admin' || isCurrentUserVerifiedRootOwner() ? 'Admin' : 'Teacher',
+        action:
+          params.targetStatus === 'Pending Approval'
+            ? `Submitted Draft for Admin Approval: ${txResult.updatedTest.title}`
+            : `Updated Assessment Draft: ${txResult.updatedTest.title}`,
+        target: txResult.updatedTest.title,
+        status: 'Success'
+      });
+
+      return txResult.updatedTest;
+    } catch (err) {
+      if (err instanceof DraftEditError) {
+        showActionBanner('error', err.message);
+        throw err;
+      }
+      const detail = err instanceof Error ? err.message : 'Firestore transaction failed';
+      const friendly = `ड्राफ्ट अपडेट नहीं हो सका (${detail})। आपके बदलाव सुरक्षित हैं — कृपया पुनः प्रयास करें।`;
+      showActionBanner('error', friendly);
+      throw new Error(friendly);
+    }
+  };
+
   const deleteTest = async (testId: string) => {
     const existingTest = tests.find(t => t.id === testId);
     if (!existingTest) throw new Error('Test not found');
@@ -4650,6 +4763,7 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         archiveTest,
         deleteTest,
         updateTest,
+        updateDraftTest,
         allUsers,
         adminSdkConfigured,
         authMetadataMap,
