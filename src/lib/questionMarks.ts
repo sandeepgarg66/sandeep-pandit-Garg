@@ -1,6 +1,47 @@
 export const DEFAULT_QUESTION_MARKS = 1;
 export const MAX_QUESTION_MARKS = 1000;
 
+/**
+ * Fixed official marking scheme for all NEW official assessments:
+ * +1 mark per correct answer, exactly -0.33 marks per wrong answer (not 1/3),
+ * and 0 marks / 0 penalty for Option E or unanswered questions.
+ */
+export const OFFICIAL_NEW_TEST_MARKS_PER_CORRECT = 1;
+export const OFFICIAL_NEW_TEST_NEGATIVE_MARKS = 0.33;
+export const OFFICIAL_NEW_TEST_NEGATIVE_ENABLED = true;
+
+export interface FixedOfficialMarkingPayload<T> {
+  questions: Array<T & { marks: number }>;
+  totalQuestions: number;
+  maxMarks: number;
+  marksPerCorrect: number;
+  negativeMarkingEnabled: true;
+  negativeMarks: number;
+}
+
+/**
+ * Normalizes a NEW official paper's questions and test-level marking metadata to
+ * the fixed +1 / -0.33 / Option E = 0 scheme without mutating source objects.
+ */
+export function applyOfficialFixedMarkingScheme<T extends { marks?: unknown }>(
+  questions: ReadonlyArray<T> | null | undefined
+): FixedOfficialMarkingPayload<T> {
+  const list = Array.isArray(questions) ? questions : [];
+  const normalizedQuestions = list.map(q => ({
+    ...q,
+    marks: OFFICIAL_NEW_TEST_MARKS_PER_CORRECT
+  }));
+  const totalQuestions = normalizedQuestions.length;
+  return {
+    questions: normalizedQuestions,
+    totalQuestions,
+    maxMarks: roundMarks(totalQuestions * OFFICIAL_NEW_TEST_MARKS_PER_CORRECT),
+    marksPerCorrect: OFFICIAL_NEW_TEST_MARKS_PER_CORRECT,
+    negativeMarkingEnabled: OFFICIAL_NEW_TEST_NEGATIVE_ENABLED,
+    negativeMarks: OFFICIAL_NEW_TEST_NEGATIVE_MARKS
+  };
+}
+
 export function roundMarks(value: number): number {
   return Math.round(value * 100) / 100;
 }

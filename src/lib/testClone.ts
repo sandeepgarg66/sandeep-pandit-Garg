@@ -7,9 +7,8 @@ import type {
 } from '../types/quiz.ts';
 import {
   DEFAULT_QUESTION_MARKS,
-  calculateTestTotalMarks,
-  resolveQuestionMarks,
-  summarizeTestMarkingScheme
+  applyOfficialFixedMarkingScheme,
+  resolveQuestionMarks
 } from './questionMarks.ts';
 import { isValidMcqForPersistence } from './questionPersistence.ts';
 import {
@@ -304,20 +303,13 @@ export function prepareClonedTestDraft(params: {
   const rawDuration = Number(sourceTest.durationMinutes);
   const durationMinutes = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 15;
 
-  const negativeMarkingEnabled = Boolean(sourceTest.negativeMarkingEnabled);
-  const rawNeg = Number(sourceTest.negativeMarks);
-  const negativeMarks = negativeMarkingEnabled
-    ? Number.isFinite(rawNeg) && rawNeg >= 0
-      ? rawNeg
-      : 0
-    : 0;
-
   const category: TestCategory = ALLOWED_TEST_CATEGORIES.has(sourceTest.category)
     ? sourceTest.category
     : 'Daily Test';
 
-  const markingScheme = summarizeTestMarkingScheme(clonedQuestions, DEFAULT_QUESTION_MARKS);
-  const maxMarks = calculateTestTotalMarks(clonedQuestions);
+  // A cloned test is a NEW official draft, so apply the fixed +1 / -0.33 / Option E = 0 scheme
+  // while leaving the source test completely untouched.
+  const fixedScheme = applyOfficialFixedMarkingScheme(clonedQuestions);
 
   return {
     ok: true,
@@ -328,13 +320,13 @@ export function prepareClonedTestDraft(params: {
       subject: String(sourceTest.subject || '').trim() || 'General Studies',
       topic: String(sourceTest.topic || '').trim() || 'General Topic',
       durationMinutes,
-      totalQuestions: clonedQuestions.length,
-      maxMarks,
-      marksPerCorrect: markingScheme.minMark,
-      negativeMarkingEnabled,
-      negativeMarks,
+      totalQuestions: fixedScheme.totalQuestions,
+      maxMarks: fixedScheme.maxMarks,
+      marksPerCorrect: fixedScheme.marksPerCorrect,
+      negativeMarkingEnabled: fixedScheme.negativeMarkingEnabled,
+      negativeMarks: fixedScheme.negativeMarks,
       status: 'Draft',
-      questions: clonedQuestions
+      questions: fixedScheme.questions
     }
   };
 }

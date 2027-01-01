@@ -134,10 +134,10 @@ test('clones owned test with (Copy) title, exact question order, marks, negative
   assert.equal(result.draft.negativeMarks, 0.33);
   assert.equal(result.draft.status, 'Draft');
   assert.equal(result.draft.totalQuestions, 3);
-  assert.equal(result.draft.maxMarks, 4.5);
+  assert.equal(result.draft.maxMarks, 3);
   assert.equal(result.draft.marksPerCorrect, 1);
 
-  // Exact question order, restored private keys, mixed marks, and stripped source testId
+  // Exact question order, restored private keys, fixed +1 mark per question, and stripped source testId
   assert.deepEqual(
     result.draft.questions.map(q => q.id),
     ['q-1', 'q-2', 'q-3']
@@ -148,7 +148,7 @@ test('clones owned test with (Copy) title, exact question order, marks, negative
   );
   assert.deepEqual(
     result.draft.questions.map(q => q.marks),
-    [2, 1, 1.5]
+    [1, 1, 1]
   );
   for (const q of result.draft.questions) {
     assert.equal('testId' in q, false, 'Cloned question must not retain source testId');
@@ -183,8 +183,8 @@ test('clones owned test with (Copy) title, exact question order, marks, negative
   assert.deepEqual(source, originalSnapshot);
 });
 
-test('negativeMarks resets to 0 when negativeMarkingEnabled is false', () => {
-  const source = makeSourceTest({ negativeMarkingEnabled: false, negativeMarks: 0.33 });
+test('cloned draft enforces fixed +1 / -0.33 scheme even when source had negative marking disabled', () => {
+  const source = makeSourceTest({ negativeMarkingEnabled: false, negativeMarks: 0.5 });
   const result = prepareClonedTestDraft({
     sourceTest: source,
     viewerUid: 'teacher-1'
@@ -192,9 +192,14 @@ test('negativeMarks resets to 0 when negativeMarkingEnabled is false', () => {
 
   assert.equal(result.ok, true);
   if (!result.ok) return;
-  assert.equal(result.draft.negativeMarkingEnabled, false);
-  assert.equal(result.draft.negativeMarks, 0);
+  assert.equal(result.draft.negativeMarkingEnabled, true);
+  assert.equal(result.draft.negativeMarks, 0.33);
+  assert.equal(result.draft.marksPerCorrect, 1);
+  assert.equal(result.draft.maxMarks, 3);
   assert.equal(result.draft.status, 'Draft');
+  // Source test remains unchanged
+  assert.equal(source.negativeMarkingEnabled, false);
+  assert.equal(source.negativeMarks, 0.5);
 });
 
 test('enforces strict ownership: blocks cloning another teacher test or missing viewerUid', () => {

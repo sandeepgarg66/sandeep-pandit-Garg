@@ -11,9 +11,10 @@ import {
 import { useQuiz } from '../../context/QuizContext';
 import { Test, TestCategory } from '../../types/quiz';
 import {
-  calculateTestTotalMarks,
-  summarizeTestMarkingScheme,
-  validatePositiveMarks
+  OFFICIAL_NEW_TEST_MARKS_PER_CORRECT,
+  OFFICIAL_NEW_TEST_NEGATIVE_MARKS,
+  applyOfficialFixedMarkingScheme,
+  calculateTestTotalMarks
 } from '../../lib/questionMarks';
 import {
   MAX_INLINE_PUBLIC_QUESTIONS,
@@ -59,9 +60,6 @@ export const TestManagementView: React.FC = () => {
   const [newCategory, setNewCategory] = useState<TestCategory>('Daily Test');
   const [newSubject, setNewSubject] = useState(subjects[0]?.name || 'Indian Polity & Governance');
   const [newDuration, setNewDuration] = useState(15);
-  const [newMarksPerCorrect, setNewMarksPerCorrect] = useState('1');
-  const [newNegativeMarking, setNewNegativeMarking] = useState(true);
-  const [newNegativeMarks, setNewNegativeMarks] = useState(0.5);
   const [createTestError, setCreateTestError] = useState<string | null>(null);
 
   const legacySummary = summarizeLegacyMigrationWarnings(tests);
@@ -90,14 +88,6 @@ export const TestManagementView: React.FC = () => {
       return;
     }
 
-    const marksCheck = validatePositiveMarks(newMarksPerCorrect);
-    if (!marksCheck.valid || marksCheck.value === undefined) {
-      setCreateTestError(
-        marksCheck.error || 'कृपया 0 से बड़ा मान्य सकारात्मक अंक (positive marks) दर्ज करें।'
-      );
-      return;
-    }
-
     const relevantQuestions = questions.filter(q => q.subject === newSubject);
     if (relevantQuestions.length === 0) {
       setCreateTestError(`No questions available for "${newSubject}" in Question Bank yet. Please add questions for this subject first.`);
@@ -109,12 +99,7 @@ export const TestManagementView: React.FC = () => {
       );
       return;
     }
-    const testQuestions = relevantQuestions;
-    const summary = summarizeTestMarkingScheme(testQuestions, marksCheck.value);
-    const computedMaxMarks = calculateTestTotalMarks(
-      testQuestions,
-      testQuestions.length * marksCheck.value
-    );
+    const fixedScheme = applyOfficialFixedMarkingScheme(relevantQuestions);
 
     setIsCreatingTest(true);
     try {
@@ -125,19 +110,18 @@ export const TestManagementView: React.FC = () => {
         subject: newSubject,
         topic: 'Comprehensive Assessment',
         durationMinutes: durationNum,
-        totalQuestions: testQuestions.length,
-        maxMarks: computedMaxMarks,
-        marksPerCorrect: testQuestions.length > 0 ? summary.minMark : marksCheck.value,
-        negativeMarkingEnabled: newNegativeMarking,
-        negativeMarks: newNegativeMarking ? Math.max(0, Number(newNegativeMarks) || 0) : 0,
+        totalQuestions: fixedScheme.totalQuestions,
+        maxMarks: fixedScheme.maxMarks,
+        marksPerCorrect: fixedScheme.marksPerCorrect,
+        negativeMarkingEnabled: fixedScheme.negativeMarkingEnabled,
+        negativeMarks: fixedScheme.negativeMarks,
         createdBy: firebaseUser?.uid || 'admin',
         status: 'Published',
-        questions: testQuestions
+        questions: fixedScheme.questions
       });
 
       setIsCreateModalOpen(false);
       setNewTitle('');
-      setNewMarksPerCorrect('1');
     } catch (err) {
       setCreateTestError(
         err instanceof Error ? err.message : 'टेस्ट सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
@@ -630,7 +614,7 @@ export const TestManagementView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-slate-300 font-semibold mb-1">
                     Duration (Minutes) *
@@ -647,52 +631,29 @@ export const TestManagementView: React.FC = () => {
 
                 <div>
                   <label className="block text-slate-300 font-semibold mb-1">
-                    Default Marks / Correct *
+                    Questions &amp; Total Marks (Fixed)
                   </label>
-                  <input
-                    type="number"
-                    step="any"
-                    required
-                    value={newMarksPerCorrect}
-                    onChange={e => {
-                      setNewMarksPerCorrect(e.target.value);
-                      setCreateTestError(null);
-                    }}
-                    className="w-full px-3 py-2.5 bg-slate-900 border border-white/10 rounded-xl text-emerald-300 font-mono font-bold"
-                  />
+                  <div className="w-full px-3 py-2.5 bg-emerald-500/10 border border-emerald-500/25 rounded-xl text-emerald-300 font-mono font-bold">
+                    {(() => {
+                      const count = questions.filter(q => q.subject === newSubject).length;
+                      return `${count} Qs = ${count} Max Marks`;
+                    })()}
+                  </div>
                 </div>
               </div>
 
-              <div className="p-3 rounded-2xl bg-slate-900/60 border border-white/5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-bold text-white">Negative Marking Policy</div>
-                    <div className="text-[10px] text-slate-400">
-                      Standard competitive penalty for wrong responses
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={newNegativeMarking}
-                    onChange={e => setNewNegativeMarking(e.target.checked)}
-                    className="w-4 h-4 accent-[#FF8C32]"
-                  />
+              <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                <div className="font-bold text-emerald-300 uppercase tracking-wider text-[10px]">
+                  Official Fixed Marking Scheme (Read-only) / तय अंक योजना
                 </div>
-
-                {newNegativeMarking && (
-                  <div>
-                    <label className="block text-slate-400 text-[11px] mb-1">
-                      Penalty deduction marks per incorrect answer:
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={newNegativeMarks}
-                      onChange={e => setNewNegativeMarks(Number(e.target.value))}
-                      className="w-32 px-3 py-1.5 bg-slate-950 border border-white/10 rounded-lg text-white"
-                    />
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs">
+                  <span className="text-emerald-300 font-bold">+{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT} Correct</span>
+                  <span className="text-rose-300 font-bold">−{OFFICIAL_NEW_TEST_NEGATIVE_MARKS} Wrong</span>
+                  <span className="text-slate-200 font-bold">0 Option E / Blank</span>
+                </div>
+                <p className="text-[11px] text-slate-300/90">
+                  Every question in this new official paper is saved with +1 mark, −0.33 deduction per wrong answer, and 0 for Option E / unanswered. Existing published papers keep their original stored scheme.
+                </p>
               </div>
 
               <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-200 space-y-1">

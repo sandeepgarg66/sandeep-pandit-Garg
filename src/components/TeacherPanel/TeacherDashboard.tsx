@@ -30,9 +30,11 @@ import { Test, Question, TestCategory, QuestionOptionKey, TestAnswerKeyDoc } fro
 import { AIBulkQuestionManager } from './AIBulkQuestionManager';
 import {
   DEFAULT_QUESTION_MARKS,
+  OFFICIAL_NEW_TEST_MARKS_PER_CORRECT,
+  OFFICIAL_NEW_TEST_NEGATIVE_MARKS,
+  applyOfficialFixedMarkingScheme,
   formatMarksBadge,
   resolveQuestionMarks,
-  summarizeTestMarkingScheme,
   validatePositiveMarks
 } from '../../lib/questionMarks';
 import { MAX_TOTAL_TEST_QUESTIONS } from '../../lib/testAnswerKeys';
@@ -77,8 +79,6 @@ export const TeacherDashboard: React.FC = () => {
   const [testSubject, setTestSubject] = useState('Indian Polity & Governance');
   const [testTopic, setTestTopic] = useState('Constitutional Bodies');
   const [testDuration, setTestDuration] = useState(15);
-  const [negativeMarking, setNegativeMarking] = useState(true);
-  const [testNegativeMarks, setTestNegativeMarks] = useState(0.5);
   const [testCreatedNotice, setTestCreatedNotice] = useState<SubmittedAssessmentSummary | null>(null);
   const [draftSavedNotice, setDraftSavedNotice] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -108,7 +108,6 @@ export const TeacherDashboard: React.FC = () => {
   const [qExplanation, setQExplanation] = useState('');
   const [qSubject, setQSubject] = useState('Indian Polity & Governance');
   const [qDifficulty, setQDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
-  const [qMarks, setQMarks] = useState('1');
   const [qSavedNotice, setQSavedNotice] = useState(false);
   const [qBuilderError, setQBuilderError] = useState<string | null>(null);
 
@@ -173,16 +172,12 @@ export const TeacherDashboard: React.FC = () => {
       .filter((q): q is Question => Boolean(q));
   }, [myQuestions, clonedQuestionMap, selectedQuestionIds]);
 
-  // Automatic calculations using teacher-controlled per-question marks
-  const calculatedTotalQuestions = selectedQuestionObjects.length;
-  const markingSummary = summarizeTestMarkingScheme(selectedQuestionObjects, DEFAULT_QUESTION_MARKS);
-  const marksPerCorrect = markingSummary.minMark;
-  const calculatedMaxMarks = markingSummary.totalMarks;
-  const parsedNegMarks = Number(testNegativeMarks);
-  const calculatedNegativeMarks =
-    negativeMarking && Number.isFinite(parsedNegMarks) && parsedNegMarks >= 0
-      ? parsedNegMarks
-      : 0;
+  // Fixed official marking scheme for all new papers: +1 / -0.33 / Option E = 0, maxMarks = question count
+  const fixedPreview = applyOfficialFixedMarkingScheme(selectedQuestionObjects);
+  const calculatedTotalQuestions = fixedPreview.totalQuestions;
+  const marksPerCorrect = fixedPreview.marksPerCorrect;
+  const calculatedMaxMarks = fixedPreview.maxMarks;
+  const calculatedNegativeMarks = fixedPreview.negativeMarks;
 
   // Toggle selection for an individual question
   const toggleSelectQuestion = (qId: string) => {
@@ -218,8 +213,6 @@ export const TeacherDashboard: React.FC = () => {
     setTestSubject('Indian Polity & Governance');
     setTestTopic('Constitutional Bodies');
     setTestDuration(15);
-    setNegativeMarking(true);
-    setTestNegativeMarks(0.5);
     setSelectedQuestionIds([]);
     setIsCloneDraft(false);
     setCloneSourceTitle(null);
@@ -291,8 +284,6 @@ export const TeacherDashboard: React.FC = () => {
       setTestSubject(draft.subject);
       setTestTopic(draft.topic);
       setTestDuration(draft.durationMinutes);
-      setNegativeMarking(draft.negativeMarkingEnabled);
-      setTestNegativeMarks(draft.negativeMarkingEnabled ? draft.negativeMarks : 0.5);
       setClonedQuestionMap(snapshotMap);
       setSelectedQuestionIds(draft.questions.map(q => q.id));
       setIsCloneDraft(true);
@@ -327,11 +318,6 @@ export const TeacherDashboard: React.FC = () => {
 
     if (!Number.isFinite(Number(testDuration)) || Number(testDuration) <= 0) {
       setValidationError('कृपया टेस्ट की समय-सीमा 0 मिनट से अधिक दर्ज करें। (Duration must be greater than 0 minutes.)');
-      return;
-    }
-
-    if (negativeMarking && (!Number.isFinite(Number(testNegativeMarks)) || Number(testNegativeMarks) < 0)) {
-      setValidationError('कृपया नेगेटिव मार्किंग के लिए 0 या उससे अधिक मान्य संख्या दर्ज करें। (Negative marks must be 0 or positive.)');
       return;
     }
 
@@ -370,9 +356,11 @@ export const TeacherDashboard: React.FC = () => {
       qIdsSet.add(q.id);
     }
 
+    const normalizedNewPaper = applyOfficialFixedMarkingScheme(selectedQuestionObjects);
+
     const submittedFallback: SubmittedAssessmentSummary = {
-      totalQuestions: calculatedTotalQuestions,
-      maxMarks: calculatedMaxMarks
+      totalQuestions: normalizedNewPaper.totalQuestions,
+      maxMarks: normalizedNewPaper.maxMarks
     };
 
     setIsSavingTest(true);
@@ -384,14 +372,14 @@ export const TeacherDashboard: React.FC = () => {
         subject: testSubject.trim(),
         topic: testTopic.trim(),
         durationMinutes: Number(testDuration),
-        totalQuestions: calculatedTotalQuestions,
-        maxMarks: calculatedMaxMarks,
-        marksPerCorrect: marksPerCorrect,
-        negativeMarkingEnabled: negativeMarking,
-        negativeMarks: calculatedNegativeMarks,
+        totalQuestions: normalizedNewPaper.totalQuestions,
+        maxMarks: normalizedNewPaper.maxMarks,
+        marksPerCorrect: normalizedNewPaper.marksPerCorrect,
+        negativeMarkingEnabled: normalizedNewPaper.negativeMarkingEnabled,
+        negativeMarks: normalizedNewPaper.negativeMarks,
         createdBy: currentTeacherUid,
         teacherName: firebaseUser?.displayName || 'Faculty Educator',
-        questions: selectedQuestionObjects,
+        questions: normalizedNewPaper.questions,
         status: targetStatus
       });
 
@@ -433,14 +421,6 @@ export const TeacherDashboard: React.FC = () => {
       return;
     }
 
-    const marksCheck = validatePositiveMarks(qMarks);
-    if (!marksCheck.valid || marksCheck.value === undefined) {
-      setQBuilderError(
-        marksCheck.error || 'कृपया प्रश्न के लिए 0 से बड़ा मान्य अंक (positive number) दर्ज करें।'
-      );
-      return;
-    }
-
     const candidateQ = {
       statement: qStatement.trim(),
       options: { A: optA.trim(), B: optB.trim(), C: optC.trim(), D: optD.trim() },
@@ -449,7 +429,7 @@ export const TeacherDashboard: React.FC = () => {
       subject: qSubject.trim(),
       topic: 'General Topic',
       difficulty: qDifficulty,
-      marks: marksCheck.value
+      marks: OFFICIAL_NEW_TEST_MARKS_PER_CORRECT
     };
     if (!isValidMcqForPersistence(candidateQ)) {
       setQBuilderError('कृपया प्रश्न, 4 वैध विकल्प (A–D, बिना Option E के) और उत्तर कुंजी दर्ज करें।');
@@ -469,7 +449,6 @@ export const TeacherDashboard: React.FC = () => {
       setOptC('');
       setOptD('');
       setQExplanation('');
-      setQMarks('1');
       setTimeout(() => setQSavedNotice(false), 2500);
     } catch (err) {
       setQBuilderError(
@@ -955,36 +934,19 @@ export const TeacherDashboard: React.FC = () => {
                 />
               </div>
 
-              <div className="sm:col-span-2 flex flex-col sm:flex-row sm:items-center gap-3 pt-2">
-                <div className="flex items-center gap-3 flex-1">
-                  <input
-                    type="checkbox"
-                    id="negMark"
-                    checked={negativeMarking}
-                    onChange={(e) => setNegativeMarking(e.target.checked)}
-                    className="rounded accent-[#FF8C32] w-4 h-4 cursor-pointer"
-                  />
-                  <label htmlFor="negMark" className="text-xs text-slate-200 cursor-pointer">
-                    Enable Negative Marking ({negativeMarking ? `-${calculatedNegativeMarks}` : '0'} per wrong answer; Option E has 0 penalty as per Ninja Rule)
-                  </label>
+              <div className="sm:col-span-2 p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                  Official Fixed Marking Scheme (Read-only) / तय अंक योजना
                 </div>
-                {negativeMarking && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <label htmlFor="negMarkVal" className="text-[11px] font-semibold text-slate-400">
-                      Penalty: −
-                    </label>
-                    <input
-                      id="negMarkVal"
-                      type="number"
-                      step="0.01"
-                      min={0}
-                      max={10}
-                      value={testNegativeMarks}
-                      onChange={(e) => setTestNegativeMarks(Number(e.target.value))}
-                      className="w-24 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs font-mono focus:border-[#FF8C32] outline-none"
-                    />
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-200 font-mono">
+                  <span className="text-emerald-300 font-bold">+{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT} Correct</span>
+                  <span className="text-rose-300 font-bold">−{OFFICIAL_NEW_TEST_NEGATIVE_MARKS} Wrong</span>
+                  <span className="text-slate-300 font-bold">0 Option E / Blank</span>
+                  <span className="text-white font-bold">Total = {calculatedTotalQuestions} Marks</span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  All new official papers (manual, bulk/PDF questions, and copied drafts) are normalized automatically on save. Existing published papers keep their original scheme.
+                </p>
               </div>
             </div>
           </div>
@@ -1148,7 +1110,7 @@ export const TeacherDashboard: React.FC = () => {
                               {q.difficulty}
                             </span>
                             <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 font-mono font-bold">
-                              {formatMarksBadge(q.marks)}
+                              +{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT} Mark (New Paper)
                             </span>
                             <span className="text-[10px] text-emerald-400 font-mono font-bold">
                               Key: {q.correctAnswer}
@@ -1244,19 +1206,16 @@ export const TeacherDashboard: React.FC = () => {
                 <div className="p-2.5 sm:p-3 rounded-2xl bg-white/5 border border-white/10 min-w-[75px]">
                   <span className="text-[10px] text-slate-400 block font-semibold uppercase">Total Marks</span>
                   <span className="text-base sm:text-xl font-extrabold font-mono text-emerald-400">{calculatedMaxMarks}</span>
-                  {calculatedTotalQuestions > 0 && (
-                    <span className="block text-[9px] text-slate-400 font-mono mt-0.5">
-                      {markingSummary.isUniform
-                        ? `+${markingSummary.minMark}/Q`
-                        : `+${markingSummary.minMark}–${markingSummary.maxMark}/Q`}
-                    </span>
-                  )}
+                  <span className="block text-[9px] text-slate-400 font-mono mt-0.5">
+                    +{marksPerCorrect}/Q
+                  </span>
                 </div>
                 <div className="p-2.5 sm:p-3 rounded-2xl bg-white/5 border border-white/10 min-w-[75px]">
-                  <span className="text-[10px] text-slate-400 block font-semibold uppercase">Negative</span>
+                  <span className="text-[10px] text-slate-400 block font-semibold uppercase">Wrong</span>
                   <span className="text-base sm:text-xl font-extrabold font-mono text-amber-400">
-                    {negativeMarking ? `-${calculatedNegativeMarks}` : '0'}
+                    −{calculatedNegativeMarks}
                   </span>
+                  <span className="block text-[9px] text-slate-400 font-mono mt-0.5">Opt E: 0</span>
                 </div>
               </div>
             </div>
@@ -1278,7 +1237,7 @@ export const TeacherDashboard: React.FC = () => {
                       </span>
                       <span className="max-w-[180px] sm:max-w-xs truncate">{q.statement}</span>
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold shrink-0">
-                        +{resolveQuestionMarks(q.marks)}
+                        +{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT}
                       </span>
                       <button
                         type="button"
@@ -1486,20 +1445,11 @@ export const TeacherDashboard: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Marks (Default 1) *
+                  Marks (Fixed)
                 </label>
-                <input
-                  type="number"
-                  step="any"
-                  required
-                  value={qMarks}
-                  onChange={(e) => {
-                    setQMarks(e.target.value);
-                    setQBuilderError(null);
-                  }}
-                  placeholder="1"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-emerald-300 font-mono font-bold text-xs focus:border-[#FF8C32] outline-none"
-                />
+                <div className="w-full px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-mono font-bold text-xs">
+                  +{OFFICIAL_NEW_TEST_MARKS_PER_CORRECT} Mark (Wrong: −{OFFICIAL_NEW_TEST_NEGATIVE_MARKS})
+                </div>
               </div>
             </div>
 

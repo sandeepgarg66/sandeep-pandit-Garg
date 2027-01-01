@@ -169,6 +169,7 @@ import {
 } from '../lib/leaderboardFetch';
 import {
   DEFAULT_QUESTION_MARKS,
+  applyOfficialFixedMarkingScheme,
   calculateTestTotalMarks,
   summarizeTestMarkingScheme,
   validatePositiveMarks
@@ -3465,21 +3466,21 @@ export const QuizProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       })
     );
 
-    const computedTotalQuestions = sanitizedQuestions.length;
-    const computedMaxMarks = calculateTestTotalMarks(sanitizedQuestions);
-    const markingScheme = summarizeTestMarkingScheme(
-      sanitizedQuestions,
-      testData.marksPerCorrect || DEFAULT_QUESTION_MARKS
-    );
+    // Enforce fixed official marking scheme (+1 per correct, -0.33 per wrong, Option E/blank = 0)
+    // on all NEW official assessments (inline, chunked, and private answer keys).
+    // Existing published papers, sessions, old draft edits, and grade history remain untouched.
+    const fixedScheme = applyOfficialFixedMarkingScheme(sanitizedQuestions);
 
     const newTest: Test = stripUndefinedDeep({
       ...testData,
       title: trimmedTitle,
       durationMinutes,
-      questions: sanitizedQuestions,
-      totalQuestions: computedTotalQuestions,
-      maxMarks: computedMaxMarks,
-      marksPerCorrect: markingScheme.minMark,
+      questions: fixedScheme.questions,
+      totalQuestions: fixedScheme.totalQuestions,
+      maxMarks: fixedScheme.maxMarks,
+      marksPerCorrect: fixedScheme.marksPerCorrect,
+      negativeMarkingEnabled: fixedScheme.negativeMarkingEnabled,
+      negativeMarks: fixedScheme.negativeMarks,
       id: `test-${Date.now()}`,
       createdAt: nowIso,
       submittedAt: nowIso,
