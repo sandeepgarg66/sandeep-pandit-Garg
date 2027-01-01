@@ -100,6 +100,15 @@ export const StudentPreviousRank: React.FC = () => {
   activeOwnerRef.current = privateScope.ownerKey;
   allowedTestIdsRef.current = allowedTestIds;
 
+  const selectedTargetKey = effectiveRankTarget
+    ? `${effectiveRankTarget.testId}|${effectiveRankTarget.attemptId || ''}`
+    : '';
+
+  // Reset expanded standings cohort whenever the selected rank target changes.
+  useEffect(() => {
+    setExpandedStandingsTestId(null);
+  }, [selectedTargetKey]);
+
   // Reset standing & verified scorecard cache immediately whenever owner changes (zero cross-account leak)
   useEffect(() => {
     requestEpochRef.current += 1;
@@ -661,14 +670,25 @@ export const StudentPreviousRank: React.FC = () => {
                 </div>
               </div>
 
-              {/* Paginated Same-Test Anonymous Standings */}
-              {isTargeted || expandedStandingsTestId === item.testId ? (
-                <SelectedTestStandingsTable
-                  testId={item.testId}
-                  ownerKey={privateScope.ownerKey}
-                  canFetch={privateScope.canAccessPrivateRecords && allowedTestIds.has(item.testId)}
-                  isServerReady={officialExamServerStatus === 'ready'}
-                />
+              {/* Paginated Same-Test Anonymous Standings (fetched/mounted only on explicit click) */}
+              {expandedStandingsTestId === item.testId ? (
+                <div className="space-y-2">
+                  <SelectedTestStandingsTable
+                    testId={item.testId}
+                    ownerKey={privateScope.ownerKey}
+                    canFetch={privateScope.canAccessPrivateRecords && allowedTestIds.has(item.testId)}
+                    isServerReady={officialExamServerStatus === 'ready'}
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedStandingsTestId(null)}
+                      className="w-full sm:w-auto px-3.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 font-semibold text-[11px] cursor-pointer transition min-h-[34px]"
+                    >
+                      Hide Same-Test Standings
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <div className="pt-2 border-t border-white/5">
                   <button

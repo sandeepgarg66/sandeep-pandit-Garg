@@ -65,6 +65,7 @@ export interface TestStandingServiceOptions {
   cacheTtlMs?: number;
   legacyCacheTtlMs?: number;
   legacyPageSize?: number;
+  maxScanPages?: number;
   rateLimitMaxRequests?: number;
   rateLimitWindowMs?: number;
 }
@@ -144,6 +145,7 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
   const cacheTtlMs = options.cacheTtlMs ?? STANDING_CACHE_TTL_MS;
   const legacyCacheTtlMs = options.legacyCacheTtlMs ?? LEGACY_PROJECTION_CACHE_TTL_MS;
   const legacyPageSize = Math.max(1, Math.min(500, Math.floor(options.legacyPageSize ?? LEGACY_SCAN_PAGE_SIZE)));
+  const maxScanPages = Math.max(1, Math.floor(options.maxScanPages ?? MAX_LEGACY_SCAN_PAGES));
   const rateLimitMaxRequests = options.rateLimitMaxRequests ?? STANDING_RATE_LIMIT_MAX_REQUESTS;
   const rateLimitWindowMs = options.rateLimitWindowMs ?? STANDING_RATE_LIMIT_WINDOW_MS;
 
@@ -157,6 +159,7 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
   const inFlightLegacyScans = new Map<string, Promise<LegacyScanResult>>();
 
   const fallbackCohortCache = new Map<string, CachedFallbackCohort>();
+  const inFlightCohortScans = new Map<string, Promise<CachedFallbackCohort>>();
   const rateBuckets = new Map<string, number[]>();
 
   function getCachedLegacyStudentsTotal(): number {
@@ -705,73 +708,12 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
     maxMarks: number;
     nowMs: number;
   }): Promise<OfficialTestStanding> {
-    const cacheKey = `${params.scope}|${params.testId}`;
-    let cohort = fallbackCohortCache.get(cacheKey);
-    if (cohort && params.nowMs - cohort.computedAtMs >= cacheTtlMs) {
-      fallbackCohortCache.delete(cacheKey);
-      cohort = undefined;
-    }
-
-    if (!cohort) {
-      let scoreByStudent: Map<string, number>;
-      if (typeof params.store.listAttemptStandingProjectionPage === 'function') {
-        const collected: AttemptStandingQueryRow[] = [];
-        const seenDocIds = new Set<string>();
-        let cursor: unknown = undefined;
-        let hasMore = true;
-        let pages = 0;
-        while (hasMore) {
-          if (pages >= MAX_LEGACY_SCAN_PAGES) {
-            throw new RoleServiceHttpError(
-              503,
-              'Official standing scan exceeded safe pagination guard. Please try again later.'
-            );
-          }
-          pages += 1;
-          const page = await params.store.listAttemptStandingProjectionPage({
-            testId: params.testId,
-            pageSize: legacyPageSize,
-            cursor
-          });
-          for (const row of page.rows) {
-            if (row.docId) {
-              if (seenDocIds.has(row.docId)) continue;
-              seenDocIds.add(row.docId);
-            }
-            collected.push(row);
-          }
-          hasMore = Boolean(page.hasMore);
-          if (hasMore) {
-            if (page.nextCursor === null || page.nextCursor === undefined || page.nextCursor === cursor) {
-              throw new RoleServiceHttpError(
-                503,
-                'Official standing pagination cursor stalled. Please try again later.'
-              );
-            }
-            cursor = page.nextCursor;
-          }
-        }
-        scoreByStudent = deduplicateOfficialAttemptScores(collected);
-      } else if (typeof params.store.listAttemptScoresForTest === 'function') {
-        const rawRows = await params.store.listAttemptScoresForTest(
-          params.testId,
-          Number.MAX_SAFE_INTEGER
-        );
-        scoreByStudent = deduplicateOfficialAttemptScores(rawRows);
-      } else {
-        throw new RoleServiceHttpError(
-          503,
-          'Official standing service is temporarily unavailable. Please try again later.'
-        );
-      }
-
-      pruneTtlMap(fallbackCohortCache, params.nowMs, cacheTtlMs, LEGACY_PROJECTION_CACHE_MAX_ENTRIES);
-      cohort = {
-        scoreByStudent,
-        computedAtMs: params.nowMs
-      };
-      fallbackCohortCache.set(cacheKey, cohort);
-    }
+    const cohort = await loadDedupedScoresForTest({
+      store: params.store,
+      scope: params.scope,
+      testId: params.testId,
+      nowMs: params.nowMs
+    });
 
     const computed = computeStandingFromDedupedScores({
       scoreByStudent: cohort.scoreByStudent,
@@ -848,51 +790,101 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
   }): Promise<CachedFallbackCohort> {
     const cacheKey = `${params.scope}|${params.testId}`;
     const existing = fallbackCohortCache.get(cacheKey);
-    if (existing && params.nowMs - existing.computedAtMs < cacheTtlMs) {
-      return existing;
+    if (existing) {
+      if (params.nowMs - existing.computedAtMs < cacheTtlMs) {
+        return existing;
+      }
+      fallbackCohortCache.delete(cacheKey);
     }
 
-    const rawRows: AttemptStandingQueryRow[] = [];
-    if (typeof params.store.listAttemptStandingProjectionPage === 'function') {
-      let cursor: unknown = undefined;
-      for (let page = 0; page < MAX_LEGACY_SCAN_PAGES; page++) {
-        const res = await params.store.listAttemptStandingProjectionPage({
-          testId: params.testId,
-          pageSize: legacyPageSize,
-          ...(cursor !== undefined ? { startAfterCursor: cursor } : {})
-        });
-        const pageRows = Array.isArray(res?.rows) ? res.rows : [];
-        rawRows.push(...pageRows);
-        if (!res?.hasMore || !res.nextCursor || pageRows.length === 0) break;
-        cursor = res.nextCursor;
-      }
-    } else if (typeof params.store.listAttemptScoresForTest === 'function') {
-      const rows = await params.store.listAttemptScoresForTest(params.testId);
-      if (Array.isArray(rows)) rawRows.push(...rows);
-    } else {
-      throw new RoleServiceHttpError(
-        503,
-        'Official standing service is temporarily unavailable. Please try again later.'
-      );
+    const existingFlight = inFlightCohortScans.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
     }
 
-    // Defense-in-depth: exclude demo rows and any row whose standingKey encodes a different testId.
-    const sameTestRows = rawRows.filter(row => {
-      if (!row || row.isDemo === true) return false;
-      if (typeof row.standingKey === 'string' && row.standingKey.trim().length > 0) {
-        return parseStandingKeyForTest(row.standingKey, params.testId) !== null;
+    const promise = (async (): Promise<CachedFallbackCohort> => {
+      const rawRows: AttemptStandingQueryRow[] = [];
+      if (typeof params.store.listAttemptStandingProjectionPage === 'function') {
+        const seenDocIds = new Set<string>();
+        let cursor: unknown = undefined;
+        let hasMore = true;
+        let pages = 0;
+        while (hasMore) {
+          if (pages >= maxScanPages) {
+            throw new RoleServiceHttpError(
+              503,
+              'Official standing scan exceeded safe pagination guard. Please try again later.'
+            );
+          }
+          pages += 1;
+          const res = await params.store.listAttemptStandingProjectionPage({
+            testId: params.testId,
+            pageSize: legacyPageSize,
+            cursor
+          });
+          const pageRows = Array.isArray(res?.rows) ? res.rows : [];
+          for (const row of pageRows) {
+            if (row?.docId) {
+              if (seenDocIds.has(row.docId)) continue;
+              seenDocIds.add(row.docId);
+            }
+            rawRows.push(row);
+          }
+          hasMore = Boolean(res?.hasMore);
+          if (hasMore) {
+            if (
+              res?.nextCursor === null ||
+              res?.nextCursor === undefined ||
+              res.nextCursor === cursor
+            ) {
+              throw new RoleServiceHttpError(
+                503,
+                'Official standing pagination cursor stalled. Please try again later.'
+              );
+            }
+            cursor = res.nextCursor;
+          }
+        }
+      } else if (typeof params.store.listAttemptScoresForTest === 'function') {
+        const rows = await params.store.listAttemptScoresForTest(
+          params.testId,
+          Number.MAX_SAFE_INTEGER
+        );
+        if (Array.isArray(rows)) rawRows.push(...rows);
+      } else {
+        throw new RoleServiceHttpError(
+          503,
+          'Official standing service is temporarily unavailable. Please try again later.'
+        );
       }
-      return true;
-    });
 
-    const scoreByStudent = deduplicateOfficialAttemptScores(sameTestRows);
-    pruneTtlMap(fallbackCohortCache, params.nowMs, cacheTtlMs, LEGACY_PROJECTION_CACHE_MAX_ENTRIES);
-    const cohort: CachedFallbackCohort = {
-      scoreByStudent,
-      computedAtMs: params.nowMs
-    };
-    fallbackCohortCache.set(cacheKey, cohort);
-    return cohort;
+      // Defense-in-depth: exclude demo rows and any row whose standingKey encodes a different testId.
+      const sameTestRows = rawRows.filter(row => {
+        if (!row || row.isDemo === true) return false;
+        if (typeof row.standingKey === 'string' && row.standingKey.trim().length > 0) {
+          return parseStandingKeyForTest(row.standingKey, params.testId) !== null;
+        }
+        return true;
+      });
+
+      const scoreByStudent = deduplicateOfficialAttemptScores(sameTestRows);
+      pruneTtlMap(fallbackCohortCache, params.nowMs, cacheTtlMs, LEGACY_PROJECTION_CACHE_MAX_ENTRIES);
+      const cohort: CachedFallbackCohort = {
+        scoreByStudent,
+        computedAtMs: params.nowMs
+      };
+      fallbackCohortCache.set(cacheKey, cohort);
+      return cohort;
+    })();
+
+    inFlightCohortScans.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (inFlightCohortScans.get(cacheKey) === promise) {
+        inFlightCohortScans.delete(cacheKey);
+      }
+    }
   }
 
   async function executeGetTestStanding(params: {
@@ -1010,6 +1002,7 @@ export function createTestStandingService(options: TestStandingServiceOptions = 
       legacyProjectionCache.clear();
       inFlightLegacyScans.clear();
       fallbackCohortCache.clear();
+      inFlightCohortScans.clear();
       rateBuckets.clear();
     }
   };

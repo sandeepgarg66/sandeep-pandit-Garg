@@ -870,3 +870,218 @@ test('Phase 51: GET /api/exams/:testId/standings enforces 401/403 and returns an
   }
 });
 
+test('Phase 52: simultaneous identical cohort cache misses coalesce by scope+testId', async () => {
+  const service = createTestStandingService({ now: () => 1_700_000_000_000, cacheTtlMs: 60_000 });
+  const store = makeFakeStore({
+    users: {
+      s1: makeUser('s1'),
+      s2: makeUser('s2'),
+      s3: makeUser('s3')
+    },
+    attempts: [
+      makeAttempt('test_coalesce', 's1', 9, { maxMarks: 10 }),
+      makeAttempt('test_coalesce', 's2', 7, { maxMarks: 10 }),
+      makeAttempt('test_coalesce', 's3', 5, { maxMarks: 10 })
+    ]
+  });
+
+  let scanCalls = 0;
+  let releaseScan!: () => void;
+  const gate = new Promise<void>(resolve => {
+    releaseScan = resolve;
+  });
+
+  const origList = store.listAttemptScoresForTest!;
+  store.listAttemptScoresForTest = async (testId, maxDocs) => {
+    scanCalls += 1;
+    await gate;
+    return origList(testId, maxDocs);
+  };
+
+  // Start 3 simultaneous requests for the exact same scope+testId
+  const p1 = service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s1'),
+    examStore: store,
+    testId: 'test_coalesce',
+    scopeKey: 'proj|dbA'
+  });
+  const p2 = service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s2'),
+    examStore: store,
+    testId: 'test_coalesce',
+    scopeKey: 'proj|dbA'
+  });
+  const p3 = service.executeGetTestStanding({
+    callerToken: makeCaller('s3'),
+    examStore: store,
+    testId: 'test_coalesce',
+    scopeKey: 'proj|dbA'
+  });
+
+  // Give microtasks a chance to enter loadDedupedScoresForTest
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(scanCalls, 1, 'Expected simultaneous misses to share a single cohort scan');
+
+  releaseScan();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(scanCalls, 1);
+  assert.equal(r1.standings.totalParticipants, 3);
+  assert.equal(r1.standings.entries[0].isSelf, true);
+  assert.equal(r2.standings.entries[1].isSelf, true);
+  assert.equal(r3.standing.rank, 3);
+
+  // Subsequent request within TTL uses cached cohort with zero extra scans
+  const cachedRes = await service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s1'),
+    examStore: store,
+    testId: 'test_coalesce',
+    scopeKey: 'proj|dbA'
+  });
+  assert.equal(scanCalls, 1);
+  assert.equal(cachedRes.standings.totalParticipants, 3);
+
+  // Different scope misses independently and performs its own scan
+  await service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s1'),
+    examStore: store,
+    testId: 'test_coalesce',
+    scopeKey: 'proj|dbB'
+  });
+  assert.equal(scanCalls, 2);
+});
+
+test('Phase 52: failed cohort scan cleans up in-flight entry so subsequent retry runs fresh', async () => {
+  const service = createTestStandingService({ now: () => 1_700_000_000_000 });
+  const store = makeFakeStore({
+    users: {
+      s1: makeUser('s1'),
+      s2: makeUser('s2')
+    },
+    attempts: [
+      makeAttempt('test_retry', 's1', 8, { maxMarks: 10 }),
+      makeAttempt('test_retry', 's2', 6, { maxMarks: 10 })
+    ]
+  });
+
+  let attempts = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => {
+    releaseFirst = resolve;
+  });
+
+  const origList = store.listAttemptScoresForTest!;
+  store.listAttemptScoresForTest = async (testId, maxDocs) => {
+    attempts += 1;
+    if (attempts === 1) {
+      await firstGate;
+      throw new Error('temporary read failure');
+    }
+    return origList(testId, maxDocs);
+  };
+
+  const p1 = service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s1'),
+    examStore: store,
+    testId: 'test_retry',
+    scopeKey: 'proj|db'
+  });
+  const p2 = service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s2'),
+    examStore: store,
+    testId: 'test_retry',
+    scopeKey: 'proj|db'
+  });
+
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(attempts, 1);
+
+  releaseFirst();
+  await assert.rejects(() => p1, /temporary read failure/);
+  await assert.rejects(() => p2, /temporary read failure/);
+
+  // Retry must NOT return stale rejected promise and must succeed with a fresh scan
+  const retryRes = await service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s1'),
+    examStore: store,
+    testId: 'test_retry',
+    scopeKey: 'proj|db'
+  });
+  assert.equal(attempts, 2);
+  assert.equal(retryRes.standings.totalParticipants, 2);
+  assert.equal(retryRes.standings.entries[0].rank, 1);
+});
+
+test('Phase 52: hitting maxScanPages with hasMore=true fails closed with 503 and caches nothing', async () => {
+  const service = createTestStandingService({
+    now: () => 1_700_000_000_000,
+    legacyPageSize: 1,
+    maxScanPages: 2
+  });
+  const store = makeFakeStore({
+    users: {
+      s1: makeUser('s1')
+    },
+    attempts: [
+      makeAttempt('test_overflow', 's1', 8, { maxMarks: 10 })
+    ],
+    omitListMethod: true
+  });
+
+  let pageCalls = 0;
+  let alwaysOverflow = true;
+  store.listAttemptStandingProjectionPage = async params => {
+    pageCalls += 1;
+    assert.equal('startAfterCursor' in params, false, 'Must use cursor param matching ExamStoreAdapter');
+    if (alwaysOverflow) {
+      return {
+        rows: [{ docId: `doc_${pageCalls}`, studentId: `stu_${pageCalls}`, obtainedMarks: 10 - (pageCalls % 5) }],
+        hasMore: true,
+        nextCursor: `cur_${pageCalls}`
+      };
+    }
+    return {
+      rows: [{ docId: `doc_${pageCalls}`, studentId: 's1', obtainedMarks: 8 }],
+      hasMore: false,
+      nextCursor: null
+    };
+  };
+
+  await assert.rejects(
+    () =>
+      service.executeGetTestStandingsPage({
+        callerToken: makeCaller('s1'),
+        examStore: store,
+        testId: 'test_overflow',
+        scopeKey: 'proj|db'
+      }),
+    (err: unknown) => (err as { status?: number }).status === 503
+  );
+  assert.equal(pageCalls, 2);
+
+  // Follow-up request must trigger a fresh scan (nothing partial was cached)
+  await assert.rejects(
+    () =>
+      service.executeGetTestStandingsPage({
+        callerToken: makeCaller('s1'),
+        examStore: store,
+        testId: 'test_overflow',
+        scopeKey: 'proj|db'
+      }),
+    (err: unknown) => (err as { status?: number }).status === 503
+  );
+  assert.equal(pageCalls, 4);
+
+  // Once pagination terminates cleanly within guard, fresh retry succeeds
+  alwaysOverflow = false;
+  const recovered = await service.executeGetTestStandingsPage({
+    callerToken: makeCaller('s1'),
+    examStore: store,
+    testId: 'test_overflow',
+    scopeKey: 'proj|db'
+  });
+  assert.equal(pageCalls, 5);
+  assert.equal(recovered.standings.totalParticipants, 1);
+  assert.equal(recovered.standings.entries[0].isSelf, true);
+});
+
+
