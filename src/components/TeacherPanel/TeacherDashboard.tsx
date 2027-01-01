@@ -20,10 +20,13 @@ import {
   AlertCircle,
   X,
   Eye,
-  Check
+  Check,
+  Copy,
+  Save,
+  Loader2
 } from 'lucide-react';
 import { useQuiz } from '../../context/QuizContext';
-import { Test, Question, TestCategory, QuestionOptionKey } from '../../types/quiz';
+import { Test, Question, TestCategory, QuestionOptionKey, TestAnswerKeyDoc } from '../../types/quiz';
 import { AIBulkQuestionManager } from './AIBulkQuestionManager';
 import {
   DEFAULT_QUESTION_MARKS,
@@ -43,6 +46,15 @@ import {
   resolveSubmittedAssessmentSummary,
   type SubmittedAssessmentSummary
 } from '../../lib/teacherAssessmentNotice';
+import {
+  fetchTeacherTestAnswerKeyById,
+  fetchTestCandidateChunks
+} from '../../lib/productionDataService';
+import {
+  prepareClonedTestDraft,
+  testNeedsAnswerKeyFetchForClone,
+  testNeedsChunkFetchForClone
+} from '../../lib/testClone';
 
 export const TeacherDashboard: React.FC = () => {
   const {
@@ -66,8 +78,18 @@ export const TeacherDashboard: React.FC = () => {
   const [testTopic, setTestTopic] = useState('Constitutional Bodies');
   const [testDuration, setTestDuration] = useState(15);
   const [negativeMarking, setNegativeMarking] = useState(true);
+  const [testNegativeMarks, setTestNegativeMarks] = useState(0.5);
   const [testCreatedNotice, setTestCreatedNotice] = useState<SubmittedAssessmentSummary | null>(null);
+  const [draftSavedNotice, setDraftSavedNotice] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSavingTest, setIsSavingTest] = useState(false);
+
+  // Copy Test / Clone Draft state (no Firestore writes occur until explicit Save Draft)
+  const [copyingTestId, setCopyingTestId] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [isCloneDraft, setIsCloneDraft] = useState(false);
+  const [cloneSourceTitle, setCloneSourceTitle] = useState<string | null>(null);
+  const [clonedQuestionMap, setClonedQuestionMap] = useState<Map<string, Question>>(() => new Map());
 
   // Question Selection State for Create Assessment Form
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
@@ -142,19 +164,25 @@ export const TeacherDashboard: React.FC = () => {
     });
   }, [myQuestions, questionSearchQuery, questionSubjectFilter, questionDifficultyFilter]);
 
-  // Selected Question Objects
+  // Selected Question Objects (preserve cloned snapshots & exact order even if absent/edited in bank)
   const selectedQuestionObjects = useMemo(() => {
-    const map = new Map<string, Question>();
-    myQuestions.forEach(q => map.set(q.id, q));
-    return selectedQuestionIds.map(id => map.get(id)).filter((q): q is Question => Boolean(q));
-  }, [myQuestions, selectedQuestionIds]);
+    const bankMap = new Map<string, Question>();
+    myQuestions.forEach(q => bankMap.set(q.id, q));
+    return selectedQuestionIds
+      .map(id => clonedQuestionMap.get(id) || bankMap.get(id))
+      .filter((q): q is Question => Boolean(q));
+  }, [myQuestions, clonedQuestionMap, selectedQuestionIds]);
 
   // Automatic calculations using teacher-controlled per-question marks
   const calculatedTotalQuestions = selectedQuestionObjects.length;
   const markingSummary = summarizeTestMarkingScheme(selectedQuestionObjects, DEFAULT_QUESTION_MARKS);
   const marksPerCorrect = markingSummary.minMark;
   const calculatedMaxMarks = markingSummary.totalMarks;
-  const calculatedNegativeMarks = negativeMarking ? 0.5 : 0; // -0.5 per wrong answer (1/4th penalty)
+  const parsedNegMarks = Number(testNegativeMarks);
+  const calculatedNegativeMarks =
+    negativeMarking && Number.isFinite(parsedNegMarks) && parsedNegMarks >= 0
+      ? parsedNegMarks
+      : 0;
 
   // Toggle selection for an individual question
   const toggleSelectQuestion = (qId: string) => {
@@ -183,9 +211,109 @@ export const TeacherDashboard: React.FC = () => {
     setSelectedQuestionIds(prev => prev.filter(id => id !== qId));
   };
 
-  const handleCreateTestSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const resetTestForm = () => {
+    setTestTitle('');
+    setTestDescription('');
+    setTestCategory('Daily Test');
+    setTestSubject('Indian Polity & Governance');
+    setTestTopic('Constitutional Bodies');
+    setTestDuration(15);
+    setNegativeMarking(true);
+    setTestNegativeMarks(0.5);
+    setSelectedQuestionIds([]);
+    setIsCloneDraft(false);
+    setCloneSourceTitle(null);
+    setClonedQuestionMap(new Map());
     setValidationError(null);
+  };
+
+  const handleCancelCloneDraft = () => {
+    resetTestForm();
+    setDraftSavedNotice(null);
+    setTestCreatedNotice(null);
+    setActiveTab('tests');
+  };
+
+  const handleCopyTest = async (sourceTest: Test) => {
+    setCopyError(null);
+    setValidationError(null);
+    setDraftSavedNotice(null);
+    setTestCreatedNotice(null);
+
+    if (!currentTeacherUid) {
+      setCopyError('Authentication required: कृपया टेस्ट की कॉपी बनाने के लिए साइन इन करें।');
+      return;
+    }
+
+    if (sourceTest.createdBy !== currentTeacherUid) {
+      setCopyError('Access Denied: आप केवल अपने स्वयं के बनाए हुए टेस्ट की ही कॉपी बना सकते हैं।');
+      return;
+    }
+
+    setCopyingTestId(sourceTest.id);
+    try {
+      const needsChunks = testNeedsChunkFetchForClone(sourceTest);
+      let loadedQuestions: Question[] | undefined;
+      if (needsChunks) {
+        loadedQuestions = await fetchTestCandidateChunks(sourceTest.id, { allowCacheFallback: false });
+      }
+
+      const effectiveForKeyCheck: Pick<Test, 'questions'> = loadedQuestions
+        ? { questions: loadedQuestions }
+        : sourceTest;
+      const needsKeyFetch = needsChunks || testNeedsAnswerKeyFetchForClone(effectiveForKeyCheck);
+      let answerKeyDoc: TestAnswerKeyDoc | null | undefined = undefined;
+      if (needsKeyFetch) {
+        answerKeyDoc = await fetchTeacherTestAnswerKeyById(sourceTest.id);
+      }
+
+      const prepared = prepareClonedTestDraft({
+        sourceTest,
+        answerKeyDoc,
+        loadedQuestions,
+        viewerUid: currentTeacherUid,
+        fallbackTeacherName: firebaseUser?.displayName || 'Faculty Educator'
+      });
+
+      if (!prepared.ok) {
+        setCopyError(prepared.error);
+        return;
+      }
+
+      const draft = prepared.draft;
+      const snapshotMap = new Map<string, Question>();
+      draft.questions.forEach(q => snapshotMap.set(q.id, q));
+
+      // Preload editable draft strictly in local UI state — NO Firestore writes until Save Draft
+      setTestTitle(draft.title);
+      setTestDescription(draft.description);
+      setTestCategory(draft.category);
+      setTestSubject(draft.subject);
+      setTestTopic(draft.topic);
+      setTestDuration(draft.durationMinutes);
+      setNegativeMarking(draft.negativeMarkingEnabled);
+      setTestNegativeMarks(draft.negativeMarkingEnabled ? draft.negativeMarks : 0.5);
+      setClonedQuestionMap(snapshotMap);
+      setSelectedQuestionIds(draft.questions.map(q => q.id));
+      setIsCloneDraft(true);
+      setCloneSourceTitle(sourceTest.title);
+      setQuestionSearchQuery('');
+      setQuestionSubjectFilter('All');
+      setQuestionDifficultyFilter('All');
+      setExpandedPreviewQId(null);
+      setActiveTab('create-test');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Unable to load source test answer keys.';
+      setCopyError(`टेस्ट की कॉपी तैयार नहीं हो सकी (Copy failed safely): ${detail}`);
+    } finally {
+      setCopyingTestId(null);
+    }
+  };
+
+  const saveTestWithStatus = async (targetStatus: 'Draft' | 'Pending Approval') => {
+    setValidationError(null);
+    setDraftSavedNotice(null);
+    setTestCreatedNotice(null);
 
     if (!currentTeacherUid) {
       setValidationError('Authentication required: You must be logged in as a teacher.');
@@ -199,6 +327,11 @@ export const TeacherDashboard: React.FC = () => {
 
     if (!Number.isFinite(Number(testDuration)) || Number(testDuration) <= 0) {
       setValidationError('कृपया टेस्ट की समय-सीमा 0 मिनट से अधिक दर्ज करें। (Duration must be greater than 0 minutes.)');
+      return;
+    }
+
+    if (negativeMarking && (!Number.isFinite(Number(testNegativeMarks)) || Number(testNegativeMarks) < 0)) {
+      setValidationError('कृपया नेगेटिव मार्किंग के लिए 0 या उससे अधिक मान्य संख्या दर्ज करें। (Negative marks must be 0 or positive.)');
       return;
     }
 
@@ -242,6 +375,7 @@ export const TeacherDashboard: React.FC = () => {
       maxMarks: calculatedMaxMarks
     };
 
+    setIsSavingTest(true);
     try {
       const savedTest = await createTest({
         title: testTitle.trim(),
@@ -258,23 +392,37 @@ export const TeacherDashboard: React.FC = () => {
         createdBy: currentTeacherUid,
         teacherName: firebaseUser?.displayName || 'Faculty Educator',
         questions: selectedQuestionObjects,
-        status: 'Pending Approval'
+        status: targetStatus
       });
 
-      setTestCreatedNotice(resolveSubmittedAssessmentSummary(savedTest, submittedFallback));
-      // Reset selection and form only after confirmed save
-      setTestTitle('');
-      setTestDescription('');
-      setSelectedQuestionIds([]);
+      if (targetStatus === 'Draft') {
+        const summary = resolveSubmittedAssessmentSummary(savedTest, submittedFallback);
+        setDraftSavedNotice(
+          `ड्राफ्ट सुरक्षित रूप से सहेजा गया (${summary.totalQuestions} Qs, ${summary.maxMarks} M)। यह अभी विद्यार्थियों के लिए प्रकाशित नहीं है। (Saved as unpublished Draft.)`
+        );
+      } else {
+        setTestCreatedNotice(resolveSubmittedAssessmentSummary(savedTest, submittedFallback));
+      }
+
+      // Reset selection and clone state only after confirmed save
+      resetTestForm();
       setTimeout(() => {
         setTestCreatedNotice(null);
+        setDraftSavedNotice(null);
         setActiveTab('tests');
       }, 2200);
     } catch (err) {
       setValidationError(
         err instanceof Error ? err.message : 'टेस्ट सहेजने में त्रुटि हुई। कृपया पुनः प्रयास करें।'
       );
+    } finally {
+      setIsSavingTest(false);
     }
+  };
+
+  const handleCreateTestSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveTestWithStatus(isCloneDraft ? 'Draft' : 'Pending Approval');
   };
 
   const handleAddQuestionSubmit = async (e: React.FormEvent) => {
@@ -471,6 +619,26 @@ export const TeacherDashboard: React.FC = () => {
             </div>
           )}
 
+          {copyError && (
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold flex items-start justify-between gap-3"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-words">{copyError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCopyError(null)}
+                className="p-1 rounded text-rose-200/80 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
+                aria-label="Dismiss copy error"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           <div className="glass-panel rounded-2xl border border-white/10 overflow-hidden">
             <div className="overflow-x-auto scrollbar-thin scrollbar-thumb-white/10">
               <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[760px]">
@@ -482,7 +650,7 @@ export const TeacherDashboard: React.FC = () => {
                     <th className="px-5 py-3.5 min-w-[110px] text-center">Questions</th>
                     <th className="px-5 py-3.5 min-w-[140px] text-center">Status</th>
                     <th className="px-5 py-3.5 min-w-[200px] text-left">Approval Workflow</th>
-                    <th className="px-5 py-3.5 min-w-[80px] text-right">Actions</th>
+                    <th className="px-5 py-3.5 min-w-[140px] text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5 font-medium">
@@ -592,17 +760,36 @@ export const TeacherDashboard: React.FC = () => {
                             )}
                           </td>
                           <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                            {canDelete ? (
+                            <div className="inline-flex items-center justify-end gap-1.5">
                               <button
-                                onClick={() => setDeleteTestTarget(t)}
-                                className="p-1.5 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition cursor-pointer"
-                                title="Delete Test"
+                                type="button"
+                                onClick={() => handleCopyTest(t)}
+                                disabled={copyingTestId !== null}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#FF8C32]/15 hover:bg-[#FF8C32]/25 border border-[#FF8C32]/30 text-[#FF8C32] text-[11px] font-bold transition disabled:opacity-50 cursor-pointer"
+                                title="Copy Test / टेस्ट की कॉपी बनाएं"
+                                aria-label={`Copy Test / टेस्ट की कॉपी बनाएं: ${t.title}`}
                               >
-                                <Trash2 className="w-4 h-4 inline" />
+                                {copyingTestId === t.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                                )}
+                                <span>Copy</span>
                               </button>
-                            ) : (
-                              <span className="text-[10px] text-slate-500 italic">Locked</span>
-                            )}
+                              {canDelete ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteTestTarget(t)}
+                                  className="p-1.5 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition cursor-pointer"
+                                  title="Delete Test"
+                                  aria-label={`Delete Test: ${t.title}`}
+                                >
+                                  <Trash2 className="w-4 h-4 inline" />
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-slate-500 italic pl-1">Locked</span>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -620,14 +807,48 @@ export const TeacherDashboard: React.FC = () => {
         <form onSubmit={handleCreateTestSubmit} className="space-y-6">
           {/* Card 1: Test Metadata & Configuration */}
           <div className="glass-card p-6 sm:p-8 rounded-3xl border border-white/10 space-y-6">
-            <div className="border-b border-white/5 pb-3">
-              <h3 className="font-heading font-bold text-lg text-white">
-                Create New Assessment Configuration
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Configure test information, syllabus parameters, and select questions from your verified Question Bank.
-              </p>
+            <div className="border-b border-white/5 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-heading font-bold text-lg text-white">
+                  {isCloneDraft ? 'Edit Copied Assessment Draft / कॉपी ड्राफ्ट संपादित करें' : 'Create New Assessment Configuration'}
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {isCloneDraft
+                    ? 'Review and edit the cloned draft below. Nothing is saved to Firestore until you explicitly click Save Draft.'
+                    : 'Configure test information, syllabus parameters, and select questions from your verified Question Bank.'}
+                </p>
+              </div>
+              {isCloneDraft && (
+                <button
+                  type="button"
+                  onClick={handleCancelCloneDraft}
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-300 transition shrink-0 cursor-pointer"
+                >
+                  Cancel Copy / रद्द करें
+                </button>
+              )}
             </div>
+
+            {isCloneDraft && cloneSourceTitle && (
+              <div className="p-4 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs flex items-start gap-2.5">
+                <Copy className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-bold">
+                    Unsaved Draft Copy of “{cloneSourceTitle}” — टेस्ट की कॉपी ड्राफ्ट (अभी सहेजी नहीं गई है)
+                  </p>
+                  <p className="text-[11px] text-amber-100/80">
+                    The original test, its schedule, approval status, and student records are untouched. Click <strong>Save Draft</strong> below to store a brand-new unpublished Draft copy.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {draftSavedNotice && (
+              <div className="p-4 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center gap-2">
+                <CheckCircle className="w-5 h-5 shrink-0" />
+                <span>{draftSavedNotice}</span>
+              </div>
+            )}
 
             {testCreatedNotice && (
               <div className="p-4 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center gap-2">
@@ -734,17 +955,36 @@ export const TeacherDashboard: React.FC = () => {
                 />
               </div>
 
-              <div className="sm:col-span-2 flex items-center gap-3 pt-2">
-                <input
-                  type="checkbox"
-                  id="negMark"
-                  checked={negativeMarking}
-                  onChange={(e) => setNegativeMarking(e.target.checked)}
-                  className="rounded accent-[#FF8C32] w-4 h-4 cursor-pointer"
-                />
-                <label htmlFor="negMark" className="text-xs text-slate-200 cursor-pointer">
-                  Enable Negative Marking (-0.5 per wrong answer; Option E has 0 penalty as per Ninja Rule)
-                </label>
+              <div className="sm:col-span-2 flex flex-col sm:flex-row sm:items-center gap-3 pt-2">
+                <div className="flex items-center gap-3 flex-1">
+                  <input
+                    type="checkbox"
+                    id="negMark"
+                    checked={negativeMarking}
+                    onChange={(e) => setNegativeMarking(e.target.checked)}
+                    className="rounded accent-[#FF8C32] w-4 h-4 cursor-pointer"
+                  />
+                  <label htmlFor="negMark" className="text-xs text-slate-200 cursor-pointer">
+                    Enable Negative Marking ({negativeMarking ? `-${calculatedNegativeMarks}` : '0'} per wrong answer; Option E has 0 penalty as per Ninja Rule)
+                  </label>
+                </div>
+                {negativeMarking && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <label htmlFor="negMarkVal" className="text-[11px] font-semibold text-slate-400">
+                      Penalty: −
+                    </label>
+                    <input
+                      id="negMarkVal"
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      max={10}
+                      value={testNegativeMarks}
+                      onChange={(e) => setTestNegativeMarks(Number(e.target.value))}
+                      className="w-24 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-white text-xs font-mono focus:border-[#FF8C32] outline-none"
+                    />
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1060,24 +1300,54 @@ export const TeacherDashboard: React.FC = () => {
                 {selectedQuestionIds.length === 0 ? (
                   <span className="text-amber-400 flex items-center gap-1.5">
                     <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>Please select at least 1 question from your Question Bank above to enable submission.</span>
+                    <span>Please select at least 1 question from your Question Bank above to enable saving.</span>
+                  </span>
+                ) : isCloneDraft ? (
+                  <span className="text-amber-300 flex items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 shrink-0" />
+                    <span>Ready to save as a new unpublished <strong>Draft</strong> copy (not visible to students or admin queue).</span>
                   </span>
                 ) : (
                   <span className="text-emerald-400 flex items-center gap-1.5">
                     <CheckCircle className="w-4 h-4 shrink-0" />
-                    <span>Test is valid and ready for submission into Pending Approval review queue.</span>
+                    <span>Test is valid. Save as Draft or submit into Pending Approval review queue.</span>
                   </span>
                 )}
               </div>
 
-              <button
-                type="submit"
-                disabled={selectedQuestionIds.length === 0 || !testTitle.trim()}
-                className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-xl transition flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Send className="w-4 h-4 fill-slate-950" />
-                <span>Submit Complete Test for Admin Approval</span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
+                {isCloneDraft ? (
+                  <button
+                    type="button"
+                    disabled={isSavingTest || selectedQuestionIds.length === 0 || !testTitle.trim()}
+                    onClick={() => saveTestWithStatus('Draft')}
+                    className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-xl transition flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {isSavingTest ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                    <span>Save Draft / ड्राफ्ट सहेजें</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isSavingTest || selectedQuestionIds.length === 0 || !testTitle.trim()}
+                      onClick={() => saveTestWithStatus('Draft')}
+                      className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 font-bold text-sm transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>Save Draft</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSavingTest || selectedQuestionIds.length === 0 || !testTitle.trim()}
+                      className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-[#EA580C] to-[#FF8C32] hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-xl transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {isSavingTest ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4 fill-slate-950" />}
+                      <span>Submit Complete Test for Admin Approval</span>
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
         </form>

@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   getDocsFromCache,
   getDocsFromServer,
@@ -284,6 +285,13 @@ export async function fetchTeacherTestAnswerKeys(uid: string): Promise<TestAnswe
     keyDocs.push({ testId: d.id, ...d.data() } as TestAnswerKeyDoc);
   });
   return keyDocs;
+}
+
+export async function fetchTeacherTestAnswerKeyById(testId: string): Promise<TestAnswerKeyDoc | null> {
+  if (!testId) return null;
+  const snap = await getDocFromServer(doc(db, 'testAnswerKeys', testId));
+  if (!snap.exists()) return null;
+  return { testId: snap.id, ...snap.data() } as TestAnswerKeyDoc;
 }
 
 export async function fetchAllTestAnswerKeys(): Promise<TestAnswerKeyDoc[]> {
